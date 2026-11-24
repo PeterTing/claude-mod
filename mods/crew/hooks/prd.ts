@@ -668,15 +668,23 @@ const earlierOf = (board: Tracker, key: 'ids' | 'features'): Set<string> => {
   )
 }
 
-/** The features in scope that are this PRD's: those answering only an earlier PRD are that PRD's. */
+/**
+ * The features in scope that are this PRD's: those answering only an earlier PRD are that PRD's.
+ * A feature cannot shed a requirement that left an earlier PRD before crew kept its ids, so one that
+ * answers an earlier PRD's requirement stays that PRD's when each of its other requirements was moved
+ * out of scope by the PM. A feature answering no earlier requirement, or holding one that is neither
+ * the earlier PRD's nor moved out, is still this PRD's, and G0 calls it out.
+ */
 export const prdFeatures = (board: Tracker, requirements: readonly Requirement[]): PrdItem[] => {
   const current = new Set(requirements.map(r => r.id))
   const earlier = earlierOf(board, 'ids')
   const theirs = earlierOf(board, 'features')
+  const dropped = droppedRequirements(board)
   return board.prd_items.filter(i => {
     if (i.crew_dropped !== undefined || theirs.has(i.id)) return false
     const refs = refsOf(i)
-    return refs.length === 0 || refs.some(r => current.has(r)) || !refs.every(r => earlier.has(r))
+    if (refs.length === 0 || refs.some(r => current.has(r))) return true
+    return !(refs.some(r => earlier.has(r)) && refs.every(r => earlier.has(r) || dropped.has(r)))
   })
 }
 

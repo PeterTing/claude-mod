@@ -335,6 +335,37 @@ describe('gateG0', () => {
     expect(gateG0(withEarlier, reqs.slice(0, 1))).toEqual({ covered: 2, total: 2, gaps: [], requirements: { covered: 1, total: 1 } })
   })
 
+  test('leaves out a feature of an earlier PRD that still holds a requirement the PM moved out of scope', () => {
+    const b = boardOf([
+      { op: 'add_feature', title: '舊 PRD 的功能', summary: '', sources: ['R-aaaaaa', 'R-bbbbbb'] },
+      { op: 'add_feature', title: '新增待辦', summary: '', sources: [r1 ?? ''] },
+      { op: 'drop_requirement', id: 'R-bbbbbb', reason: '舊 PRD 改寫時拿掉' },
+    ])
+    const withEarlier = { ...b, crew_prd: { path: 'docs/PRD.md', requirements: [], earlier: [{ path: 'docs/OLD.md', ids: ['R-aaaaaa'] }] } } as Tracker
+    expect(gateG0(withEarlier, reqs.slice(0, 1))).toEqual({ covered: 2, total: 2, gaps: [], requirements: { covered: 1, total: 1 } })
+    // Before the PM moves it out, and once that drop is taken back, the requirement that left calls the feature out.
+    expect(gateG0({ ...withEarlier, decisions: [] }, reqs.slice(0, 1)).gaps.map(g => g.id)).toEqual(['PRD-001'])
+    const taken = { ...withEarlier, decisions: (withEarlier.decisions ?? []).map(d => ({ ...(d as object), status: 'superseded' })) }
+    expect(gateG0(taken, reqs.slice(0, 1)).gaps.map(g => g.id)).toEqual(['PRD-001'])
+    // A requirement that is neither the earlier PRD's nor moved out still calls the feature out.
+    const mixed = boardOf([
+      { op: 'add_feature', title: '舊 PRD 的功能', summary: '', sources: ['R-aaaaaa', 'R-bbbbbb', 'R-cccccc'] },
+      { op: 'add_feature', title: '新增待辦', summary: '', sources: [r1 ?? ''] },
+      { op: 'drop_requirement', id: 'R-bbbbbb', reason: '舊 PRD 改寫時拿掉' },
+    ])
+    const mixedEarlier = { ...mixed, crew_prd: { path: 'docs/PRD.md', requirements: [], earlier: [{ path: 'docs/OLD.md', ids: ['R-aaaaaa'] }] } } as Tracker
+    expect(gateG0(mixedEarlier, reqs.slice(0, 1)).gaps.map(g => g.id)).toEqual(['PRD-001'])
+  })
+
+  test('still calls out a feature backed only by requirements the PM moved out of scope', () => {
+    const b = boardOf([
+      { op: 'add_feature', title: '舊功能', summary: '', sources: ['R-bbbbbb'] },
+      { op: 'drop_requirement', id: 'R-bbbbbb', reason: '不做' },
+    ])
+    const withEarlier = { ...b, crew_prd: { path: 'docs/PRD.md', requirements: [], earlier: [{ path: 'docs/OLD.md', ids: ['R-aaaaaa'] }] } } as Tracker
+    expect(gateG0(withEarlier, []).gaps).toEqual([{ id: 'PRD-001', title: '功能對應的 PRD 需求已經不在 PRD 裡：舊功能' }])
+  })
+
   test('counts requirements apart from features, for progress', () => {
     const b = boardOf([
       { op: 'add_feature', title: '新增待辦', summary: '', sources: [r1 ?? ''] },
