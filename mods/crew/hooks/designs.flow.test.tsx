@@ -49,7 +49,7 @@ describe('designs', () => {
     // The full-stack builds with the approved design in hand.
     await write($, 'a-techlead-4', PLAN)
     await done($, 'a-techlead-4')
-    expect(w.spawned.at(-1)?.prompt).toMatch(/使用者核准的設計稿：SCR-001 方案選擇頁（畫面）[\s\S]*board_read（feature: PRD-001）/)
+    expect(w.spawned.at(-1)?.prompt).toMatch(/使用者核准的設計稿：SCR-001 方案選擇頁（畫面）[\s\S]*用 board_read 看內容（feature 填設計稿編號，例如 SCR-001）/)
   })
 
   test('are the person’s alone to approve or send back', async ($, on) => {

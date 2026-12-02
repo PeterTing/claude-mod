@@ -8,6 +8,7 @@ import type { CrewLiveRole, CrewMessage, CrewQuestion } from '../types'
 import { criteriaOf, gateG1, gateG4 } from './board'
 import type { Tracker } from './board'
 import { ROLE_NAMES } from './model'
+import { designFeatures } from './prd'
 import type { RoleId } from './model'
 import type { Route } from './router'
 
@@ -36,11 +37,15 @@ export const workingSet = ({ board, questions }: { board: Tracker | null; questi
   if (board === null) return '看板還是空的。'
   const inScope = board.prd_items.filter(i => i.crew_dropped === undefined)
   const dropped = board.prd_items.length - inScope.length
+  // The gates count this PRD's features (designFeatures): the sizes too, an earlier PRD's told apart.
+  const ours = designFeatures(board)
+  const earlier = inScope.length - ours.length
   const g1 = gateG1(board)
   const g4 = gateG4(board)
-  const tests = inScope.reduce((n, i) => n + i.test_cases.length, 0)
+  const tests = ours.reduce((n, i) => n + i.test_cases.length, 0)
+  const apart = [...(earlier > 0 ? [`之前那份 PRD 的另有 ${earlier} 個`] : []), ...(dropped > 0 ? [`另有 ${dropped} 個移出範圍`] : [])]
   const lines = [
-    `看板 ${board.project}：功能 ${inScope.length} 個${dropped > 0 ? `（另有 ${dropped} 個移出範圍）` : ''}，驗收條件 ${g4.total} 條，test case ${tests} 個。`,
+    `看板 ${board.project}：功能 ${ours.length} 個${apart.length > 0 ? `（${apart.join('；')}）` : ''}，驗收條件 ${g4.total} 條，test case ${tests} 個。`,
   ]
   if (g1.gaps.length > 0) lines.push(`沒有驗收條件的功能：${g1.gaps.map(g => `${g.id} ${g.title}`).join('、')}`)
   if (g4.total > 0) lines.push(`有 test case 的驗收條件 ${g4.covered}/${g4.total}${g4.gaps.length > 0 ? `；還沒有：${ids(g4.gaps)}` : ''}`)

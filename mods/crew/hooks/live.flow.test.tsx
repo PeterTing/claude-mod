@@ -1,6 +1,8 @@
 import type { PromptOrigin, RenderPropsOf } from 'claude-code'
 import { describe, expect, test } from 'claude-code/testing'
 
+import { renderBoard, type Tracker } from './board'
+import { estimateTokens } from './memory'
 import { accepted, build, command, designed, done, PLAN, ROOT, SPLIT, start, world, write } from './world'
 
 describe('crew, PM and QA', () => {
@@ -22,7 +24,7 @@ describe('crew, PM and QA', () => {
     expect(w.spawned[0]?.name).toBeUndefined()
     expect(w.spawned[0]?.prompt).toMatch(/docs\/PRD\.md/)
     expect(w.board()?.mode).toBe('local-only')
-    expect(w.disk.get(`${ROOT}/.crew/.gitignore`)).toBe('usage/\nlog/\nwork/\nruns/\ncodex/\nshelved/\ndesigns/*/index.html\ndesigns/*/data.json\ndesigns/*/prd.json\nqa-shots/\ndesigns/*/checks/\ndesigns/*/acceptance.json\nsession.json\nwriter.json\n')
+    expect(w.disk.get(`${ROOT}/.crew/.gitignore`)).toBe('usage/\nlog/\nwork/\nruns/\ncodex/\nshelved/\ndesigns/*/index.html\ndesigns/*/data.json\ndesigns/*/prd.json\nqa-shots/\ndesigns/*/checks/\ndesigns/*/acceptance.json\ntrails/\nuploads/\nsession.json\nwriter.json\n')
 
     const wrote = await write($, 'a-pm-1', SPLIT)
     expect(String(wrote.result)).toMatch(/已寫入：PRD-001、PRD-002、AC-001、AC-002/)
@@ -145,6 +147,159 @@ describe('crew, PM and QA', () => {
     await $.tool.call({ tool: 'mcp__crew__ask_person', tool_use_id: 't-ask', agentId: 'a-pm-1', question: '超過 100 字怎麼處理？' } as never)
     const read = await $.tool.call({ tool: 'mcp__crew__board_read', tool_use_id: 't-read', agentId: 'a-pm-1' } as never)
     expect(String((read as { result: unknown }).result)).toMatch(/等使用者回答[\s\S]*Q-01 超過 100 字怎麼處理？/)
+  })
+
+  test('lists a board too big to read whole one line a feature, and still reads one feature whole', async ($, on) => {
+    world($, on)
+    await start($)
+    await $.command.run(command('start docs/PRD.md'))
+    await write($, 'a-pm-1', SPLIT)
+    const read = async (feature?: string): Promise<string> =>
+      String(((await $.tool.call({ tool: 'mcp__crew__board_read', tool_use_id: `t-${feature ?? 'all'}`, agentId: 'a-pm-1', ...(feature === undefined ? {} : { feature }) } as never)) as { result: unknown }).result)
+    // A small board is read whole, as before.
+    expect(await read()).toMatch(/^PRD-001 [\s\S]*AC-001 [\s\S]*PRD-002 [\s\S]*AC-002 /)
+    // 40 long criteria on PRD-001: about 13K tokens, past the 10K one output should hold.
+    const long = '取消訂閱之後到期末之前仍然可以登入並使用全部的付費功能，'.repeat(10)
+    await write($, 'a-pm-1', Array.from({ length: 40 }, (_, i) => ({ op: 'add_criterion', feature: 'PRD-001', text: `第 ${i + 1} 條：${long}` })))
+    await $.tool.call({ tool: 'mcp__crew__ask_person', tool_use_id: 't-ask', agentId: 'a-pm-1', question: '超過 100 字怎麼處理？' } as never)
+    const all = await read()
+    expect(all).toMatch(/^看板整份約 1\dK token，太大，這裡只列功能（2 個功能，這份 PRD 的 2 個）：[\s\S]*用 board_read 帶 feature/)
+    expect(all).toMatch(/\nPRD-001 .* · 驗收條件 41 · test case 0\n/)
+    expect(all.includes(long)).toBe(false)
+    // The questions waiting for the person are listed all the same.
+    expect(all).toMatch(/等使用者回答[\s\S]*Q-01 超過 100 字怎麼處理？/)
+    const one = await read('PRD-001')
+    expect(one).toMatch(/^PRD-001 /)
+    expect(one).toContain(`第 40 條：${long}`)
+    expect(one).not.toMatch(/看板整份約/)
+    // A criterion's id, as the prompts give, reads the feature holding it.
+    const held = await read('AC-002')
+    expect(held).toMatch(/^AC-002 在 PRD-002，以下是這個功能。\nPRD-002 /)
+    expect(held.includes(long)).toBe(false)
+    // A blank feature is none: the list, as when it is left out.
+    expect(await read('  ')).toMatch(/^看板整份約/)
+  })
+
+  test('counts the questions it lists in what one read would cost', async ($, on) => {
+    const w = world($, on)
+    await start($)
+    await $.command.run(command('start docs/PRD.md'))
+    await write($, 'a-pm-1', SPLIT)
+    const read = async (): Promise<string> => String(((await $.tool.call({ tool: 'mcp__crew__board_read', tool_use_id: 't-all', agentId: 'a-pm-1' } as never)) as { result: unknown }).result)
+    const long = '取消訂閱之後到期末之前仍然可以登入並使用全部的付費功能，'.repeat(10)
+    // The board alone just under 10K tokens.
+    for (let n = 1; estimateTokens(renderBoard(w.board() as Tracker)) < 9_000; n++) await write($, 'a-pm-1', [{ op: 'add_criterion', feature: 'PRD-001', text: `第 ${n} 條：${long}` }])
+    expect(estimateTokens(renderBoard(w.board() as Tracker))).toBeLessThan(9_600)
+    expect(await read()).toMatch(/^PRD-001 /)
+    // Six questions of about 200 tokens each take what one read would send past it.
+    for (let n = 1; n <= 6; n++) await $.tool.call({ tool: 'mcp__crew__ask_person', tool_use_id: `t-ask-${n}`, agentId: 'a-pm-1', question: `第 ${n} 題：${'超過一百字的訂閱說明要怎麼處理，要截斷還是換行，還是整段放進說明頁，'.repeat(6)}` } as never)
+    const all = await read()
+    expect(all).toMatch(/^看板整份約 1\dK token/)
+    expect(all).toMatch(/等使用者回答[\s\S]*Q-06 第 6 題/)
+  })
+
+  test('gives test cases’ steps and expected results by their ids, which a feature’s read only names', async ($, on) => {
+    world($, on)
+    await start($)
+    await $.command.run(command('start docs/PRD.md'))
+    await write($, 'a-pm-1', SPLIT)
+    await done($, 'a-pm-1')
+    await write($, 'a-qa-2', [
+      { op: 'add_test_case', criteria: ['AC-001'], title: '選月繳', steps: ['打開方案頁', '選月繳'], expected: '扣款成功', fixture: '測試信用卡' },
+      { op: 'add_test_case', criteria: ['AC-002'], title: '取消後仍可用', steps: ['取消', '登入'], expected: '可以使用' },
+    ])
+    const read = async (feature: string): Promise<string> =>
+      String(((await $.tool.call({ tool: 'mcp__crew__board_read', tool_use_id: `t-${feature}`, agentId: 'a-qa-2', feature } as never)) as { result: unknown }).result)
+    expect(await read('TC-001、TC-002')).toBe(
+      'TC-001 選月繳（PRD-001 的 test case，覆蓋 AC-001）\n  測試資料：測試信用卡\n  步驟：\n    1. 打開方案頁\n    2. 選月繳\n  預期結果：扣款成功\n' +
+        'TC-002 取消後仍可用（PRD-002 的 test case，覆蓋 AC-002）\n  步驟：\n    1. 取消\n    2. 登入\n  預期結果：可以使用',
+    )
+    // A feature's read names its test cases, and says how to read their steps.
+    const one = await read('PRD-001')
+    expect(one).toMatch(/AC-001 [^\n]* ← TC-001[\s\S]*\n  test case 的標題、步驟和預期結果：board_read 的 feature 填 test case 編號（可以用逗號一次填好幾個）/)
+    expect(one).not.toMatch(/打開方案頁/)
+    // An id on no feature is said to be on no feature.
+    expect(await read('AC-999')).toMatch(/^找不到 AC-999：看板上沒有這個功能、驗收條件、test case、任務或設計稿/)
+    // Of several, the one mistyped is named, and an id that is not a test case's is read on its own.
+    expect(await read('TC-001, TC-009')).toMatch(/^找不到 TC-009：看板上沒有這個編號的/)
+    expect(await read('TC-001, AC-001')).toMatch(/^AC-001 不是 test case：一次填好幾個編號只能都是 test case/)
+    // One id with a comma after it is that id.
+    expect(await read('AC-001,')).toMatch(/^AC-001 在 PRD-001，以下是這個功能。\nPRD-001 /)
+  })
+
+  test('gives a feature read by one of its task ids with the other tasks in short', async ($, on) => {
+    world($, on)
+    await start($)
+    await $.command.run(command('start docs/PRD.md'))
+    await write($, 'a-pm-1', SPLIT)
+    await done($, 'a-pm-1')
+    await write($, 'a-qa-2', [{ op: 'add_test_case', criteria: ['AC-001', 'AC-002'], title: 't', steps: ['s'], expected: 'e' }])
+    await done($, 'a-qa-2')
+    await designed($)
+    const LONG = '照設計稿 SCR-001。\n1. 先接好付款閘道的扣款通知，收到就更新會員狀態\n2. 扣款失敗時寫進失敗紀錄表，讓客服查得到'
+    await write($, 'a-techlead-4', [
+      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '扣款', detail: LONG, size: 'M' },
+      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '方案頁', detail: '畫面照設計稿', size: 'S' },
+    ])
+    const read = async (feature: string): Promise<string> =>
+      String(((await $.tool.call({ tool: 'mcp__crew__board_read', tool_use_id: `t-${feature}`, agentId: 'a-techlead-4', feature } as never)) as { result: unknown }).result)
+    const whole = await read('PRD-001')
+    expect(whole).toContain(`任務 TASK-001 扣款（M）← AC-001：${LONG}`)
+    const byTask = await read('TASK-002')
+    expect(byTask).toMatch(/^TASK-002 在 PRD-001，以下是這個功能。\n/)
+    expect(byTask).toContain('任務 TASK-001 扣款（M）← AC-001：照設計稿 SCR-001。 1. 先接好付款閘道的扣款通知，收到就更新會員狀態 2. 扣款失敗時寫進失敗紀錄表，讓客服查…')
+    expect(byTask).not.toContain('讓客服查得到')
+    expect(byTask).toContain('任務 TASK-002 方案頁（S）← AC-001：畫面照設計稿')
+    expect(byTask).toContain('（跟 TASK-002 無關的任務只列簡短版')
+  })
+
+  test('gives as many test cases as one output holds, naming the rest to read next', async ($, on) => {
+    world($, on)
+    await start($)
+    await $.command.run(command('start docs/PRD.md'))
+    await write($, 'a-pm-1', SPLIT)
+    await done($, 'a-pm-1')
+    const steps = Array.from({ length: 6 }, (_, n) => `第 ${n + 1} 步：打開方案頁，選月繳，填入測試信用卡號碼，確認扣款金額與到期日都對，再回到首頁看會員狀態`)
+    await write($, 'a-qa-2', Array.from({ length: 40 }, (_, n) => ({ op: 'add_test_case', criteria: ['AC-001'], title: `第 ${n + 1} 種付款`, steps, expected: '扣款成功，會員狀態改為月繳，到期日是下個月同一天' })))
+    const read = async (feature: string): Promise<string> =>
+      String(((await $.tool.call({ tool: 'mcp__crew__board_read', tool_use_id: `t-${feature.length}`, agentId: 'a-qa-2', feature } as never)) as { result: unknown }).result)
+    // Questions waiting for the person come after the test cases, within the same 10K.
+    for (let n = 1; n <= 6; n++) await $.tool.call({ tool: 'mcp__crew__ask_person', tool_use_id: `t-ask-${n}`, agentId: 'a-qa-2', question: `第 ${n} 題：${'付款失敗時要退回方案頁還是留在付款頁，錯誤訊息要怎麼寫，要不要讓使用者換一張卡，'.repeat(6)}` } as never)
+    const ids = Array.from({ length: 40 }, (_, n) => `TC-${String(n + 1).padStart(3, '0')}`)
+    const first = await read(ids.join(','))
+    expect(estimateTokens(first)).toBeLessThanOrEqual(10_000)
+    expect(estimateTokens(first)).toBeGreaterThan(9_000)
+    expect(first).toMatch(/\n\n等使用者回答的問題（不要重複問）：\n- Q-01 [\s\S]*- Q-06 第 6 題[^\n]*$/)
+    const note = first.match(/還有 (\d+) 個 test case 這次沒有列（一次讀太多）：([^。]+)。要看再用 board_read 讀，feature 填這些編號。\n\n等使用者回答的問題/)
+    expect(note).not.toBeNull()
+    const rest = (note?.[2] ?? '').split('、')
+    expect(rest.length).toBe(Number(note?.[1]))
+    // Those given and those named make all forty, each once and in order.
+    const given = [...first.matchAll(/^(TC-\d{3}) 第 \d+ 種付款/gm)].map(m => m[1])
+    expect([...given, ...rest]).toEqual(ids)
+    expect(given.length).toBeGreaterThan(0)
+    const next = await read(rest.join('、'))
+    expect([...next.matchAll(/^(TC-\d{3}) 第 \d+ 種付款/gm)].map(m => m[1])).toEqual(rest)
+    expect(next).not.toMatch(/還有 \d+ 個 test case 這次沒有列/)
+  })
+
+  test('a Codex role reads test cases’ steps and expected results from a file of their own', async ($, on) => {
+    const w = world($, on)
+    w.store.set(`settings:${ROOT}`, { agents: 1, engines: { uiux: { engine: 'codex' } } })
+    Object.assign(w.codexCli, { version: '0.162.1', models: JSON.stringify({ models: [{ slug: 'gpt-6.1-terra', display_name: 'GPT-6.1 Terra', visibility: 'list' }] }) })
+    await start($)
+    await $.command.run(command('start docs/PRD.md'))
+    await write($, 'a-pm-1', SPLIT)
+    await done($, 'a-pm-1')
+    await write($, 'a-qa-2', [
+      { op: 'add_test_case', criteria: ['AC-001'], title: '選月繳', steps: ['打開方案頁', '選月繳'], expected: '扣款成功' },
+      { op: 'add_test_case', criteria: ['AC-002'], title: '取消後仍可用', steps: ['取消', '登入'], expected: '可以使用' },
+    ])
+    await done($, 'a-qa-2')
+    for (let i = 0; i < 10; i++) await w.clock.advance(1_000)
+    const exec = w.app.starts.find(s => s.argv[0] === 'codex' && s.argv.includes('exec'))
+    expect(exec?.argv.join(' ')).toContain(`test case 的步驟和預期結果在 ${ROOT}/.crew/codex/cases.md`)
+    expect(w.disk.get(`${ROOT}/.crew/codex/cases.md`)).toMatch(/^TC-001 選月繳（PRD-001 的 test case，覆蓋 AC-001）\n  步驟：\n    1. 打開方案頁\n    2. 選月繳\n  預期結果：扣款成功\nTC-002 /)
   })
 
   test('takes a role’s completion notice at the mailbox, before it becomes a prompt', async ($, on) => {

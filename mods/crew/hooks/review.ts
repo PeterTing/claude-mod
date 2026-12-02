@@ -13,6 +13,9 @@
  */
 
 import type { PageProgress } from './progress'
+import type { CardCase, CardCriterion } from './acceptcard'
+import type { PageWalk } from './walkapp'
+import { imagesOf } from './attach'
 
 export type ReviewDesign = {
   id: string
@@ -122,8 +125,12 @@ export type PageAcceptApp = {
 export type PageAccept = {
   feature: string
   title: string
-  /** waiting: theirs to look at; again: back after their changes; fixing: the tech lead and builders at their changes; passed: they passed it. */
-  state: 'waiting' | 'again' | 'fixing' | 'passed'
+  /**
+   * waiting: theirs to look at; again: back after their changes; fixing: the tech lead and builders at their changes;
+   * passed: they passed it; auto: crew passed it (nothing for them to look at, every test case with its evidence);
+   * proving: its evidence still coming in (the tests not run on it yet), not theirs to look at yet.
+   */
+  state: 'waiting' | 'again' | 'fixing' | 'passed' | 'auto' | 'proving'
   round: number
   /** `unset`: no start command or URL in 設定, so the card says how to set them up. */
   /** `unseen`: QA ran and confirmed none of the feature's test cases in the app, none of them left set to QA in the app; `why` says why. */
@@ -139,7 +146,9 @@ export type PageAccept = {
    * `worktree` is shown from the project root; `worktreeAt` is its full path, which the copy button gives. `app`: the app
    * crew keeps up for acceptance, while there is one; `qaSha`: the commit QA checked this round on.
    */
-  open?: { url?: string; accounts?: string; start?: string; worktree?: string; worktreeAt?: string; app?: PageAcceptApp; qaSha?: string }
+  open?: { url?: string; accounts?: string; start?: string; worktree?: string; worktreeAt?: string; app?: PageAcceptApp; qaSha?: string; walk?: PageWalk }
+  /** The branch the feature is on: its own (`own`), or the PRD's with the others, and why; why the shared tasks' work is not in it (`clash`). */
+  branch?: { name: string; own: boolean; why?: string; clash?: string }
   /** Where the feature is in the app, as QA found it: the page's address in the app, the way there from its menu, or why it has no page. */
   where?: { page?: string; menu?: string; none?: string }
   /**
@@ -148,7 +157,116 @@ export type PageAccept = {
    * them before 通過. `ticked`: confirmed when they passed it.
    */
   confirm?: readonly { id: string; title: string; steps: readonly string[]; expected: string; ticked?: true }[]
+  /** What the feature is, as the PM wrote it, and what the person gets once it is done. */
+  summary?: string
+  gain?: string
+  /** The PRD requirements it answers (R-…), shown on the PRD 需求 tab. */
+  refs?: readonly string[]
+  /** Each acceptance criterion and who verified it: the person (its items), QA in the app, the test commands, a failure, or nobody yet. */
+  criteria?: readonly CardCriterion[]
+  /** Each test case with QA's result this round, its screenshot and note, and the test commands' result. */
+  cases?: readonly CardCase[]
+  /** The items, from 1, crew can walk QA's way to in a Chrome window of its own. */
+  walks?: readonly number[]
+  /** Those of them whose way may change the app's data when done again (said beside their button), and of those the ones crew opens by their page's address first. */
+  resubmits?: readonly number[]
+  direct?: readonly number[]
+  /** Where the person accepts it: on the project's staging, on this machine and why, or how the project goes up to staging, to say once (staging.ts). */
+  stage?: PageStage
+  /** How it goes live (ship.ts): its pull request, the person's press and the deploy after it; for one only production has, before it is accepted. */
+  ship?: PageShip
   /** The card as the person saw it: a decision on another round or state is refused. */
+  code: string
+}
+
+/**
+ * Where the person accepts a feature (staging.ts): on the project's staging as
+ * crew put it there (`staging`: how the push and its deploy went), on this
+ * machine and why (`local`: a clash or a refused push says what to run), or,
+ * while the person has not said how the project goes up to staging, what crew
+ * found of it (`ask`); or, for a feature only production has, nowhere before
+ * it goes live (`prod`: the PM's words why).
+ */
+export type PageStage = {
+  env: 'staging' | 'local' | 'ask' | 'prod'
+  why?: string
+  remote?: string
+  branch?: string
+  url?: string
+  state?: 'waiting' | 'pushing' | 'pushed' | 'in' | 'conflict' | 'refused'
+  merge?: string
+  files?: readonly string[]
+  cmds?: readonly string[]
+  deploy?: { state: 'waiting' | 'running' | 'success' | 'failure' | 'none' | 'unknown'; names?: readonly string[]; url?: string; why?: string }
+  base?: readonly string[]
+  /** The shared tasks of the feature's that staging had already: not taken along this time. */
+  baseHad?: readonly string[]
+  behind?: true
+  found?: { remote?: string; branch?: string; url?: string; deploy?: 'actions' | 'ci'; ci?: true; where: readonly string[] }
+  looking?: true
+  /** crew's look in the repo went wrong: the person can look again from 設定. */
+  failed?: true
+  /** crew is paused: nothing goes up until the person goes on. */
+  paused?: true
+  /** crew stopped trying by itself after this many pushes in a row failed: the person's ［重試］ still tries. */
+  gaveUp?: number
+}
+
+/**
+ * How a feature goes live (ship.ts): preparing (the mainline merged into its
+ * branch), testing (on that version), held (crew stopped, and why: what the
+ * person can run, a page on GitHub), ready (its pull request open: the
+ * person's ［上線］, confirmed each time), merging, refused (GitHub said no:
+ * the line to run), then the CI on its merge: deploying, live, failed (fix it,
+ * or roll it back: the person's presses) or unknown. fixing and after: a fix
+ * of it after it went live, accepted again before it goes live again (one
+ * only production has goes live first, then is accepted there); what went
+ * live stays on them (its merge, the CI on it, its rollback).
+ * `local`: on the PRD's branch with the others, so crew ships nothing of it.
+ * `waits`: the features it ships after that are not live yet; `prod`: the PM's
+ * words why only production has it (`prodWait`: so it goes live before the
+ * person accepts it); `again`: it went live before (what it takes along went
+ * then); `back`: its rollback; `canBack`: a rollback offered (its deploy
+ * failed, or crew cannot see it); `canFix`: crew's fix offered (the same, or
+ * its rollback's deploy failed); `canAgain`: rolled back, the same version
+ * can go live again with no fix; `crew`: held (or refused) for a reason crew
+ * works through itself, nothing for the person to press; `code`: the card as
+ * the person saw it.
+ */
+export type PageShip = {
+  state: 'preparing' | 'held' | 'testing' | 'ready' | 'merging' | 'refused' | 'deploying' | 'live' | 'failed' | 'unknown' | 'fixing' | 'after'
+  why?: string
+  note?: string
+  pr?: number
+  url?: string
+  link?: string
+  cmds?: readonly string[]
+  files?: readonly string[]
+  base?: readonly string[]
+  launch?: readonly string[]
+  merged?: string
+  waits?: readonly string[]
+  prod?: string
+  prodWait?: true
+  again?: true
+  main?: string
+  local?: true
+  deploy?: { state: 'waiting' | 'running' | 'success' | 'failure' | 'none' | 'unknown'; names?: readonly string[]; url?: string; why?: string }
+  back?: {
+    state: 'held' | 'refused' | 'merging' | 'merged'
+    why?: string
+    pr?: number
+    url?: string
+    link?: string
+    cmds?: readonly string[]
+    files?: readonly string[]
+    deploy?: { state: 'waiting' | 'running' | 'success' | 'failure' | 'none' | 'unknown'; names?: readonly string[]; url?: string; why?: string }
+  }
+  canBack?: true
+  canFix?: true
+  canAgain?: true
+  crew?: true
+  paused?: true
   code: string
 }
 
@@ -169,6 +287,12 @@ export const PAGE_HEADS = ['crew 設計稿決定', 'crew 回答', 'crew PRD 確�
  */
 export const ACCEPT_APP_HEAD = 'crew 驗收 app：'
 
+/** How the page's presses on staging begin (confirm the way found, none, try again, look again): the person's own, never relayed. */
+export const STAGE_HEAD = 'crew staging：'
+
+/** How the page's presses on going live begin (confirm, roll back, fix, try again, go live again, accept on staging): the person's own, never relayed. */
+export const SHIP_HEAD = 'crew 上線：'
+
 /** How a comment begins that asks the brain about a question rather than answers it: the brain answers it there itself. */
 export const ASK_HEAD = 'crew 提問'
 
@@ -182,13 +306,14 @@ export const CHANGE_MAX = 2000
 /** The most test cases the person's ticks on a 待你驗收 card are read for: the same hard cap as QA's report of a feature's cases. */
 export const TICKS_MAX = 1000
 
+/** `images`: the screenshots the person attached (attach.ts), by the names the server gave them. */
 export type PageMessage =
-  | { kind: 'design'; id: string; verdict: 'approved' | 'rejected'; reason: string; code: string }
-  | { kind: 'answer'; id: string; answer: string; code: string }
+  | { kind: 'design'; id: string; verdict: 'approved' | 'rejected'; reason: string; code: string; images?: readonly string[] }
+  | { kind: 'answer'; id: string; answer: string; code: string; images?: readonly string[] }
   | { kind: 'confirm'; rest: string; code: string }
   | { kind: 'change'; rest: string; code: string }
   /** `ticks`: the test cases the person ticked to confirm on the card as they passed it. */
-  | { kind: 'accept'; id: string; verdict: 'passed' | 'changes'; said: string; code: string; ticks: readonly string[] }
+  | { kind: 'accept'; id: string; verdict: 'passed' | 'changes' | 'mine'; said: string; code: string; ticks: readonly string[]; images?: readonly string[] }
 
 /** A comment as the page wrote it, read back; why not, when it is not one. A brain may join its lines with spaces. */
 export const parsePage = (comment: string): PageMessage | string => {
@@ -199,26 +324,33 @@ export const parsePage = (comment: string): PageMessage | string => {
   const answer = /^crew 回答：(Q-\d+)(?=\s)/.exec(text)
   const confirm = /^crew PRD 確認：開始\s/.exec(text)
   const change = /^crew PRD 要改：/.exec(text)
-  const accept = /^crew 驗收：(通過|要改) ([A-Za-z][A-Za-z0-9_]*-\d+)(?=\s|$)/.exec(text)
+  const accept = /^crew 驗收：(通過|要改|自己驗) ([A-Za-z][A-Za-z0-9_]*-\d+)(?=\s|$)/.exec(text)
   if (text.startsWith(`${ASK_HEAD}：`)) return '這則是使用者問你的問題，不是決定：直接在那則留言下用白話回答，不要轉給 crew；那一題還等他回答'
   if (text.startsWith(ACCEPT_APP_HEAD)) return '開關驗收用的 app 只能由使用者在 crew 網頁上自己按，不能轉給 crew'
+  if (text.startsWith(STAGE_HEAD)) return 'staging 的設定只能由使用者在 crew 網頁上自己按，不能轉給 crew'
+  if (text.startsWith(SHIP_HEAD)) return '上線只能由使用者在 crew 網頁上自己按，不能轉給 crew'
   if (design === null && answer === null && confirm === null && change === null && accept === null) return `這則留言不是 crew 待你決定頁送出的（開頭要是 ${PAGE_HEADS.map(h => `「${h}」`).join('、')}）`
   if (tail === null) return '少了代碼，請在待你決定頁重新按一次'
   const code = tail[1] ?? ''
-  const body = (head: RegExpExecArray): string => text.slice(head[0].length, tail.index).trim()
+  // The page's screenshots, on a line of their own just before the code: out of the words, and kept by name.
+  const pics = /\n附圖：([^\n]*)$/.exec(text.slice(0, tail.index))
+  const images = pics === null ? [] : imagesOf(pics[1] ?? '')
+  const pictured = images.length === 0 ? {} : { images }
+  const end = pics === null ? tail.index : pics.index
+  const body = (head: RegExpExecArray): string => text.slice(head[0].length, end).trim()
   if (design !== null) {
     const verdict = design[1] === '核准' ? 'approved' : 'rejected'
     const reason = verdict === 'rejected' ? (/原因：([\s\S]*)$/.exec(body(design))?.[1] ?? '').trim().slice(0, REASON_MAX) : ''
     if (verdict === 'rejected' && reason === '') return '退回要有原因'
-    return { kind: 'design', id: design[2] ?? '', verdict, reason, code }
+    return { kind: 'design', id: design[2] ?? '', verdict, reason, code, ...pictured }
   }
   if (answer !== null) {
     const said = body(answer).slice(0, ANSWER_MAX).trim()
     if (said === '') return '回答是空的'
-    return { kind: 'answer', id: answer[1] ?? '', answer: said, code }
+    return { kind: 'answer', id: answer[1] ?? '', answer: said, code, ...pictured }
   }
   if (accept !== null) {
-    const verdict = accept[1] === '通過' ? 'passed' : 'changes'
+    const verdict = accept[1] === '通過' ? 'passed' : accept[1] === '自己驗' ? 'mine' : 'changes'
     const said = verdict === 'changes' ? (/原話：([\s\S]*)$/.exec(body(accept))?.[1] ?? '').trim().slice(0, CHANGE_MAX) : ''
     if (verdict === 'changes' && said === '') return '要改要寫出改什麼'
     // What the person ticked to confirm, as the page lists it on the line after 通過.
@@ -226,7 +358,7 @@ export const parsePage = (comment: string): PageMessage | string => {
     // Every one is kept up to TICKS_MAX: crew passes the feature only when each case set to 你驗收時確認 is ticked, and a
     // cap under that count would leave some never ticked.
     const ticks = [...new Set(ticked.match(/[A-Za-z][A-Za-z0-9_]*-\d+/g) ?? [])].slice(0, TICKS_MAX)
-    return { kind: 'accept', id: accept[2] ?? '', verdict, said, code, ticks }
+    return { kind: 'accept', id: accept[2] ?? '', verdict, said, code, ticks, ...pictured }
   }
   if (confirm !== null) return { kind: 'confirm', rest: body(confirm), code }
   return { kind: 'change', rest: body(change as RegExpExecArray), code }
@@ -285,10 +417,21 @@ html.web h1 { font-size: 1.2rem; }
   .review > .detail { position: sticky; top: 0; align-self: start; max-height: calc(var(--vh, 1vh) * 100); overflow-y: auto; box-sizing: border-box; }
   .review iframe.mock { height: max(360px, min(calc(var(--vh, 1vh) * 72), calc(var(--vh, 1vh) * 100 - 300px))); min-height: 0; }
 }
+/* On crew's web page, side by side, the block stands still: it fills the window from where it starts to the bottom (--fit-h), and the list and what is open each scroll inside it, with a scrollbar that shows. */
+@media (min-width: 801px) {
+  html.fit .review { height: var(--fit-h); min-height: 240px; box-sizing: border-box; grid-template-rows: minmax(0, 1fr); }
+  html.fit .review > .nav, html.fit .review > .detail { position: static; align-self: stretch; max-height: none; min-height: 0; overflow-y: auto; overscroll-behavior: contain; box-sizing: border-box; }
+  html.fit .review > .nav > *, html.fit .review > .detail > * { flex: none; }
+  html.fit .review > .nav::-webkit-scrollbar, html.fit .review > .detail::-webkit-scrollbar { width: 10px; }
+  html.fit .review > .nav::-webkit-scrollbar-thumb, html.fit .review > .detail::-webkit-scrollbar-thumb { background: var(--line); border: 2px solid var(--surface); border-radius: 999px; }
+  html.fit .review > .nav::-webkit-scrollbar-thumb:hover, html.fit .review > .detail::-webkit-scrollbar-thumb:hover { background: var(--ink-2); }
+}
 .nav { border-right: 1px solid var(--line); padding: 8px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 @media (max-width: 800px) { .nav { border-right: 0; border-bottom: 1px solid var(--line); } }
 .nav button { font: inherit; text-align: left; border: 0; background: transparent; color: var(--ink); border-radius: 6px; padding: 8px 10px; cursor: pointer; display: flex; flex-direction: column; gap: 2px; }
 .nav button[aria-current="true"] { background: var(--accent-soft); }
+.nav details.autos { margin-top: 6px; border-top: 1px solid var(--line); padding-top: 6px; }
+.nav details.autos > summary { cursor: pointer; padding: 6px 10px; color: var(--ink-2); }
 button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .id { font-family: var(--mono); font-size: .78rem; color: var(--ink-2); display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .t { font-size: .9rem; line-height: 1.45; }
@@ -531,7 +674,7 @@ ul.opts li { padding: 2px 0; }
   .bseg.doing { animation: none; box-shadow: 0 0 0 3px var(--halo); }
   .dotp { animation: none; box-shadow: 0 0 0 3px var(--halo); }
 }
-/* 待你驗收: the screen first, the things to look at numbered on it and in the list beside it. */
+/* 待你驗收: what the feature is, ［開 app］, each thing to look at with its own picture, then QA's results. */
 .accq { display: flex; flex-direction: column; gap: 4px; background: var(--bg); border-radius: 8px; padding: 10px 12px; font-size: .9rem; }
 .accq .said { color: var(--ink); }
 .views { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -542,25 +685,50 @@ ul.opts li { padding: 2px 0; }
 .shot .spot { position: absolute; background: transparent; border: 3px solid var(--ov-lit); border-radius: 4px; box-shadow: 0 0 0 4px var(--ov-glow); pointer-events: none; }
 .shot .pin, .items .pin { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 11px; background: var(--ov-lit); color: var(--ov-white); font-size: .75rem; font-weight: 700; flex: none; }
 .shot .pin { position: absolute; transform: translate(-50%, -50%); }
-.items { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-.items li > button.it { font: inherit; text-align: left; width: 100%; border: 1px dashed var(--line); background: var(--surface); color: var(--ink); border-radius: 8px; padding: 8px 10px; cursor: pointer; display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 4px 10px; }
-.items li > button.it[aria-current="true"] { border: 2px solid var(--ov-lit); background: var(--accent-soft); }
-.items .pin { background: var(--ov-todo); }
-.items li > button.it[aria-current="true"] .pin { background: var(--ov-lit); }
+.items { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 12px; }
+.items li.item { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.items .ih { display: flex; gap: 10px; align-items: baseline; }
 .items .ask { font-weight: 600; }
-.items .sub { grid-column: 2; font-size: .82rem; color: var(--ink-2); overflow-wrap: anywhere; }
-.thumbs { display: flex; gap: 8px; flex-wrap: wrap; padding: 6px 0 0 32px; }
-.thumbs .thumb { font: inherit; display: flex; flex-direction: column; align-items: flex-start; gap: 4px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); border-radius: 8px; padding: 4px; cursor: pointer; max-width: 100%; }
-.thumbs .thumb[aria-pressed="true"] { border: 2px solid var(--ov-lit); }
-.thumbs .thumb:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.thumbs .thumb img { display: block; width: 128px; height: 80px; object-fit: cover; object-position: top left; border-radius: 4px; background: #fff; }
-.thumbs .thumb.phone img { width: 46px; }
-.thumbs .thumb.api { min-width: 0; max-width: 260px; padding: 6px 8px; }
-.thumbs .thumb.api code { font-family: var(--mono); font-size: .75rem; overflow-wrap: anywhere; text-align: left; }
-.thumbs .tl { font-size: .72rem; color: var(--ink-2); }
-.thumbs-none { padding-left: 32px; }
-@media (max-width: 520px) { .thumbs { padding-left: 0; } .thumbs-none { padding-left: 0; } .thumbs .thumb img { width: 104px; height: 66px; } .thumbs .thumb.phone img { width: 38px; } }
-.items .fixit { font: inherit; font-size: .78rem; border: 0; background: transparent; color: var(--accent); cursor: pointer; padding: 2px 0 0 32px; }
+.items .ib, .acc-pic { display: flex; flex-direction: column; gap: 6px; padding-left: 32px; min-width: 0; }
+.items .ib p { margin: 0; }
+.items .sub { font-size: .82rem; color: var(--ink-2); overflow-wrap: anywhere; }
+.items .fixit { font: inherit; font-size: .78rem; border: 0; background: transparent; color: var(--accent); cursor: pointer; padding: 2px 0 0; align-self: flex-start; }
+.chip.why { align-self: flex-start; white-space: normal; font-size: .8rem; padding: 2px 9px; background: var(--warn-soft); color: var(--warn); }
+.go-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.go-row .walk { font-size: .85rem; overflow-wrap: anywhere; }
+.go-row .walk.there { color: var(--ok); }
+.go-row .walk.stuck, .go-row .walk.failed { color: var(--bad); }
+.go-row .walk.wait, .go-row .walk.starting, .go-row .walk.walking { color: var(--warn); }
+.go-row button, .go-row a.btn, .acc-bar button, .acc-bar a.btn { font: inherit; font-size: .85rem; border: 1px solid var(--line); background: var(--surface); color: var(--ink); border-radius: 8px; padding: 3px 12px; cursor: pointer; text-decoration: none; }
+.go-row button.go, .acc-bar button.go { background: var(--accent); color: var(--surface); border-color: var(--accent); font-weight: 600; }
+.go-row button:disabled, .acc-bar button:disabled { opacity: .55; cursor: default; }
+.go-row button:focus-visible, .go-row a.btn:focus-visible, .acc-bar button:focus-visible, .acc-bar a.btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.stats { display: flex; gap: 6px; flex-wrap: wrap; }
+.stats .chip { font-size: .8rem; padding: 2px 9px; }
+.acc-what, .acc-res { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; background: var(--surface); }
+.acc-what h3, .acc-res h3, .acc-bar h3 { margin: 0; font-size: 1rem; }
+.acc-what p, .acc-res p, .acc-bar p { margin: 0; }
+.crit { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.crit li { display: grid; grid-template-columns: 8.5em minmax(0, 1fr); gap: 4px 10px; align-items: baseline; font-size: .9rem; }
+.crit .chip { justify-self: start; white-space: normal; }
+.crit .ct { overflow-wrap: anywhere; }
+.acc-bar { border: 2px solid var(--ok); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; background: var(--ok-soft); }
+.acc-bar .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.acc-bar .acc-where { border: 0; background: transparent; padding: 8px 0 0; }
+.acc-more > summary { cursor: pointer; font-size: .85rem; color: var(--ink-2); }
+.acc-where .text { white-space: pre-wrap; font-size: .85rem; overflow-wrap: anywhere; }
+.cgrp { border-top: 1px solid var(--line); padding-top: 8px; }
+.cgrp > summary { cursor: pointer; }
+.cgrp > summary .chip { white-space: normal; font-size: .8rem; padding: 2px 9px; }
+.cgrp > .cap { margin: 6px 0 0; }
+.clist { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.clist li { display: flex; flex-direction: column; gap: 3px; font-size: .88rem; }
+.clist .ch { overflow-wrap: anywhere; }
+.clist .cm { display: flex; gap: 6px; flex-wrap: wrap; align-items: baseline; }
+.clist .sub { color: var(--ink-2); font-size: .82rem; overflow-wrap: anywhere; }
+.cshot > summary { font-size: .82rem; color: var(--accent); cursor: pointer; }
+.cshot .shot { margin-top: 6px; }
+@media (max-width: 520px) { .items .ib, .acc-pic { padding-left: 0; } .crit li { grid-template-columns: minmax(0, 1fr); } }
 .acc-where { border: 2px solid var(--ok); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; background: var(--ok-soft); }
 .acc-where h3 { margin: 0; font-size: 1rem; }
 .acc-where .wrow { display: grid; grid-template-columns: 6.5em minmax(0, 1fr); gap: 4px 12px; align-items: start; }
@@ -572,6 +740,22 @@ ul.opts li { padding: 2px 0; }
 .acc-where button:focus-visible, .acc-where a.btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (max-width: 560px) { .acc-where .wrow { grid-template-columns: 1fr; } }
 .acc-where button.go { background: var(--accent); color: var(--surface); border-color: var(--accent); font-weight: 600; }
+.acc-env { border: 2px solid var(--accent); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; background: var(--accent-soft); }
+.acc-env.local, .acc-env.ask, .acc-env.prod { border-color: var(--line); background: var(--surface); }
+.acc-env.ok { border-color: var(--ok); background: var(--ok-soft); }
+.ship-ask { border: 1px solid var(--accent); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; background: var(--surface); }
+.ship-ask h4 { margin: 0; font-size: .95rem; }
+.acc-env.bad { border-color: var(--warn); background: var(--warn-soft); }
+.acc-env h3 { margin: 0; font-size: 1rem; }
+.acc-env p { margin: 0; overflow-wrap: anywhere; }
+.acc-env .warn { color: var(--warn); }
+.acc-env .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.acc-env .cmd { display: flex; flex-direction: column; gap: 4px; }
+.acc-env code { font-family: var(--mono); font-size: .82rem; background: var(--surface); border: 1px solid var(--line); border-radius: 5px; padding: 2px 6px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.acc-env button, .acc-env a.btn { font: inherit; font-size: .85rem; border: 1px solid var(--line); background: var(--surface); color: var(--ink); border-radius: 8px; padding: 3px 12px; cursor: pointer; text-decoration: none; }
+.acc-env button.go, .acc-env a.btn.go { background: var(--accent); color: var(--surface); border-color: var(--accent); font-weight: 600; }
+.acc-env button:disabled { opacity: .55; cursor: default; }
+.acc-env button:focus-visible, .acc-env a.btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .acc-where button:disabled { opacity: .55; cursor: default; }
 .acc-app { border: 1px solid var(--line); border-radius: 8px; background: var(--surface); padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
 .acc-app .st { font-weight: 600; }
@@ -581,13 +765,27 @@ ul.opts li { padding: 2px 0; }
 .acc-app.failed .st { color: var(--bad); }
 .acc-app .waits { color: var(--warn); font-size: .85rem; }
 .acc-links { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-.items .how { grid-column: 2; font-size: .86rem; border-left: 3px solid var(--ok); padding-left: 8px; overflow-wrap: anywhere; }
+.items .how { font-size: .86rem; border-left: 3px solid var(--ok); padding-left: 8px; overflow-wrap: anywhere; }
 .items .how b { color: var(--ok); font-weight: 600; }
 details.mockd > summary { color: var(--ink); }
 details.mockd > .panel { margin-top: 10px; }
 pre.api { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: .8rem; background: var(--bg); border-radius: 8px; padding: 10px 12px; }
 pre.api mark { background: var(--accent-soft); color: var(--accent); border-radius: 3px; outline: 2px solid var(--ov-lit); }
 .acc-act { display: flex; flex-direction: column; gap: 8px; }
+.attach { display: flex; flex-direction: column; gap: 6px; flex-basis: 100%; width: 100%; box-sizing: border-box; border: 1px dashed var(--line); border-radius: 8px; padding: 8px 10px; }
+.attach.over { border-color: var(--accent); background: var(--accent-soft); }
+.attach .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.attach .pic-file { display: none; }
+.attach .pic-warn { color: var(--warn); }
+.attach .pic-err { color: var(--bad); font-size: .85rem; }
+.attach .pic-err:empty { display: none; }
+.thumbs { display: flex; flex-wrap: wrap; gap: 8px; }
+.thumbs[hidden] { display: none; }
+.thumb { position: relative; display: block; width: 88px; height: 66px; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--bg); }
+.thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.thumb .n { position: absolute; left: 4px; top: 4px; min-width: 18px; height: 18px; border-radius: 9px; background: var(--accent); color: var(--ov-white); font-size: 11px; line-height: 18px; text-align: center; }
+.thumb .x { position: absolute; right: 3px; top: 3px; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 11px; background: var(--surface); color: var(--ink); font-size: 12px; line-height: 22px; cursor: pointer; }
+.said-pics { display: flex; flex-direction: column; gap: 6px; }
 .acc-act textarea { font: inherit; width: 100%; box-sizing: border-box; min-height: 72px; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--surface); color: var(--ink); }
 .acc-act .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .acc-confirm { border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; margin: 0; display: flex; flex-direction: column; gap: 8px; }
@@ -627,22 +825,26 @@ const SCRIPT = String.raw`<script>
   var tab = null;
   var open = null;
   var STATES = { waiting: ['等你核准', 'wait'], drawing: ['UI/UX 補畫中', 'draw'], approved: ['你核准了', 'ok'], rejected: ['你退回了', 'bad'] };
-  var ACC = { waiting: ['等你驗收', 'wait'], again: ['修好了，再看一次', 'wait'], fixing: ['照你說的修改中', 'draw'], passed: ['你通過了', 'ok'] };
-  // The feature open on 待你驗收, how its screen is shown (設計稿, QA 桌機, QA 手機), and the thing lit on it, by feature.
+  var ACC = { waiting: ['等你驗收', 'wait'], again: ['修好了，再看一次', 'wait'], fixing: ['照你說的修改中', 'draw'], passed: ['你通過了', 'ok'], auto: ['crew 自動通過', 'ok'], proving: ['補證據中', 'draw'] };
+  // The feature open on 待你驗收, and how each of its items' pictures is shown (設計稿, QA 桌機, QA 手機), by feature and item.
   var accOpen = null;
   var accMode = {};
-  var accLit = {};
   // What the person ticked to confirm on each feature's card, kept across redraws until they pass it.
   var accTicks = {};
-  // A thumbnail was pressed: the screen above comes into view once drawn.
-  var accFocus = false;
-  // The design under a card QA did not open the app for, opened by the person: kept open across redraws.
+  // What the person opened on a card, kept open across redraws: an item's folded design, the way to open the app by hand, a group of QA's results, a case's screenshot.
   var accMockOpen = {};
+  var accMoreOpen = {};
+  // Whether the person opened the fold of features crew passed itself.
+  var accAutoOpen = false;
+  var accResOpen = {};
   // The tabs the person opened with ［開 app］, by feature, till crew's app is up and they go to it; what crew said back to each press.
   var appTabs = {};
   var appSaid = {};
   var appPoll = null;
-  var accResize = null;
+  // Screenshots the person attached to an answer, a 要改 or a 退回, by the box's key, till that box is sent (crew's web page alone).
+  var pics = {};
+  var PIC_MAX = 8, PIC_SIZE = 10 * 1024 * 1024, PIC_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
+  var PIC_NAME = /^[0-9a-f]{16}\.(?:png|jpg|webp)$/;
   // On crew's own web page this page runs in a frame of that page's: a decision goes to crew through it and is recorded at once.
   var WEB = !!document.querySelector('meta[name="crew-surface"][content="web"]');
   function W(web, other) { return WEB ? web : other; }
@@ -684,9 +886,15 @@ const SCRIPT = String.raw`<script>
     said.textContent = '送出中…';
     disable(box, true);
     delete lateNo[key];
-    comments.anchorFor(box).then(function (anchor) {
-      return comments.sendToClaude({ anchor: anchor, text: body + '\n代碼 ' + code });
+    // Screenshots go with an answer, a 要改 or a 退回 alone: sent first, their names on the decision.
+    var withPics = done === undefined || done === 'changes' || done === 'rejected' ? picsSent(key, body, said) : Promise.resolve(body);
+    withPics.then(function (b) {
+      said.textContent = '送出中…';
+      return comments.anchorFor(box).then(function (anchor) {
+        return comments.sendToClaude({ anchor: anchor, text: b + '\n代碼 ' + code });
+      });
     }).then(function (r) {
+      dropPics(key);
       sent[key] = done || true;
       sentAt[key] = { at: Date.now(), code: code };
       if (r && r.pending === true) stillWorking[key] = typeof r.id === 'string' ? r.id : true;
@@ -712,6 +920,95 @@ const SCRIPT = String.raw`<script>
       : code === 'consent_required' ? '要先允許這一頁替你留言，才能送出。'
       : '沒有送出（' + (code || (e && e.message) || '不明原因') + '），請再按一次。';
     return true;
+  }
+  // The box's screenshots sent one by one through crew's page, then their names added to the decision.
+  function picsSent(key, body, said) {
+    var list = pics[key] || [];
+    if (!list.length || !comments || typeof comments.upload !== 'function') return Promise.resolve(body);
+    var names = [];
+    var i = 0;
+    function next() {
+      if (i >= list.length) return Promise.resolve(body + '\n附圖：' + names.join(' '));
+      said.textContent = '送出圖片中…（' + (i + 1) + '/' + list.length + '）';
+      return comments.upload(list[i].file).then(function (name) { if (names.indexOf(name) < 0) names.push(name); i += 1; return next(); });
+    }
+    return next();
+  }
+  function dropPics(key) { (pics[key] || []).forEach(function (p) { try { URL.revokeObjectURL(p.url); } catch (e) {} }); delete pics[key]; }
+  // ［附圖片］ under a box: a file picked, pasted (⌘V) or dropped; only where crew takes them (its web page).
+  function attachBar(key, field) {
+    if (!WEB || !comments || typeof comments.upload !== 'function') return null;
+    var list = pics[key] || (pics[key] = []);
+    var bar = el('div', { class: 'attach' });
+    var err = el('p', { class: 'pic-err', role: 'status' });
+    var input = el('input', { type: 'file', accept: PIC_TYPES.join(','), multiple: 'multiple', class: 'pic-file', tabindex: '-1', 'aria-hidden': 'true', onchange: function () { add(input.files); input.value = ''; } });
+    var pick = el('button', { type: 'button', text: '附圖片', onclick: function () { input.click(); } });
+    var hint = el('span', { class: 'cap' });
+    var thumbs = el('div', { class: 'thumbs' });
+    function add(files) {
+      var msgs = [];
+      Array.prototype.forEach.call(files || [], function (f) {
+        var m = PIC_TYPES.indexOf(f.type) < 0 ? (f.name || '這個檔案') + ' 不是 PNG、JPG 或 WebP'
+          : f.size > PIC_SIZE ? (f.name || '這張圖') + ' 超過 10 MB'
+          : list.length >= PIC_MAX ? '一次最多 ' + PIC_MAX + ' 張' : '';
+        if (m) { if (msgs.indexOf(m) < 0) msgs.push(m); return; }
+        list.push({ file: f, url: URL.createObjectURL(f), name: f.name || '貼上的截圖' });
+      });
+      paint();
+      err.textContent = msgs.join('；');
+    }
+    function paint() {
+      hint.textContent = '或貼上截圖（⌘V）、把圖拖進來・' + list.length + '/' + PIC_MAX + ' 張';
+      thumbs.textContent = '';
+      list.forEach(function (p, i) {
+        thumbs.append(el('div', { class: 'thumb' },
+          el('img', { src: p.url, alt: '你附的第 ' + (i + 1) + ' 張圖：' + p.name }),
+          el('span', { class: 'n', text: String(i + 1) }),
+          el('button', { type: 'button', class: 'x', text: '✕', 'aria-label': '拿掉第 ' + (i + 1) + ' 張', onclick: function () { try { URL.revokeObjectURL(p.url); } catch (e) {} list.splice(i, 1); err.textContent = ''; paint(); } })));
+      });
+      thumbs.hidden = list.length === 0;
+      pick.disabled = list.length >= PIC_MAX;
+    }
+    function over(e) {
+      var types = e.dataTransfer ? e.dataTransfer.types : null;
+      if (types && Array.prototype.indexOf.call(types, 'Files') >= 0) { e.preventDefault(); bar.classList.add('over'); }
+    }
+    function drop(e) {
+      bar.classList.remove('over');
+      if (!e.dataTransfer || !e.dataTransfer.files || !e.dataTransfer.files.length) return;
+      e.preventDefault();
+      add(e.dataTransfer.files);
+    }
+    [bar, field].forEach(function (t) {
+      if (!t) return;
+      t.addEventListener('dragover', over);
+      t.addEventListener('dragleave', function () { bar.classList.remove('over'); });
+      t.addEventListener('drop', drop);
+    });
+    if (field) field.addEventListener('paste', function (e) {
+      var files = e.clipboardData ? e.clipboardData.files : null;
+      if (files && files.length) { e.preventDefault(); add(files); }
+    });
+    paint();
+    bar.append(el('div', { class: 'row' }, pick, input, hint), thumbs, el('p', { class: 'cap pic-warn', text: '圖片會交給 AI 看：截圖裡不要有密碼、token 或別人的個資。' }), err);
+    return bar;
+  }
+  // What the person said, with the screenshots they attached (the line crew added to it): the words, then each picture.
+  // Words said over several rounds (a 要改 added to the last) carry a line of their own each time: every one is read.
+  function saidWithPics(prefix, text, cls) {
+    text = text || '';
+    var re = /\n?（使用者附了 \d+ 張圖[^）]*?：([^）]*)）/g;
+    var names = [];
+    var m;
+    while ((m = re.exec(text))) (m[1].match(/[0-9a-f]{16}\.(?:png|jpg|webp)/g) || []).forEach(function (n) { if (names.indexOf(n) < 0) names.push(n); });
+    var words = text.replace(re, '');
+    var out = el('div', { class: 'said-pics' }, el('p', { class: cls || 'cap', text: prefix + words }));
+    if (!names.length) return out;
+    if (!WEB) { out.append(el('p', { class: 'cap', text: '（你附了 ' + names.length + ' 張圖，在 crew 網頁看得到）' })); return out; }
+    var row = el('div', { class: 'thumbs' });
+    names.forEach(function (n, i) { row.append(el('a', { class: 'thumb', href: 'uploads/' + n, target: '_blank', rel: 'noopener noreferrer', title: '打開原圖' }, el('img', { src: 'uploads/' + n, alt: '你附的第 ' + (i + 1) + ' 張圖', loading: 'lazy' }))); });
+    out.append(el('p', { class: 'cap', text: '你附的圖（點開看原圖）' }), row);
+    return out;
   }
   // Why the buttons are off, when they are.
   function idle(said) {
@@ -911,7 +1208,7 @@ const SCRIPT = String.raw`<script>
       box.append(rich(q.question));
       if (q.picture && q.picture.html) box.append(picture(q));
       var refs = q.mentions && q.mentions.length ? mentions(q) : null;
-      if (q.state !== 'open') { box.append(el('p', { class: 'cap', text: '你回答了：' + (q.answer || '') })); if (refs) box.append(refs); panel.append(box); return; }
+      if (q.state !== 'open') { box.append(saidWithPics('你回答了：', q.answer || '')); if (refs) box.append(refs); panel.append(box); return; }
       if (sent[key]) { box.append(el('div', { class: 'act' }, el('p', { class: 'said', text: Wk(key, 'crew 記下了，已交給' + q.from + '；這一頁更新中…', '已送出，等 Claude Code 收下交給' + q.from + '；記好之後這一頁會更新。') }), again(key))); if (refs) box.append(refs); panel.append(box); return; }
       if (data.view) {
         if (q.options && q.options.length) {
@@ -957,6 +1254,8 @@ const SCRIPT = String.raw`<script>
         }, function (e) { if (failed(e, said)) back.disabled = false; });
       } });
       var act = el('div', { class: 'act' }, other, go, back, said);
+      var bar = attachBar(key, other);
+      if (bar) act.append(bar);
       box.append(act);
       if (refs) box.append(refs);
       if (idle(said)) { disable(act, true); if (opts) disable(opts, true); }
@@ -1008,7 +1307,7 @@ const SCRIPT = String.raw`<script>
     var said = el('span', { class: 'said' });
     if (sent[key]) { said.textContent = Wk(key, 'crew 記下了；這一頁更新中…', '已送出，等 Claude Code 收下交給 crew；記好之後這一頁會更新。'); return el('div', { class: 'act' }, said, again(key)); }
     if (d.state === 'approved') return el('div', { class: 'act' }, el('span', { class: 'said', text: '你核准了這一版。' }));
-    if (d.state === 'rejected') return el('div', { class: 'act' }, el('span', { class: 'said', text: '你退回了：' + (d.reason || '沒有寫原因') + '。UI/UX 會照原因重畫一份新的。' }));
+    if (d.state === 'rejected') return el('div', { class: 'act' }, saidWithPics('你退回了：', d.reason || '沒有寫原因', 'said'), el('span', { class: 'said', text: 'UI/UX 會照原因重畫一份新的。' }));
     if (d.state === 'drawing') return el('div', { class: 'act' }, el('span', { class: 'said', text: 'UI/UX 還在畫這份的 mockup；畫好之後這一頁會更新，才能核准或退回。' }));
     if (data.view) return el('div', { class: 'act' }, el('span', { class: 'said', text: d.broken ? '這份的 mockup 檔和看板上的版本對不上，不能核准；在 Claude Code 右側面板寫原因退回，UI/UX 會重畫。' : '等你在 Claude Code 右側面板「待你決定」核准或退回。' }));
     var reason = el('input', { type: 'text', id: 'reason-' + d.id, maxlength: '500', placeholder: '退回原因：要改什麼', 'aria-label': '退回原因', oninput: function () { drafts[key] = reason.value; keep(); } });
@@ -1022,6 +1321,8 @@ const SCRIPT = String.raw`<script>
       send(key, head + '退回 ' + d.id + ver + '\n原因：' + r, d.code, box, said, 'rejected');
     } });
     var act = el('div', { class: 'act' }, approve, reason, reject, said);
+    var bar = attachBar(key, reason);
+    if (bar) act.append(bar);
     if (idle(said)) disable(act, true);
     else if (d.broken) { approve.disabled = true; said.textContent = '這份的 mockup 檔和看板上的版本對不上，不能核准；可以寫原因退回，UI/UX 會重畫。'; }
     return act;
@@ -1050,7 +1351,9 @@ const SCRIPT = String.raw`<script>
     } else box.append(el('div', { class: 'placeholder', text: d.broken ? '這份的 mockup 檔和看板上的版本對不上（可能被改過），所以不顯示。' : 'UI/UX 還在畫這份的 mockup。' }), text);
     box.append(designActions(d, box));
     detail.append(box);
-    panel.append(el('div', { class: 'review' }, nav, detail));
+    var block = el('div', { class: 'review', 'data-tab': 'designs', 'data-open': d.id }, nav, detail);
+    panel.append(block);
+    backCols(block);
   }
 
 
@@ -1060,30 +1363,25 @@ const SCRIPT = String.raw`<script>
   var LIGHT = '<scr' + 'ipt>(function(){var pins=[];function clear(){pins.forEach(function(p){p.remove()});pins=[];[].forEach.call(document.querySelectorAll("[data-crew-lit]"),function(e){e.style.outline=e.getAttribute("data-crew-lit");e.style.outlineOffset="";e.removeAttribute("data-crew-lit")})}'
     + 'function seen(e){var r=e.getBoundingClientRect();return r.width>0&&r.height>0}function sel(a,id){return "["+a+"~=\\""+String(id).replace(/[^A-Za-z0-9_-]/g,"")+"\\"]"}'
     // A frame just shown (a folded design opened, a first load) may not have its size yet: what is marked but not on screen is tried again, and again when the frame is resized, before it is told as not marked.
+    // The first one lit is brought to the middle of each box that scrolls it in the mockup (across too, when it is out of sight sideways) and of the mockup's own page, and no further: crew's page around the mockup does not move. One fixed on screen moves no page behind it.
     + 'var want=null,tries=0,timer=0,shown=null;function light(){if(!want)return;var d=want;clear();var q=sel("data-crew-check",d.crewLight);var es=[].slice.call(document.querySelectorAll(q));if(shown!==d.crewLight&&es.length&&!es.some(seen)){shown=d.crewLight;var s=document.querySelector(sel("data-crew-show",d.crewLight));if(s)s.click()}clearTimeout(timer);'
-    + 'timer=setTimeout(function(){if(want!==d)return;var lit=[].slice.call(document.querySelectorAll(q)).filter(seen);if(!lit.length&&es.length&&tries<8){tries+=1;timer=setTimeout(light,150);return}lit.forEach(function(e,i){e.setAttribute("data-crew-lit",e.style.outline||"");e.style.outline="3px solid #2f5fd0";e.style.outlineOffset="2px";if(i===0){e.scrollIntoView({block:"center"});var r=e.getBoundingClientRect();var p=document.createElement("div");p.textContent=String(d.n);p.style.cssText="position:absolute;z-index:2147483647;background:#2f5fd0;color:#fff;font:700 12px/22px system-ui;width:22px;height:22px;border-radius:11px;text-align:center;pointer-events:none;left:"+(r.left+scrollX-11)+"px;top:"+(r.top+scrollY-11)+"px";document.body.appendChild(p);pins.push(p)}});parent.postMessage({crewLit:lit.length,crewFor:d.crewLight},"*")},80)}'
+    + 'timer=setTimeout(function(){if(want!==d)return;var lit=[].slice.call(document.querySelectorAll(q)).filter(seen);if(!lit.length&&es.length&&tries<8){tries+=1;timer=setTimeout(light,150);return}lit.forEach(function(e,i){e.setAttribute("data-crew-lit",e.style.outline||"");e.style.outline="3px solid #2f5fd0";e.style.outlineOffset="2px";if(i===0){var fx=getComputedStyle(e).position==="fixed";for(var sc=e.parentElement;!fx&&sc&&sc!==document.documentElement;sc=sc.parentElement){var cs=getComputedStyle(sc),ar=sc.getBoundingClientRect(),er=e.getBoundingClientRect();if(/auto|scroll|overlay/.test(cs.overflowY)&&sc.scrollHeight>sc.clientHeight)sc.scrollTop+=er.top-ar.top-sc.clientTop-(sc.clientHeight-er.height)/2;er=e.getBoundingClientRect();var lx=er.left-ar.left-sc.clientLeft;if(/auto|scroll|overlay/.test(cs.overflowX)&&sc.scrollWidth>sc.clientWidth&&(lx<0||lx+er.width>sc.clientWidth))sc.scrollLeft+=lx-(sc.clientWidth-er.width)/2;if(cs.position==="fixed")fx=true}if(!fx){var se=document.scrollingElement||document.documentElement,q=e.getBoundingClientRect();se.scrollTop+=q.top-(innerHeight-q.height)/2;if(q.left<0||q.right>innerWidth)se.scrollLeft+=q.left-(innerWidth-q.width)/2}var r=e.getBoundingClientRect();var p=document.createElement("div");p.textContent=String(d.n);p.style.cssText="position:absolute;z-index:2147483647;background:#2f5fd0;color:#fff;font:700 12px/22px system-ui;width:22px;height:22px;border-radius:11px;text-align:center;pointer-events:none;left:"+(r.left+scrollX-11)+"px;top:"+(r.top+scrollY-11)+"px";document.body.appendChild(p);pins.push(p)}});parent.postMessage({crewLit:lit.length,crewFor:d.crewLight},"*")},80)}'
     + 'addEventListener("message",function(m){var d=m.data;if(!d||typeof d.crewLight!=="string")return;want=d;tries=0;light()});addEventListener("resize",function(){if(want&&!pins.length){tries=0;light()}})})();</scr' + 'ipt>';
-  var accFrame = null;
-  var accNote = null;
-  var accNoteSay = '';
-  var accLight = null;
+  // Each item's design, framed: what it says back (lit or not) goes to that item's own note.
+  var accFrames = [];
   window.addEventListener('message', function (e) {
-    if (!accFrame || e.source !== accFrame.contentWindow || !e.data || typeof e.data.crewLit !== 'number') return;
-    if (accNote) accNote.textContent = e.data.crewLit > 0 ? '' : accNoteSay;
+    if (!e.data || typeof e.data.crewLit !== 'number') return;
+    accFrames.forEach(function (x) {
+      if (x.f.contentWindow !== e.source) return;
+      x.note.textContent = e.data.crewLit > 0 ? '' : x.say;
+      if (keptFrames[x.k]) keptFrames[x.k].said = x.note.textContent;
+    });
   });
   function accChip(a) {
-    if (sent['a:' + a.feature]) return el('span', { class: 'chip sent', text: sent['a:' + a.feature] === 'passed' ? Wk('a:' + a.feature, 'crew 已記下通過', '已送出通過，等收下', true) : Wk('a:' + a.feature, 'crew 已記下要改', '已送出要改，等收下', true) });
-    var s = ACC[a.state] || ACC.waiting;
+    var was = sent['a:' + a.feature];
+    if (was) return el('span', { class: 'chip sent', text: was === 'passed' ? Wk('a:' + a.feature, 'crew 已記下通過', '已送出通過，等收下', true) : was === 'mine' ? Wk('a:' + a.feature, 'crew 已拉回給你驗', '已送出，等收下', true) : Wk('a:' + a.feature, 'crew 已記下要改', '已送出要改，等收下', true) });
+    var s = (a.ship && (a.state === 'passed' || a.state === 'auto' || a.ship.prodWait) && shipWord(a.ship)) || ACC[a.state] || ACC.waiting;
     return el('span', { class: 'chip ' + s[1], text: s[0] });
-  }
-  // QA's screenshots are the real screen and come first; the approved design, which the app may not match, comes last.
-  function accModes(a) {
-    var m = [];
-    if (a.items.some(function (it) { return it.desktop; })) m.push(['desktop', 'QA 桌機']);
-    if (a.items.some(function (it) { return it.phone; })) m.push(['phone', 'QA 手機']);
-    if (a.items.some(function (it) { return it.api; })) m.push(['api', 'QA 呼叫的 API']);
-    if (a.screens.length) m.push(['design', m.length ? '設計稿（核准時）' : '設計稿']);
-    return m;
   }
   function litApi(text, fields) {
     var box = el('pre', { class: 'api' });
@@ -1095,125 +1393,263 @@ const SCRIPT = String.raw`<script>
     });
     return box;
   }
-  function accStage(a, n) {
-    var it = a.items[n];
-    var modes = accModes(a);
-    var mode = accMode[a.feature];
-    if (!modes.some(function (m) { return m[0] === mode; })) mode = modes.length ? modes[0][0] : null;
-    var wrap = el('div', { class: 'panel acc-stage' });
-    if (!mode) return wrap;
-    var bar = el('div', { class: 'views', role: 'group', 'aria-label': '看哪一個畫面' });
-    modes.forEach(function (m) { bar.append(el('button', { type: 'button', 'aria-pressed': String(m[0] === mode), text: m[1], onclick: function () { accMode[a.feature] = m[0]; draw(); } })); });
-    wrap.append(bar);
-    var stage = el('div', { class: 'stage' });
-    accFrame = null;
-    accLight = null;
-    accNote = el('p', { class: 'cap' });
+  // Each screenshot's picture, kept by where it shows from one drawing to the next: a redraw puts the loaded picture back at its size, so the card does not jump.
+  var imgKept = {};
+  function keptImg(src, alt, slot) {
+    var k = slot + '|' + src;
+    var img = imgKept[k];
+    if (!img) img = imgKept[k] = el('img', { src: src, alt: alt, loading: 'lazy' });
+    img.alt = alt;
+    return img;
+  }
+  // A screenshot with the spot it is about framed, placed by the picture's own size: it stays on the spot at any width.
+  function shotBox(sh, n, alt, slot) {
+    var holder = el('div', { class: 'shot' });
+    var img = keptImg('checks/' + sh.file, alt, slot);
+    holder.append(img);
+    var place = function () {
+      if (!sh.box || !img.naturalWidth || !img.naturalHeight) return;
+      var w = img.naturalWidth, h = img.naturalHeight;
+      var pc = function (v, of) { return (Math.max(0, Math.min(v, of)) / of * 100).toFixed(3) + '%'; };
+      var x = Math.max(0, Math.min(sh.box.x, w)), y = Math.max(0, Math.min(sh.box.y, h));
+      holder.append(el('div', { class: 'spot', style: 'left:' + pc(x, w) + ';top:' + pc(y, h) + ';width:' + pc(Math.min(sh.box.width, w - x), w) + ';height:' + pc(Math.min(sh.box.height, h - y), h) }));
+      if (n) holder.append(el('span', { class: 'pin', text: String(n), style: 'left:' + pc(sh.box.x, w) + ';top:' + pc(sh.box.y, h) }));
+    };
+    if (img.complete && img.naturalWidth) place(); else img.addEventListener('load', place, { once: true });
+    return holder;
+  }
+  // One item's pictures: QA's screenshots are the real screen and come first; the approved design, which the app may not match, comes last.
+  function accModes(a, it) {
+    var m = [];
+    if (it.desktop) m.push(['desktop', 'QA 桌機']);
+    if (it.phone) m.push(['phone', 'QA 手機']);
+    if (it.api) m.push(['api', 'QA 呼叫的 API']);
+    if (a.screens.length) m.push(['design', m.length ? '設計稿（核准時）' : '設計稿']);
+    return m;
+  }
+  function accPicture(a, it, i) {
+    var modes = accModes(a, it);
+    if (!modes.length) return null;
+    var key = a.feature + '#' + i;
+    var mode = accMode[key];
+    if (!modes.some(function (m) { return m[0] === mode; })) mode = modes[0][0];
+    var wrap = el('div', { class: 'acc-pic' });
+    if (modes.length > 1) {
+      var bar = el('div', { class: 'views', role: 'group', 'aria-label': '第 ' + (i + 1) + ' 件看哪一個畫面' });
+      modes.forEach(function (m) { bar.append(el('button', { type: 'button', 'aria-pressed': String(m[0] === mode), text: m[1], onclick: function () { accMode[key] = m[0]; draw(); } })); });
+      wrap.append(bar);
+    }
     if (mode === 'design') {
-      var shots = modes.some(function (m) { return m[0] === 'desktop' || m[0] === 'phone'; });
-      accNoteSay = a.qa.app ? '設計稿上沒有標出這一件的位置：看下面的清單' + (shots ? '，或切到 QA 的截圖。' : '。') : '設計稿上沒有標出這一件的位置：看上面每一件的「怎麼看」。';
-      if (shots) wrap.append(el('p', { class: 'cap', text: '這是核准時的設計稿，不是 app 的實際畫面；實際畫面看 QA 的截圖。' }));
-      var d = a.screens[0];
-      var f = el('iframe', { class: 'mock', sandbox: 'allow-scripts', title: d.id + ' ' + d.title + '（標出第 ' + (n + 1) + ' 件）', referrerpolicy: 'no-referrer' });
-      var lightUp = function () { if (it && f.contentWindow) f.contentWindow.postMessage({ crewLight: it.criterion, n: n + 1 }, '*'); };
-      f.addEventListener('load', lightUp);
-      var put = function (h) { f.srcdoc = h + LIGHT; };
-      var want = fileKey(d.id);
-      if (html[d.id] !== undefined) put(html[d.id]);
-      else fetch(d.file, { cache: 'no-store' }).then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(function (j) {
-        if (fileKey(d.id) !== want) return;
-        html[d.id] = typeof j.html === 'string' ? j.html : '';
-        htmlKey[d.id] = want;
-        put(html[d.id]);
-      }).catch(function () { f.replaceWith(el('div', { class: 'placeholder', text: '讀不到這份設計稿（' + d.file + '），' + W('重新整理整個網頁看看；還是一樣，在 Claude Code 對大腦說一聲。', '請大腦重新發佈這一頁。') })); });
-      accFrame = f;
-      accLight = lightUp;
-      stage.append(f);
-      wrap.append(stage);
-      if (a.screens.length > 1) wrap.append(el('p', { class: 'cap', text: '這個功能還有其他畫面：' + a.screens.slice(1).map(function (s) { return s.id + ' ' + s.title; }).join('、') + '（在「設計稿」分頁看）。' }));
-      wrap.append(accNote);
+      var shots = !!(it.desktop || it.phone);
+      // With no screenshot the design is all there is: folded, drawn only once opened, and folded again at will.
+      if (!shots) { wrap.append(mockFold(a, it.criterion, i + 1, key)); return wrap; }
+      wrap.append(el('p', { class: 'cap', text: '這是核准時的設計稿，不是 app 的實際畫面；實際畫面看 QA 的截圖。' }));
+      mockFrame(a, it.criterion, i + 1, '設計稿上沒有標出這一件的位置：切到 QA 的截圖看。').forEach(function (n) { wrap.append(n); });
       return wrap;
     }
     if (mode === 'api') {
-      var withApi = it && it.api ? it : a.items.filter(function (x) { return x.api; })[0];
-      wrap.append(el('p', { class: 'cap', text: 'QA 送出的請求' }), litApi(withApi.api.request, []), el('p', { class: 'cap', text: '拿到的回應（要你看的欄位標出來了）' }), litApi(withApi.api.response, withApi.api.lit || []));
+      wrap.append(el('p', { class: 'cap', text: 'QA 送出的請求' }), litApi(it.api.request, []), el('p', { class: 'cap', text: '拿到的回應（要你看的欄位標出來了）' }), litApi(it.api.response, it.api.lit || []));
       return wrap;
     }
-    var shotOf = function (x) { return x ? (mode === 'desktop' ? x.desktop : x.phone) : null; };
-    var sh = shotOf(it) || shotOf(a.items.filter(function (x) { return shotOf(x); })[0]);
-    var holder = el('div', { class: 'shot' });
-    var img = el('img', { src: 'checks/' + sh.file, alt: 'QA 的' + (mode === 'desktop' ? '桌機' : '手機') + '截圖' });
-    holder.append(img);
-    var place = function () {
-      Array.prototype.forEach.call(holder.querySelectorAll('.spot, .pin'), function (x) { x.remove(); });
-      if (!sh.box || !img.naturalWidth) return;
-      var k = img.clientWidth / img.naturalWidth;
-      holder.append(el('div', { class: 'spot', style: 'left:' + sh.box.x * k + 'px;top:' + sh.box.y * k + 'px;width:' + sh.box.width * k + 'px;height:' + sh.box.height * k + 'px' }));
-      holder.append(el('span', { class: 'pin', text: String(n + 1), style: 'left:' + sh.box.x * k + 'px;top:' + sh.box.y * k + 'px' }));
-    };
-    img.addEventListener('load', place);
-    // One listener for the page: each draw replaces the last one's, so redraws do not pile them up.
-    if (accResize) window.removeEventListener('resize', accResize);
-    accResize = place;
-    window.addEventListener('resize', place);
-    stage.append(holder);
-    wrap.append(stage);
-    if (shotOf(it) !== sh) wrap.append(el('p', { class: 'cap', text: '第 ' + (n + 1) + ' 件沒有這個寬度的截圖，先顯示別件的。' }));
+    var sh = mode === 'desktop' ? it.desktop : it.phone;
+    wrap.append(el('div', { class: 'stage' }, shotBox(sh, i + 1, 'QA 的' + (mode === 'desktop' ? '桌機' : '手機') + '截圖，框出第 ' + (i + 1) + ' 件', a.feature + '#' + i + mode)));
     return wrap;
   }
-  // One thing's own pictures, small: its desktop and phone screenshots, or the API QA called. Pressed, the screen above shows it large.
-  function accThumbs(a, it, i) {
-    if (!a.qa.app) return null;
-    var row = el('div', { class: 'thumbs', role: 'group', 'aria-label': '第 ' + (i + 1) + ' 件的截圖' });
-    var show = function (mode) {
-      return function () {
-        accLit[a.feature] = i;
-        accMode[a.feature] = mode;
-        accFocus = true;
-        draw();
-      };
-    };
-    var cur = (accLit[a.feature] || 0) === i;
-    // The view the screen above shows, as it picks it: the one pressed last, or the first this feature has.
-    var modes = accModes(a);
-    var shown = accMode[a.feature];
-    if (!modes.some(function (m) { return m[0] === shown; })) shown = modes.length ? modes[0][0] : null;
-    [['desktop', '桌機'], ['phone', '手機']].forEach(function (m) {
-      var sh = it[m[0]];
-      if (!sh || !sh.file) return;
-      row.append(el('button', { type: 'button', class: 'thumb ' + m[0], 'aria-pressed': String(cur && shown === m[0]), 'aria-label': '放大第 ' + (i + 1) + ' 件的' + m[1] + '截圖', onclick: show(m[0]) },
-        el('img', { src: 'checks/' + sh.file, alt: '', loading: 'lazy' }),
-        el('span', { class: 'tl', text: m[1] })));
-    });
-    if (it.api) {
-      var first = String(it.api.request || '').split('\n')[0];
-      row.append(el('button', { type: 'button', class: 'thumb api', 'aria-pressed': String(cur && shown === 'api'), 'aria-label': '看第 ' + (i + 1) + ' 件 QA 呼叫的 API', onclick: show('api') },
-        el('span', { class: 'tl', text: 'API' }),
-        el('code', { text: first.length > 60 ? first.slice(0, 60) + '…' : first }),
-        it.api.lit && it.api.lit.length ? el('span', { class: 'cap', text: '看：' + it.api.lit.join('、') }) : null));
+  // The approved design in a frame, the item's spot lit on it (none for crit ''): the frame, its note, and the feature's other screens named.
+  function mockFrame(a, crit, n, say) {
+    var d = a.screens[0];
+    var note = el('p', { class: 'cap' });
+    var fk = a.feature + '|' + crit + '|' + n + '|' + d.id + '|' + fileKey(d.id);
+    var kept = keptFrames[fk];
+    if (kept) {
+      note.textContent = kept.said;
+      if (crit) accFrames.push({ f: kept.f, note: note, say: say, k: fk });
+      return frameOut(a, el('div', { class: 'stage', 'data-frame': fk }), note);
     }
-    if (!row.childNodes.length) return el('p', { class: 'cap thumbs-none', text: '這一件 QA 沒有附截圖。' });
-    return row;
+    var f = el('iframe', { class: 'mock', sandbox: 'allow-scripts', title: d.id + ' ' + d.title + (crit ? '（標出第 ' + n + ' 件）' : ''), referrerpolicy: 'no-referrer' });
+    if (crit) f.addEventListener('load', function () { if (f.contentWindow) f.contentWindow.postMessage({ crewLight: crit, n: n }, '*'); });
+    var put = function (h) { f.srcdoc = h + LIGHT; };
+    var want = fileKey(d.id);
+    if (html[d.id] !== undefined) put(html[d.id]);
+    else fetch(d.file, { cache: 'no-store' }).then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(function (j) {
+      if (fileKey(d.id) !== want) return;
+      html[d.id] = typeof j.html === 'string' ? j.html : '';
+      htmlKey[d.id] = want;
+      put(html[d.id]);
+    }).catch(function () { delete keptFrames[fk]; f.replaceWith(el('div', { class: 'placeholder', text: '讀不到這份設計稿（' + d.file + '），' + W('重新整理整個網頁看看；還是一樣，在 Claude Code 對大腦說一聲。', '請大腦重新發佈這一頁。') })); });
+    keptFrames[fk] = { f: f, said: '' };
+    if (crit) accFrames.push({ f: f, note: note, say: say, k: fk });
+    return frameOut(a, el('div', { class: 'stage', 'data-frame': fk }, f), note);
   }
-  function accItems(a, n, ta) {
+  function frameOut(a, stage, note) {
+    var out = [stage, note];
+    if (a.screens.length > 1) out.push(el('p', { class: 'cap', text: '這個功能還有其他畫面：' + a.screens.slice(1).map(function (s) { return s.id + ' ' + s.title; }).join('、') + '（在「設計稿」分頁看）。' }));
+    return out;
+  }
+  // The design frames on the cards, kept across redraws (crew's page updates every few seconds while it walks): moved, not made again, where the browser can (moveBefore), so one open does not reload, blink or lose where it was scrolled.
+  var keptFrames = {};
+  var park = null;
+  function parkFrames() {
+    if (typeof Element.prototype.moveBefore !== 'function') return;
+    if (!park) { park = el('div', { 'aria-hidden': 'true', style: 'position:fixed;left:-99999px;top:0;visibility:hidden;pointer-events:none' }); document.body.append(park); }
+    park.style.width = main.clientWidth + 'px';
+    Object.keys(keptFrames).forEach(function (k) {
+      var f = keptFrames[k].f;
+      if (f.isConnected && f.parentNode !== park) { try { park.moveBefore(f, null); } catch (e) {} }
+    });
+  }
+  function placeFrames(root) {
+    var used = {};
+    [].forEach.call(root.querySelectorAll('[data-frame]'), function (spot) {
+      var k = spot.getAttribute('data-frame');
+      var x = keptFrames[k];
+      if (!x) return;
+      used[k] = true;
+      if (x.f.parentNode === spot) return;
+      if (x.f.isConnected && typeof spot.moveBefore === 'function') { try { spot.moveBefore(x.f, null); return; } catch (e) {} }
+      spot.append(x.f);
+    });
+    Object.keys(keptFrames).forEach(function (k) { if (!used[k]) { var f = keptFrames[k].f; if (f.parentNode) f.parentNode.removeChild(f); delete keptFrames[k]; } });
+  }
+  function mockFold(a, crit, n, key) {
+    var fold = el('details', { class: 'mockd' }, el('summary', { text: '看設計稿（核准時的樣子，不是 app 的實際畫面）' }));
+    if (accMockOpen[key]) { fold.open = true; mockFrame(a, crit, n, '設計稿上沒有標出這一件的位置：' + (a.items[n - 1] && a.items[n - 1].how ? '照上面的「怎麼看」找。' : '照上面 QA 寫的找。')).forEach(function (x) { fold.append(x); }); }
+    fold.addEventListener('toggle', function () { if (fold.open !== !!accMockOpen[key]) { accMockOpen[key] = fold.open; draw(); } });
+    return fold;
+  }
+  // Nothing to look at item by item: what QA saw is still here, its screenshot of the feature and the approved design folded.
+  function accGlance(a) {
+    var cs = (a.cases || []).filter(function (c) { return c.shot; });
+    var pick = cs.filter(function (c) { return c.qa === 'passed'; })[0] || cs[0];
+    if (!pick && !a.screens.length) return null;
+    var box = el('div', { class: 'acc-pic glance' });
+    if (pick) box.append(el('p', { class: 'cap', text: 'QA 的截圖：' + pick.id + ' ' + pick.title + (cs.length > 1 ? '（其他 test case 的截圖在下面「QA 驗的結果」）' : '') }), el('div', { class: 'stage' }, el('div', { class: 'shot' }, keptImg('checks/' + pick.shot, pick.id + ' 的截圖', 'g:' + a.feature))));
+    if (a.screens.length) box.append(mockFold(a, '', 0, a.feature + '#glance'));
+    return box;
+  }
+  // Why the person looks at this one themselves, from QA's results on its criterion.
+  function accWhy(a, it) {
+    if (!a.qa.app && !a.qa.unseen) return 'QA 沒有在 app 裡操作';
+    var cs = (a.cases || []).filter(function (c) { return c.criteria.indexOf(it.criterion) >= 0 && c.qa !== 'tick' && c.qa !== 'out'; });
+    if (cs.some(function (c) { return c.qa === 'failed'; })) return 'QA 看到沒過，要你確認';
+    var off = cs.filter(function (c) { return c.qa === 'blocked' || c.qa === 'none'; });
+    if (off.length) return 'QA 在 app 裡驗不到' + (off[0].note ? '：' + off[0].note.replace(/^(在 ?app ?裡)?(看不到|驗不到|沒辦法操作|無法操作)[：:]\s*/, '') : '');
+    return cs.length ? 'QA 驗過了，要你自己判斷' : '';
+  }
+  // The walk the person asked for while crew's app came up, by feature: it goes once the app is up. A walk just sent is watched closely a while.
+  var accWalkWant = {};
+  var walkSent = 0;
+  // An item's ［打開這一頁］ just pressed, by feature#item: it stays pressed till crew's answer is on the page.
+  var walkPress = {};
+  function upFor(app) { return !!app && app.mine && (app.state === 'up' || app.state === 'theirs'); }
+  function walkWords(a, w, i) {
+    var want = accWalkWant[a.feature];
+    if (want && want.n === i + 1) return 'app 開好之後，crew 會開一個 Chrome 視窗走到這一件。';
+    if (!w || w.item !== i + 1) return '';
+    if (w.state === 'starting') return 'crew 正在開一個 Chrome 視窗…';
+    if (w.state === 'walking') return '照 QA 的步驟走：第 ' + w.n + '/' + w.of + ' 步（' + (w.said || '') + '）…';
+    if (w.state === 'there') return '走到了：在 crew 開的 Chrome 視窗裡（全新的設定檔，跟你平常用的瀏覽器分開），接下來交給你操作。走的時候 crew 擋掉了這台電腦以外的網址（外部字型、腳本），畫面少了樣式就重新整理一次。這個視窗只拿來驗收，不要在裡面登入你自己的帳號。';
+    if (w.state === 'stuck') return '走到第 ' + w.n + '/' + w.of + ' 步（' + (w.said || '') + '）走不下去：' + (w.why || '原因不明') + '。視窗停在那裡，接下來' + (a.items[i] && a.items[i].how ? '照「怎麼看」' : '') + '自己點。';
+    if (w.state === 'failed') return '沒有走成：' + (w.why || '原因不明') + '。';
+    return '';
+  }
+  // ［打開這一頁］ on an item: crew walks QA's way to it in a Chrome window of its own (the app started first); with no way kept, the page QA named.
+  function accItemGo(a, it, i) {
+    var open = a.open || {};
+    var where = a.where || {};
+    var w = open.walk || null;
+    var k = a.feature + '#' + (i + 1);
+    var row = el('div', { class: 'go-row' });
+    var said = el('span', { class: 'cap', text: appSaid[k] || '' });
+    var app = open.app || null;
+    var turn = a.state === 'waiting' || a.state === 'again';
+    var walks = appOpens(a) && (a.walks || []).indexOf(i + 1) >= 0;
+    if (walks && (turn || upFor(app))) {
+      var busy = (w && w.item === i + 1 && (w.state === 'starting' || w.state === 'walking')) || (accWalkWant[a.feature] && accWalkWant[a.feature].n === i + 1) || Date.now() - (walkPress[k] || 0) < 4000;
+      var b = el('button', { type: 'button', class: 'go', text: busy ? '走過去中…' : '打開這一頁 ↗', onclick: function () { accWalk(a, i, said, row); } });
+      if (busy || (app && app.state === 'closing') || can !== 'available') b.disabled = true;
+      row.append(b);
+      if ((a.resubmits || []).indexOf(i + 1) >= 0) row.append(el('span', { class: 'cap', text: (a.direct || []).indexOf(i + 1) >= 0
+        ? 'QA 走到這一件的路上可能改過資料（按過按鈕、填過東西）：crew 登入後先直接打開這一頁（QA 截圖時開著的選單或對話框，要' + (it.how ? '照「怎麼看」' : '') + '自己點開）；打不開才照 QA 的步驟走，那樣可能會再做一次（例如再新增一筆資料）。'
+        : 'QA 走到這一件的路上可能改過資料（按過按鈕、填過東西）：crew 會照 QA 的步驟走，可能會再做一次（例如再新增一筆資料）。' }));
+    } else {
+      var href = pageHref(open.url, where.page);
+      if (href) row.append(el('a', { class: 'btn', href: href, target: '_blank', rel: 'noopener noreferrer', text: href !== pageHref(open.url, '') ? '打開這一頁 ↗' : '打開 app ↗' }));
+      if (href && appOpens(a)) row.append(el('span', { class: 'cap', text: 'QA 沒有留下走到這一件的步驟：連結打開 QA 寫的那一頁，要先登入就先登入。' }));
+    }
+    var ws = walkWords(a, w, i);
+    if (ws) row.append(el('span', { class: 'walk ' + (w && w.item === i + 1 ? w.state : 'wait'), role: 'status', text: ws }));
+    row.append(said);
+    return row.childNodes.length > 1 || said.textContent ? row : null;
+  }
+  function accWalk(a, i, said, row) {
+    var up = upFor((a.open || {}).app);
+    var k = a.feature + '#' + (i + 1);
+    delete appSaid[k];
+    if (up) walkSent = Date.now(); else accWalkWant[a.feature] = { n: i + 1, at: Date.now() };
+    walkPress[k] = Date.now();
+    setTimeout(function () { try { redraw(); } catch (e) {} }, 4100);
+    said.textContent = '送出中…';
+    disable(row, true);
+    comments.sendToClaude({ anchor: null, text: up ? 'crew 驗收 app：走到 ' + a.feature + ' ' + (i + 1) : 'crew 驗收 app：開 ' + a.feature }).then(function () {
+      try { draw(); } catch (e) { if (window.console) console.error(e); }
+      reload();
+      appWatch();
+    }, function (e) {
+      delete accWalkWant[a.feature];
+      delete walkPress[k];
+      if (failed(e, said)) disable(row, can !== 'available');
+      appSaid[k] = said.textContent;
+    });
+  }
+  // Once crew's app is up, the walk the person asked for while it came up goes; a start that failed drops it.
+  function accWalks() {
+    Object.keys(accWalkWant).forEach(function (f) {
+      var want = accWalkWant[f];
+      var a = (data.accept || []).filter(function (x) { return x.feature === f; })[0];
+      var app = a && a.open && a.open.app;
+      if (a && upFor(app)) {
+        delete accWalkWant[f];
+        walkSent = Date.now();
+        comments.sendToClaude({ anchor: null, text: 'crew 驗收 app：走到 ' + f + ' ' + want.n }).then(function () { reload(); appWatch(); }, function (e) {
+          appSaid[f + '#' + want.n] = '沒有走過去：' + ((e && e.message) || '送不到 crew') + '。再按一次［打開這一頁］。';
+          try { draw(); } catch (x) {}
+        });
+        return;
+      }
+      if (!a || (app && app.mine && (app.state === 'failed' || app.state === 'closing')) || (!(app && app.mine) && Date.now() - want.at > 60000)) {
+        delete accWalkWant[f];
+        try { draw(); } catch (x) {}
+      }
+    });
+  }
+  function accItems(a, ta) {
     var ol = el('ol', { class: 'items' });
+    var turn = a.state === 'waiting' || a.state === 'again';
+    // A report from before QA had to frame each item apart: an item on an earlier one's very spot says so.
+    var spots = {};
     a.items.forEach(function (it, i) {
-      var b = el('button', { type: 'button', class: 'it', 'aria-current': String(i === n), onclick: function () { accLit[a.feature] = i; draw(); } },
-        el('span', { class: 'pin', text: String(i + 1) }),
-        el('span', { class: 'ask', text: it.ask }),
-        it.how ? el('span', { class: 'how' }, el('b', { text: '怎麼看：' }), it.how) : null,
-        it.saw ? el('span', { class: 'sub', text: 'QA 看到：' + it.saw }) : null,
-        el('span', { class: 'sub', text: it.criterion + (it.criterionText ? ' ' + it.criterionText : '') }));
-      var li = el('li', {}, b);
-      // Each thing to look at with its own pictures: pressed, the screen above shows it large, at that width.
-      var thumbs = accThumbs(a, it, i);
-      if (thumbs) li.append(thumbs);
-      if (ta && (a.state === 'waiting' || a.state === 'again')) li.append(el('button', { type: 'button', class: 'fixit', text: '這項要改', onclick: function () {
+      var why = accWhy(a, it);
+      var sh = it.desktop || it.phone;
+      var sk = sh ? sh.file + '|' + (sh.box ? [sh.box.x, sh.box.y, sh.box.width, sh.box.height].join(',') : '-') : '';
+      var same = sk && spots[sk] !== undefined ? spots[sk] : -1;
+      if (sk && same < 0) spots[sk] = i;
+      var body = el('div', { class: 'ib' },
+        why ? el('span', { class: 'chip why', text: '為什麼要你看：' + why }) : null,
+        it.how ? el('p', { class: 'how' }, el('b', { text: '怎麼看：' }), it.how) : null,
+        accItemGo(a, it, i),
+        same >= 0 ? el('p', { class: 'cap', text: 'QA 這一輪的回報裡，這一件和第 ' + (same + 1) + ' 件用的是同一張截圖、同一個框：截圖看不出差別，照' + (it.how ? '「怎麼看」和' : '') + '「QA 看到」看。QA 下一輪會分開框。' }) : null,
+        it.saw ? el('p', { class: 'sub', text: 'QA 看到：' + it.saw }) : null,
+        el('p', { class: 'sub', text: '對應 ' + it.criterion + (it.criterionText ? ' ' + it.criterionText : '') }));
+      if (ta && turn) body.append(el('button', { type: 'button', class: 'fixit', text: '這項要改', onclick: function () {
         var head = '第 ' + (i + 1) + ' 件（' + it.ask + '）：';
         ta.value = (ta.value ? ta.value.replace(/\s+$/, '') + '\n' : '') + head;
         drafts['a:' + a.feature] = ta.value; codes['a:' + a.feature] = a.code; keep();
         ta.focus();
       } }));
+      var li = el('li', { class: 'item' }, el('div', { class: 'ih' }, el('span', { class: 'pin', text: String(i + 1) }), el('span', { class: 'ask', text: it.ask })), body);
+      var pic = accPicture(a, it, i);
+      if (pic) li.append(pic);
       ol.append(li);
     });
     return ol;
@@ -1222,7 +1658,18 @@ const SCRIPT = String.raw`<script>
     var key = 'a:' + a.feature;
     var said = el('span', { class: 'said' });
     if (sent[key]) { said.textContent = Wk(key, 'crew 記下了；這一頁更新中…', '已送出，等 Claude Code 收下交給 crew；記好之後這一頁會更新。'); return { node: el('div', { class: 'act' }, said, again(key)) }; }
+    if ((a.state === 'passed' || a.state === 'auto') && shipLive(a.ship)) return accAfter(a, box, key, said);
     if (a.state === 'passed') return { node: el('div', { class: 'act' }, accConfirm(a, {}), el('span', { class: 'said', text: '你通過了這個功能。' })) };
+    // Held back while its evidence comes in: nothing of it is theirs yet.
+    if (a.state === 'proving') return { node: el('div', { class: 'act' }, el('span', { class: 'said', text: 'crew 還在補證據：上面「沒有證據」的驗收條件，等自動測試跑過、每個 test case 都有結果，才交給你驗收。這段時間你不用做任何事。' })) };
+    // Passed by crew itself: its evidence is above; the person can take it back to look at it themselves.
+    if (a.state === 'auto') {
+      if (data.view) return { node: el('div', { class: 'act' }, el('span', { class: 'said', text: 'crew 自動通過：沒有要你看的畫面，每個 test case 都有證據。要自己驗的話，在 Claude Code 右側面板總覽的「crew 自動通過」按［我要自己驗］。' })) };
+      var mine = el('button', { type: 'button', text: '我要自己驗', onclick: function () { send(key, 'crew 驗收：自己驗 ' + a.feature, a.code, box, said, 'mine'); } });
+      var row = el('div', { class: 'acc-act' }, el('p', { class: 'cap', text: 'crew 自動通過：這個功能沒有要你看的畫面，每個 test case 都有證據（上面每條驗收條件是誰驗的、下面每個 test case 的結果）。覺得不對就按［我要自己驗］，它會回到「待你驗收」給你看過再決定。' }), el('div', { class: 'row' }, mine, said));
+      if (idle(said)) disable(row, true);
+      return { node: row };
+    }
     if (a.state === 'fixing') return { node: el('div', { class: 'act' }, el('span', { class: 'said', text: 'Tech lead 照你說的開修正任務，排在還沒開工的任務前面；改好、QA 再看過之後，會回到這裡給你看。' })) };
     if (data.view) return { node: el('div', { class: 'act' }, el('span', { class: 'said', text: '在 Claude Code 右側面板總覽的「待你驗收」按通過或要改。' })) };
     var ta = el('textarea', { id: 'accept-' + a.feature, maxlength: '2000', placeholder: '要改的地方：哪一件、改成什麼。按上面的「這項要改」會先幫你寫好是第幾件。', 'aria-label': '要改的地方', oninput: function () { drafts[key] = ta.value; codes[key] = a.code; keep(); } });
@@ -1240,7 +1687,26 @@ const SCRIPT = String.raw`<script>
       if (w === '') { said.textContent = '要改的話，寫出要改什麼。'; ta.focus(); return; }
       send(key, 'crew 驗收：要改 ' + a.feature + '\n原話：' + w, a.code, box, said, 'changes');
     } });
-    var act = el('div', { class: 'acc-act' }, accConfirm(a, ticks), el('div', { class: 'row' }, pass, el('span', { class: 'cap', text: confirm.length ? '每一件都看過、下面要你確認的每一項都勾好，就按通過。' : '每一件都看過、沒問題就按通過。' })), ta, el('div', { class: 'row' }, change, said));
+    // Only production has it: passed once it went live and the person looked there.
+    var first = a.ship && a.ship.prodWait;
+    var act = el('div', { class: 'acc-act' }, accConfirm(a, ticks), first ? el('p', { class: 'cap', text: '這個功能只有正式環境才有：先按上面的［上線，然後在正式環境驗收］，上線之後在正式環境看過，才能按通過。要改的話，現在就可以寫在下面按「要改」。' }) : el('div', { class: 'row' }, pass, el('span', { class: 'cap', text: confirm.length ? '每一件都看過、下面要你確認的每一項都勾好，就按通過。' : '每一件都看過、沒問題就按通過。' })), ta, attachBar(key, ta), el('div', { class: 'row' }, change, said));
+    if (idle(said)) disable(act, true);
+    return { node: act, ta: ta };
+  }
+  // After it went live (passed by the person or by crew): 要改 opens a fix of this feature alone, accepted again and shipped again (one only production has: shipped, then accepted there).
+  function accAfter(a, box, key, said) {
+    // Rolled back since it went live: the words say so, and that production has the version before it once the rollback deployed.
+    var rb = !!(a.ship && a.ship.back && a.ship.back.state === 'merged');
+    var rbProd = rb && a.ship.back.deploy && a.ship.back.deploy.state === 'success' ? '（正式環境現在是上線前的版本）' : '';
+    if (data.view) return { node: el('div', { class: 'act' }, el('span', { class: 'said', text: (rb ? '這個功能上線後已回滾' + rbProd + '。要改的話' : '這個功能已經上線了。上線後要改') + '，要在 crew 網頁按：先在 Claude Code 右側面板按［改回網頁決定］，再回到這裡按「要改」。' })) };
+    var ta = el('textarea', { id: 'accept-' + a.feature, maxlength: '2000', placeholder: '上線後要改的地方：哪裡不對、要改成什麼。', 'aria-label': '上線後要改的地方', oninput: function () { drafts[key] = ta.value; codes[key] = a.code; keep(); } });
+    ta.value = drafts[key] || '';
+    var change = el('button', { type: 'button', text: '要改', onclick: function () {
+      var w = ta.value.trim();
+      if (w === '') { said.textContent = '要改的話，寫出要改什麼。'; ta.focus(); return; }
+      send(key, 'crew 驗收：要改 ' + a.feature + '\n原話：' + w, a.code, box, said, 'changes');
+    } });
+    var act = el('div', { class: 'acc-act' }, accConfirm(a, {}), el('p', { class: 'cap', text: (a.state === 'auto' ? 'crew 自動通過' : '你通過') + (rb ? '、上線後已回滾' + rbProd + '。' : '、已經上線了。') + '有問題就寫在下面按「要改」：只開這個功能的修正，' + (a.ship && a.ship.prod ? '修好、QA 看過之後再上線一次，再到正式環境驗收' : '修好再驗收一次、再上線') + '，其他功能不受影響。' }), ta, attachBar(key, ta), el('div', { class: 'row' }, change, said));
     if (idle(said)) disable(act, true);
     return { node: act, ta: ta };
   }
@@ -1266,11 +1732,13 @@ const SCRIPT = String.raw`<script>
     return box;
   }
   // The page in the app, from the app's address the person set and the path QA found: one on that same site only.
+  // A page QA wrote as a template ({id}, <id>, :id, [id]) is no page: the app's address instead.
+  var TEMPL = /\{[^\s{}<>]+\}|<[^\s{}<>]+>|\/:[A-Za-z_]|\/\[\.{0,3}[A-Za-z_][\w-]*\]/;
   function pageHref(url, page) {
     if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return null;
     try {
       var base = new URL(url);
-      if (typeof page !== 'string' || !/^\/(?!\/)[^\s\\]*$/.test(page)) return base.href;
+      if (typeof page !== 'string' || !/^\/(?!\/)[^\s\\]*$/.test(page) || TEMPL.test(page)) return base.href;
       var u = new URL(page, base);
       return u.origin === base.origin ? u.href : base.href;
     } catch (e) { return null; }
@@ -1291,7 +1759,7 @@ const SCRIPT = String.raw`<script>
     var login = pageHref((a.open || {}).url, '');
     var row = el('div', { class: 'acc-links' });
     if (login && login !== href) row.append(el('a', { class: 'btn', href: login, target: '_blank', rel: 'noopener noreferrer', text: '1. app 的網址（登入）↗' }), el('a', { class: 'btn', href: href, target: '_blank', rel: 'noopener noreferrer', text: '2. 打開這一頁 ↗' }));
-    else row.append(el('a', { class: 'btn', href: href, target: '_blank', rel: 'noopener noreferrer', text: (a.where || {}).page ? '打開這一頁 ↗' : '打開 app ↗' }));
+    else row.append(el('a', { class: 'btn', href: href, target: '_blank', rel: 'noopener noreferrer', text: href !== login ? '打開這一頁 ↗' : '打開 app ↗' }));
     return row;
   }
   // What crew's app for acceptance does now, in the person's words.
@@ -1321,6 +1789,7 @@ const SCRIPT = String.raw`<script>
     var opens = appOpens(a);
     if (!app && !opens) return null;
     var key = 'app:' + a.feature;
+    var walks = (a.walks || []).length > 0;
     var said = el('span', { class: 'cap', text: appSaid[a.feature] || '' });
     var box = el('div', { class: 'acc-app ' + (app ? app.state : 'off'), role: 'group', 'aria-label': '驗收用的 app' });
     var turn = a.state === 'waiting' || a.state === 'again';
@@ -1333,13 +1802,13 @@ const SCRIPT = String.raw`<script>
       if (app.state === 'up' && app.background) box.append(el('span', { class: 'cap', text: '它在背景跑（啟動指令跑完就結束了）：crew 每 30 秒看一次它的網址，沒有回應就用「關掉 app 的指令」收掉。Claude Code 結束時 crew 關不掉它，要等下次 crew 啟動，才會用那個指令把它關掉。' }));
       var waits = appWaitSaid(app);
       if (waits) box.append(el('span', { class: 'waits', text: waits }));
-    } else box.append(el('span', { class: 'cap', text: (open.qaSha ? 'crew 會用 QA 檢查這個功能時的版本（' + open.qaSha + '）' : 'QA 檢查時沒記下版本，crew 會用 crew 分支最新的版本') + '，在 QA 的工作目錄開 app；開好就在新分頁先打開 app 的網址（登入），再打開這一頁。app 會開著，直到你按［關掉 app］、它服務的功能你都決定了，或 Claude Code 結束、crew 重新載入（啟動指令把 app 放到背景跑的，Claude Code 結束時關不掉，要等下次 crew 啟動才會關掉）。開著時，crew 的測試和合回會等你關掉。' }));
+    } else box.append(el('span', { class: 'cap', text: '按［開 app］，crew 用' + (open.qaSha ? ' QA 檢查這個功能時的版本（' + open.qaSha + '）' : ' crew 分支最新的版本（QA 檢查時沒記下版本）') + '，在 QA 的工作目錄開 app，開好就在新分頁打開 app 的網址（登入）' + (walks ? '；每一件的［打開這一頁］會開一個 Chrome 視窗，用測試帳號登入、照 QA 的步驟走到那個畫面' : '，再打開這一頁') + '。app 會開著，直到你按［關掉 app］、這些功能你都決定了，或 Claude Code 結束；開著時 crew 的測試和合回會等你關掉。' }));
     // Closing: it stops as QA's check ends, with nothing for the person to press.
     if (opens && !(app && app.state === 'closing')) {
       var row = el('div', { class: 'row' });
       var up = app && (app.state === 'up' || app.state === 'theirs');
       if (turn && (!app || app.state !== 'starting' || !app.mine)) {
-        var label = !app || app.state === 'failed' ? (app ? '再試一次' : '開 app 並打開這一頁') : up ? '打開這一頁' : '開 app 並打開這一頁';
+        var label = !app || app.state === 'failed' ? (app ? '再試一次' : '開 app') : up ? (walks ? '打開 app（登入頁）↗' : '打開這一頁 ↗') : '開 app';
         row.append(el('button', { type: 'button', class: 'go', text: label, onclick: function () { accAppGo(a, said, box); } }));
       }
       if (app) row.append(el('button', { type: 'button', text: app.state === 'failed' || app.state === 'theirs' ? '不用了' : '關掉 app', onclick: function () { appSend(key, 'crew 驗收 app：關', said, box); } }));
@@ -1350,16 +1819,18 @@ const SCRIPT = String.raw`<script>
     return box;
   }
   // The person's ［開 app］: the tab opens now, at the press (a browser lets a page open one only then), and knows nothing of this page.
+  // It goes to the app's address (its login); to the page too only when crew keeps no way to the items, which their own ［打開這一頁］ walk.
   function accAppGo(a, said, box) {
     var w = null;
+    var walks = (a.walks || []).length > 0;
     try { w = window.open('', '_blank'); } catch (e) { w = null; }
-    if (w) { try { w.opener = null; } catch (e) {} tabSay(w, '正在開 app，好了這個分頁會自己打開 ' + a.feature + ' 的頁面…'); }
+    if (w) { try { w.opener = null; } catch (e) {} tabSay(w, '正在開 app，好了這個分頁會自己打開' + (walks ? ' app 的網址。' : ' ' + a.feature + ' 的頁面…')); }
     var open = a.open || {};
     var login = pageHref(open.url, '');
-    var page = pageHref(open.url, (a.where || {}).page);
+    var page = walks ? login : pageHref(open.url, (a.where || {}).page);
     appTabs[a.feature] = { w: w, login: login, page: page || login, at: Date.now() };
     appSend('app:' + a.feature, 'crew 驗收 app：開 ' + a.feature, said, box, a.feature);
-    if (!w) appSaid[a.feature] = '瀏覽器擋下了新分頁：app 開好之後，用下面的 1、2 兩個連結打開。';
+    if (!w) appSaid[a.feature] = '瀏覽器擋下了新分頁：app 開好之後，用下面「版本和自己打開的方法」裡的連結打開。';
   }
   function appSend(key, text, said, box, feature) {
     said.textContent = '送出中…';
@@ -1410,6 +1881,7 @@ const SCRIPT = String.raw`<script>
       delete appTabs[f];
       tabGo(t);
     });
+    accWalks();
     appWatch();
   }
   function tabGo(t) {
@@ -1431,28 +1903,372 @@ const SCRIPT = String.raw`<script>
       }
     }, 250);
   }
-  // While a tab waits for the app, crew's page is read every two seconds rather than every twenty.
+  // While a tab or a walk waits for the app, or a walk is on its way, crew's page is read every two seconds rather than every twenty.
   function appWatch() {
-    var on = Object.keys(appTabs).length > 0;
+    var busy = Date.now() - walkSent < 30000 || Object.keys(accWalkWant).length > 0;
+    ((data && data.accept) || []).forEach(function (a) { var w = a.open && a.open.walk; if (w && (w.state === 'starting' || w.state === 'walking')) busy = true; });
+    var on = Object.keys(appTabs).length > 0 || busy;
     if (on && !appPoll) appPoll = setInterval(reload, 2000);
     else if (!on && appPoll) { clearInterval(appPoll); appPoll = null; }
   }
-  // Where to look, first on the card: the version QA looked at, and the page it is on, so the person finds the real screen.
-  function accWhere(a) {
+  // ［開 app］ and the version it runs, with the way to open it by hand folded below: the worktree, the commands, the page QA named.
+  // Where the person accepts it: on staging as crew put it there, on this computer and why, or how the project goes up to staging, to say once.
+  // A failed run may be a lint and not the deploy: the chip names the runs that did not pass, and the warning says staging may not hold it.
+  var DEPLOY = { waiting: ['等 CI 開始', 'wait'], running: ['部署中', 'wait'], success: ['部署好了', 'ok'], failure: ['CI 有工作沒過', 'bad'], none: ['推上去之後沒有看到 CI 在跑', 'todo'], unknown: ['部署結果不明', 'todo'] };
+  // On staging the app may live under a path of the address the person set (https://staging.example.com/app): QA's page is under it.
+  function stageHref(url, page) {
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return null;
+    try {
+      var base = new URL(url);
+      if (typeof page !== 'string' || !/^\/(?!\/)[^\s\\]*$/.test(page) || TEMPL.test(page)) return base.href;
+      var u = new URL(base.pathname.replace(/\/+$/, '') + page, base.origin);
+      return u.origin === base.origin ? u.href : base.href;
+    } catch (e) { return null; }
+  }
+  function accEnv(a) {
+    var s = a.stage;
+    if (!s) return null;
+    var key = 'stage:' + a.feature;
+    var said = el('span', { class: 'cap' });
+    var failed = s.state === 'conflict' || s.state === 'refused';
+    // A failed deploy: staging may not hold this version, so the box warns as a failed push does.
+    var broke = s.env === 'staging' && !!s.deploy && s.deploy.state === 'failure';
+    var box = el('div', { class: 'acc-env ' + s.env + (failed || broke ? ' bad' : ''), role: 'group', 'aria-label': '在哪裡驗收' });
+    if (s.env === 'staging') {
+      var up = s.state === 'pushed' || s.state === 'in';
+      var to = s.remote + '/' + s.branch;
+      box.append(el('h3', { text: up ? '在 staging 驗收' : '準備在 staging 驗收' }));
+      if (s.why) box.append(el('p', { text: s.why + '。' }));
+      var chips = el('div', { class: 'stats' }, el('span', { class: 'chip ' + (up ? 'ok' : s.paused ? 'todo' : 'wait'), text: s.state === 'pushed' ? '已推上 ' + to + (s.merge ? '（' + s.merge + '）' : '') : s.state === 'in' ? 'staging 上已經有這個版本' : s.paused ? '暫停中，還沒推上 ' + to : s.state === 'pushing' ? '推上 ' + to + ' 中' : '準備推上 ' + to }));
+      if (s.deploy) {
+        var d = DEPLOY[s.deploy.state] || ['', 'todo'];
+        chips.append(el('span', { class: 'chip ' + d[1], text: d[0] + (s.deploy.names && s.deploy.names.length ? '（' + s.deploy.names.join('、') + '）' : '') }));
+      }
+      box.append(chips);
+      // Until the deploy is done (or when a run failed), what staging shows may not be this version yet.
+      if (up && broke) box.append(el('p', { class: 'cap warn', text: 'CI 有工作沒過：如果沒過的是部署，staging 上可能還不是這個版本。看 CI 的紀錄找原因，或先在這台電腦開 app 驗收。' }));
+      else if (up && s.deploy && (s.deploy.state === 'waiting' || s.deploy.state === 'running')) box.append(el('p', { class: 'cap', text: '部署好之後，staging 上才會是這個版本。' }));
+      if (s.deploy && s.deploy.why) box.append(el('p', { class: 'cap', text: s.deploy.why + '。' }));
+      if (s.deploy && s.deploy.url) box.append(el('p', { class: 'cap' }, el('a', { href: s.deploy.url, target: '_blank', rel: 'noopener noreferrer', text: '看 CI 的紀錄 ↗' })));
+      if (s.base && s.base.length) box.append(el('p', { class: 'cap', text: '這次也帶上共用基礎 ' + s.base.join('、') + '：這個功能用到' + (s.base.length > 1 ? '它們' : '它') + '，staging 原本還沒有。' }));
+      if (s.baseHad && s.baseHad.length) box.append(el('p', { class: 'cap', text: '共用基礎 ' + s.baseHad.join('、') + '：staging 上已經有了，這次沒有再帶。' }));
+      if (s.behind) box.append(el('p', { class: 'cap warn', text: 'staging 比遠端的主幹舊（主幹上有 staging 沒有的改動）：要從主幹重建（reset）staging 的話請你處理，crew 只 merge 和推，不改寫 staging。' }));
+      var href = up ? stageHref(s.url, (a.where || {}).page) : null;
+      if (href) box.append(el('div', { class: 'row' }, el('a', { class: 'btn go', href: href, target: '_blank', rel: 'noopener noreferrer', text: '在 staging 打開這一頁 ↗' })));
+      else if (!s.url) box.append(el('p', { class: 'cap', text: W('還沒填 staging 網址：到 crew 網頁的「設定」填好，這裡就有直接打開那一頁的連結。', '還沒填 staging 網址：到面板的「設定」填好，這裡就有直接打開那一頁的連結。') }));
+      return box;
+    }
+    if (s.env === 'local') {
+      box.append(el('h3', { text: '在這台電腦驗收' }));
+      if (s.why) box.append(el('p', { text: s.why + '。' }));
+      if (s.files && s.files.length) box.append(el('p', { class: 'cap', text: '衝突的檔案：' + s.files.join('、') }));
+      if (s.cmds && s.cmds.length) box.append(el('p', { class: 'cap', text: '要自己處理的話，在終端機執行：' }));
+      (s.cmds || []).forEach(function (c) {
+        var code = el('code', { text: c });
+        var copied = el('span', { class: 'cap' });
+        box.append(el('div', { class: 'cmd' }, code, el('div', { class: 'row' }, el('button', { type: 'button', text: '複製', onclick: function () { copyText(c.replace(/^[^：]*之後：/, ''), code, copied); } }), copied)));
+      });
+      if (failed && s.gaveUp) box.append(el('p', { class: 'cap', text: '已經連續 ' + s.gaveUp + ' 次推不上去，crew 不再自己重試：處理好之後按［重試推上 staging］。' }));
+      if (failed) {
+        var again = el('div', { class: 'row' }, el('button', { type: 'button', text: '重試推上 staging', onclick: function () { appSend(key, 'crew staging：重試 ' + a.feature, said, box); } }), said);
+        if (idle(said)) disable(again, true);
+        box.append(again);
+      }
+      return box;
+    }
+    // Only production has it (the PM's word): it goes live first and is accepted there; the person may accept it on staging after all.
+    if (s.env === 'prod') {
+      var live = !(a.ship && a.ship.prodWait);
+      box.append(el('h3', { text: live ? '在正式環境驗收' : '只有正式環境才有：先上線、再驗收' }));
+      box.append(el('p', { text: (s.why ? s.why + '，' : '') + (live ? '所以這個功能上線之後，在正式環境驗收。' : '所以順序是「你按上線 → 在正式環境驗收」。PM 拆功能時標的，你可以改成在 staging 驗收。') }));
+      if (!live) {
+        var where = el('div', { class: 'row' }, el('button', { type: 'button', text: '改成在 staging 驗收', onclick: function () { appSend(key, 'crew 上線：改成 staging ' + a.feature, said, box); } }), said);
+        if (idle(said)) disable(where, true);
+        box.append(where);
+      }
+      return box;
+    }
+    // Not said yet: what crew found, to confirm once, or that there is none.
+    var f = s.found;
+    box.append(el('h3', { text: '在哪裡驗收' }));
+    if (s.why) box.append(el('p', { text: s.why + '。' }));
+    // What the button names is what crew keeps: the remote and the branch as shown here, whatever crew finds by the time it is pressed.
+    var found = f && f.branch && f.remote ? f : null;
+    box.append(el('p', { class: 'cap', text: (found ? 'crew 在 repo 找到：推到 ' + found.remote + '/' + found.branch + (found.deploy ? '，推上去會跑 CI' : '') + (found.url ? '，網址 ' + found.url : '') + '（從 ' + found.where.join('、') + '）' + (found.ci ? '；這台電腦還沒抓過遠端的這條分支' : '') : s.looking ? 'crew 正在 repo 裡找這個專案上 staging 的做法' : s.failed ? W('crew 在 repo 裡找 staging 的做法時出錯了：到 crew 網頁的「設定」按［找找看］再找一次', 'crew 在 repo 裡找 staging 的做法時出錯了：到面板的「設定」按［找找看］再找一次') : 'crew 在 repo 裡沒有找到 staging 的做法') + '。' }));
+    var acts = el('div', { class: 'row' });
+    if (found) acts.append(el('button', { type: 'button', class: 'go', text: '用這個做法', onclick: function () { appSend(key, 'crew staging：用 ' + found.remote + ' ' + found.branch + (found.url ? ' ' + found.url : ''), said, box); } }));
+    acts.append(el('button', { type: 'button', text: '這個專案沒有 staging', onclick: function () { appSend(key, 'crew staging：沒有', said, box); } }));
+    acts.append(said);
+    if (idle(said)) disable(acts, true);
+    box.append(acts);
+    box.append(el('p', { class: 'cap', text: (found ? '按［用這個做法］，crew 會自動把 QA 看過的功能 merge 進 ' + found.remote + '/' + found.branch + ' 並推上去（只 merge 和推，不改寫它的歷史；推的時候不跑 repo 自己的 git hooks，staging 的 CI 照常跑）。' : '') + W('要用別的分支或網址：到 crew 網頁的「設定」填。', '要用別的分支或網址：到面板的「設定」填。') }));
+    return box;
+  }
+  // ---- Going live (ship.ts) ----
+  // crew prepares it (the mainline merged into its branch, tested, its pull request open); the person presses ［上線］ and confirms, each time;
+  // crew merges, and the project's own CI deploys. A refusal is the person's to deal with (the line to run); a rollback is their press too.
+  var SHIPW = { preparing: ['準備上線中', 'wait'], testing: ['上線前跑測試中', 'wait'], held: ['還不能上線', 'bad'], ready: ['可以上線', 'wait'], merging: ['合併中', 'wait'], refused: ['沒有合併成功', 'bad'], deploying: ['等 CI 部署', 'wait'], live: ['已上線', 'ok'], failed: ['CI 部署沒有成功', 'bad'], unknown: ['已合併，部署結果不明', 'todo'], fixing: ['上線後修正中', 'draw'], after: ['上線後的修正，等你驗收', 'wait'] };
+  // A feature on the PRD's one branch with the others: crew does not ship it, the person does, their usual way.
+  var SHIPL = ['照平常的方式上線', 'todo'];
+  // Its rollback merged: production is back to the version before, and what is left is the person's (crew's fix, or up again); unless the rollback's own deploy failed.
+  var SHIPB = ['已回滾到上一版', 'todo'];
+  var SHIPBF = ['回滾後 CI 部署沒有成功', 'bad'];
+  // The word for a ship as its card stands, on the card's title and its box alike: a fix under way keeps its own.
+  function shipWord(s) {
+    if (s.local) return SHIPL;
+    var b = s.back;
+    if (b && b.state === 'merged' && s.state !== 'fixing' && s.state !== 'after') return b.deploy && b.deploy.state === 'failure' ? SHIPBF : SHIPB;
+    return SHIPW[s.state];
+  }
+  var SHIPD = { waiting: ['等 CI 開始', 'wait'], running: ['部署中', 'wait'], success: ['部署成功', 'ok'], failure: ['CI 有工作沒過', 'bad'], none: ['合併之後沒有看到 CI 在跑', 'todo'], unknown: ['部署結果不明', 'todo'] };
+  // A confirmation open on a card ('ship' or 'back'), kept across redraws while the card stays as the person saw it.
+  var shipAsk = {};
+  // The presses a ship waits on: ［上線］, a hold or refusal that is the person's (not one crew works through itself), a failed deploy's fix or rollback, a rollback to try again.
+  function shipWaits(a) {
+    var s = a.ship;
+    if (!s || s.paused || s.local) return false;
+    if (s.state === 'ready') return !(s.waits && s.waits.length);
+    if (s.state === 'held' || s.state === 'refused') return !s.crew;
+    var b = s.back;
+    if (b && (b.state === 'held' || b.state === 'refused')) return !!s.canBack;
+    if (b) return b.state === 'merged' && !!b.deploy && b.deploy.state === 'failure' && !!s.canFix;
+    return s.state === 'failed' && !!s.canFix;
+  }
+  function shipLive(s) { return !!s && (s.state === 'deploying' || s.state === 'live' || s.state === 'failed' || s.state === 'unknown'); }
+  function shipCmds(box, cmds) {
+    if (cmds && cmds.length) box.append(el('p', { class: 'cap', text: '在終端機執行：' }));
+    (cmds || []).forEach(function (c) {
+      var code = el('code', { text: c });
+      var copied = el('span', { class: 'cap' });
+      box.append(el('div', { class: 'cmd' }, code, el('div', { class: 'row' }, el('button', { type: 'button', text: '複製', onclick: function () { copyText(c.replace(/^[^：]*之後：/, ''), code, copied); } }), copied)));
+    });
+  }
+  function shipLink(href, text) { return el('a', { class: 'btn', href: href, target: '_blank', rel: 'noopener noreferrer', text: text }); }
+  function shipDeploy(d) {
+    var w = SHIPD[d.state] || ['', 'todo'];
+    return el('span', { class: 'chip ' + w[1], text: w[0] + (d.names && d.names.length ? '（' + d.names.join('、') + '）' : '') });
+  }
+  // What goes live with it: the shared tasks it uses and those only going live needs, taken along the first time.
+  function shipTakes(s) {
+    var t = [];
+    if (s.base && s.base.length) t.push('共用基礎 ' + s.base.join('、'));
+    if (s.launch && s.launch.length) t.push('上線前才要做的 ' + s.launch.join('、'));
+    return t;
+  }
+  function shipConfirm(a, key, box) {
+    var s = a.ship;
+    var F = a.feature;
+    var said = el('span', { class: 'cap' });
+    var back = shipAsk[F].k === 'back';
+    var t = shipTakes(s);
+    var main = s.main || '主幹';
+    var p = el('div', { class: 'ship-ask', role: 'group', 'aria-label': back ? '確認回滾' : '確認上線' });
+    if (back) {
+      p.append(el('h4', { text: '確定要回滾 ' + F + ' ' + a.title + ' 嗎？' }));
+      p.append(el('p', { text: 'crew 會開一個撤掉 PR #' + s.pr + ' 的 PR，合併到 ' + main + '；部署交給專案原本的 CI。正式環境會換回這個功能上線前的樣子。' }));
+    } else {
+      p.append(el('h4', { text: '確定要上線 ' + F + ' ' + a.title + ' 嗎？' }));
+      p.append(el('p', { text: '會上線：' + F + ' ' + a.title + (t.length ? '，加上' + t.join('、') : '') + '。' }));
+      p.append(el('p', { text: 'crew 會把 PR #' + s.pr + ' 合併到 ' + main + '；部署交給專案原本的 CI。' + (s.prodWait ? '上線之後，請在正式環境驗收這個功能。' : '') }));
+    }
+    p.append(el('p', { class: 'cap', text: back ? '這次的確認只算這一次。' : '這次的確認只算這一次，下一個功能上線時會再問你。' }));
+    var row = el('div', { class: 'row' },
+      el('button', { type: 'button', class: 'go', text: back ? '確定回滾' : '確定上線', onclick: function () { appSend(key, 'crew 上線：' + (back ? '回滾 ' : '確定 ') + F + ' ' + s.code, said, p); } }),
+      el('button', { type: 'button', text: '先不要', onclick: function () { delete shipAsk[F]; draw(); } }),
+      said);
+    if (idle(said)) disable(row, true);
+    p.append(row);
+    return p;
+  }
+  function accShip(a) {
+    var s = a.ship;
+    if (!s) return null;
+    var F = a.feature;
+    var key = 'ship:' + F;
+    var said = el('span', { class: 'cap' });
+    var main = s.main || '主幹';
+    var trunk = '主幹' + (s.main ? ' ' + s.main : '');
+    // A confirmation opened on what has changed since (another version, a merge under way) is closed.
+    if (shipAsk[F] && shipAsk[F].code !== s.code) delete shipAsk[F];
+    var ask = shipAsk[F];
+    var b = s.back;
+    var backBad = !!b && (b.state === 'held' || b.state === 'refused');
+    var w = shipWord(s) || ['', 'todo'];
+    var box = el('div', { class: 'acc-env acc-ship' + (w[1] === 'bad' || backBad ? ' bad' : s.state === 'live' && !b ? ' ok' : ''), role: 'group', 'aria-label': '上線' });
+    if (s.state === 'fixing' || s.state === 'after') {
+      box.append(el('h3', { text: '上線後的修正' }));
+      var gone = b && b.state === 'merged' ? '這個功能上線後已回滾' + (b.deploy && b.deploy.state === 'success' ? '（正式環境現在是上線前的版本）' : '') : '這個功能已經上線了';
+      box.append(el('p', { text: s.state === 'fixing' ? (s.prod ? gone + '，這次只修這個功能：修好、QA 再看過之後，先按［上線］，上線之後在正式環境驗收。其他功能不受影響。' : gone + '，這次只修這個功能：修好、QA 再看過之後，再給你驗收一次，通過了再按［上線］。其他功能不受影響。') : '這是上線之後的修正：先驗收這次的修改，通過之後這裡會出現［上線］。' }));
+      if (s.merged) { box.append(el('p', { class: 'cap', text: '上一次上線：' })); shipChips(box, s); shipLinks(box, s); }
+      return shipBack(a, box, key, said, ask);
+    }
+    if (s.local) {
+      box.append(el('h3', { text: '上線' }));
+      if (s.why) box.append(el('p', { text: s.why + '。' }));
+      return box;
+    }
+    var title = { preparing: '準備上線', testing: '準備上線', held: '還不能上線', ready: '可以上線', merging: '正在上線', refused: /^GitHub 拒絕合併/.test(s.why || '') ? 'GitHub 拒絕合併' : '沒有合併成功', deploying: '已合併到 ' + main + '，等 CI 部署', live: '✓ 已上線・部署成功', failed: 'CI 部署沒有成功', unknown: '已合併到 ' + main }[s.state];
+    box.append(el('h3', { text: b && b.state === 'merged' ? w[0] : title }));
+    if (s.state === 'preparing' || s.state === 'testing') {
+      box.append(el('div', { class: 'stats' }, el('span', { class: 'chip ' + (s.paused ? 'todo' : 'wait'), text: s.paused ? '暫停中，還沒準備' : s.state === 'testing' ? '在要上線的版本上跑測試' : '正在準備' })));
+      if (s.why) box.append(el('p', { text: s.why + '。' }));
+      box.append(el('p', { class: 'cap', text: 'crew 先把' + trunk + (s.main ? ' ' : '') + '併進這個功能的分支（merge，不改寫歷史），在這個版本上跑測試，推上去開 PR；好了這裡會出現［上線］。你按下之前不會合併。' }));
+      return box;
+    }
+    if (s.state === 'held') {
+      if (s.why) box.append(el('p', { text: s.why + '。' }));
+      if (s.files && s.files.length) box.append(el('p', { class: 'cap', text: '衝突的檔案：' + s.files.join('、') }));
+      shipCmds(box, s.cmds);
+      if (s.url || s.link) {
+        var hl = el('div', { class: 'row' });
+        if (s.url) hl.append(shipLink(s.url, 'PR #' + s.pr + ' ↗'));
+        if (s.link) hl.append(shipLink(s.link, '在 GitHub 上打開 ↗'));
+        box.append(hl);
+      }
+      if (s.crew) box.append(el('p', { class: 'cap', text: 'crew 在處理，你現在不用按。想讓 crew 馬上從頭再準備一次，才按［重試］。' }));
+      var retry = el('div', { class: 'row' }, el('button', { type: 'button', text: '重試', onclick: function () { appSend(key, 'crew 上線：重試 ' + F, said, box); } }), said);
+      if (idle(said)) disable(retry, true);
+      else if (s.paused) { disable(retry, true); said.textContent = 'crew 暫停中：按［接續］之後才能重試。'; }
+      box.append(retry);
+      return box;
+    }
+    if (s.state === 'ready' || s.state === 'refused') {
+      var t = shipTakes(s);
+      if (s.state === 'ready') {
+        box.append(el('p', { text: '這次會上線：' + F + ' ' + a.title + (t.length ? '，加上' + t.join('、') + (s.again ? '' : '（第一次上線，一起帶上）') : '') + '。' }));
+        box.append(el('p', { class: 'cap' + (s.note ? ' warn' : ''), text: 'PR #' + s.pr + ' 已開好、已跟上' + trunk + (s.note ? (s.note.indexOf('測試通過') === 0 ? '、' : '；') + s.note : '、測試通過') + '。' }));
+      } else {
+        if (s.why) box.append(el('p', { text: s.why + '。' }));
+        if (s.note) box.append(el('p', { class: 'cap warn', text: s.note + '。' }));
+        if (s.cmds && s.cmds.length) box.append(el('p', { class: 'cap', text: 'crew 不會繞過。請你自己處理：照下面這一行在終端機合併，跑完 crew 會接著看部署結果；或處理好之後再按一次［上線］。' }));
+        shipCmds(box, s.cmds);
+      }
+      var waits = s.waits || [];
+      var row = el('div', { class: 'row' });
+      var go = el('button', { type: 'button', class: 'go', text: waits.length ? '上線（等 ' + waits.join('、') + '）' : s.prodWait ? '上線，然後在正式環境驗收' : s.state === 'refused' ? '再按一次上線' : '上線', onclick: function () { shipAsk[F] = { k: 'ship', code: s.code }; draw(); } });
+      row.append(go);
+      if (s.url) row.append(shipLink(s.url + '/files', '看 PR 的變更 ↗'));
+      row.append(said);
+      box.append(row);
+      if (waits.length) { go.disabled = true; box.append(el('p', { class: 'cap', text: '要等 ' + waits.join('、') + ' 先上線（PM 排的順序）。' })); return box; }
+      if (idle(said)) { disable(row, true); return box; }
+      if (s.paused) { disable(row, true); said.textContent = 'crew 暫停中：按［接續］之後才能上線。'; return box; }
+      if (ask && ask.k === 'ship') { go.hidden = true; box.append(shipConfirm(a, key, box)); return box; }
+      box.append(el('p', { class: 'cap', text: '按下才會合併到' + trunk + '；部署交給專案原本的 CI。' }));
+      return box;
+    }
+    if (s.state === 'merging') {
+      box.append(el('div', { class: 'stats' }, el('span', { class: 'chip wait', text: '正在把 PR #' + s.pr + ' 合併到 ' + main })));
+      if (s.note) box.append(el('p', { text: s.note + '。' }));
+      box.append(el('p', { class: 'cap', text: '合併好之後，部署交給專案原本的 CI；crew 會在這裡和對話裡告訴你結果。' }));
+      return box;
+    }
+    // Merged: the CI on it, the rollback if there is one, and what the person can press.
+    var d = s.deploy;
+    shipChips(box, s);
+    if (s.state === 'deploying') box.append(el('p', { class: 'cap', text: 'crew 在看部署結果，好了會在這裡和對話裡告訴你。其他功能照常做。' }));
+    if (s.state === 'live' && !b) box.append(el('p', { class: 'cap', text: s.prod && (a.state === 'waiting' || a.state === 'again') ? '現在請在正式環境驗收這個功能，看過之後按下面的通過或要改。' : s.prod ? '上線後有問題就按「要改」：只開這個功能的修正，修好、QA 看過之後再上線一次，再到正式環境驗收。' : '上線後有問題就按「要改」：只開這個功能的修正，修好再驗收一次、再上線。' }));
+    if (s.state === 'failed') box.append(el('p', { text: '原因：' + ((d && d.why) || (d && d.names && d.names.length ? d.names.join('、') + ' 沒有過' : 'CI 有工作沒有過')) + '。' }));
+    else if (d && d.why) box.append(el('p', { class: 'cap', text: d.why + '。' }));
+    shipLinks(box, s);
+    return shipBack(a, box, key, said, ask);
+  }
+  // The merge's chips: its pull request merged, and the CI on it.
+  function shipChips(box, s) {
+    var chips = el('div', { class: 'stats' }, el('span', { class: 'chip ok', text: '已合併' + (s.pr ? ' PR #' + s.pr : '') + (s.merged ? '（' + s.merged + '）' : '') }));
+    if (s.deploy) chips.append(shipDeploy(s.deploy));
+    box.append(chips);
+  }
+  // Its pull request and the CI's record of the merge.
+  function shipLinks(box, s) {
+    var links = el('div', { class: 'row' });
+    if (s.url) links.append(shipLink(s.url, 'PR #' + s.pr + ' ↗'));
+    if (s.deploy && s.deploy.url) links.append(shipLink(s.deploy.url, '看 CI 的執行紀錄 ↗'));
+    if (links.childNodes.length) box.append(links);
+  }
+  // The rollback if there is one, and what the person can press: crew's fix and the rollback, as the card offers them.
+  function shipBack(a, box, key, said, ask) {
+    var s = a.ship;
+    var F = a.feature;
+    var main = s.main || '主幹';
+    var b = s.back;
+    var backBad = !!b && (b.state === 'held' || b.state === 'refused');
+    if (b) {
+      if (b.state === 'merging') box.append(el('div', { class: 'stats' }, el('span', { class: 'chip wait', text: '正在回滾：開撤掉 PR #' + s.pr + ' 的 PR，合併到 ' + main })));
+      if (b.state === 'merged') {
+        var bc = el('div', { class: 'stats' }, el('span', { class: 'chip ok', text: '回滾的 PR' + (b.pr ? ' #' + b.pr : '') + ' 已合併' }));
+        if (b.deploy) bc.append(shipDeploy(b.deploy));
+        box.append(bc);
+        box.append(el('p', { class: 'cap', text: (b.deploy && b.deploy.state === 'failure' ? '回滾的 CI 部署沒有成功：正式環境可能還是上線後的版本，請看回滾的 CI 紀錄。' : '部署好之後，正式環境就換回這個功能上線前的樣子。') + (s.state === 'fixing' || s.state === 'after' ? '' : '要再上線，' + (s.canAgain ? '沒有要改的就按［重新上線這個版本］；要改的話，' : '') + '先按「要改」修好它，' + (s.prod ? 'QA 看過之後再上線一次，再到正式環境驗收。' : '再驗收一次、再上線。')) }));
+      }
+      if (backBad) {
+        if (b.why) box.append(el('p', { text: '回滾沒有完成：' + b.why + '。' }));
+        if (b.files && b.files.length) box.append(el('p', { class: 'cap', text: '衝突的檔案：' + b.files.join('、') }));
+        shipCmds(box, b.cmds);
+      }
+      var bl = el('div', { class: 'row' });
+      if (b.url) bl.append(shipLink(b.url, '回滾的 PR' + (b.pr ? ' #' + b.pr : '') + ' ↗'));
+      else if (b.link) bl.append(shipLink(b.link, '在 GitHub 上打開 ↗'));
+      if (b.deploy && b.deploy.url) bl.append(shipLink(b.deploy.url, '看回滾的 CI 紀錄 ↗'));
+      if (bl.childNodes.length) box.append(bl);
+    }
+    var fix = !!s.canFix;
+    var again = !!s.canAgain;
+    if (!fix && !s.canBack && !again) return box;
+    if (ask && ask.k === 'back' && s.canBack && !s.paused && can === 'available') { box.append(shipConfirm(a, key, box)); return box; }
+    var acts = el('div', { class: 'row' });
+    if (fix) acts.append(el('button', { type: 'button', class: 'go', text: '請 crew 修正這個功能', onclick: function () { appSend(key, 'crew 上線：修正 ' + F + ' ' + s.code, said, box); } }));
+    // The same version up again after its rollback, with nothing to fix: crew undoes the rollback first, and the person presses ［上線］ again.
+    var up = null;
+    if (again) {
+      var ag = { type: 'button', text: '重新上線這個版本', onclick: function () { appSend(key, 'crew 上線：重新上線 ' + F + ' ' + s.code, said, box); } };
+      if (!fix) ag['class'] = 'go';
+      up = el('button', ag);
+      acts.append(up);
+    }
+    var bk = null;
+    if (s.canBack) {
+      bk = el('button', { type: 'button', text: backBad ? '再試一次回滾' : '回滾到上一版', onclick: function () { shipAsk[F] = { k: 'back', code: s.code }; draw(); } });
+      acts.append(bk);
+    }
+    acts.append(said);
+    box.append(acts);
+    if (again) box.append(el('p', { class: 'cap', text: '重新上線：crew 先在主幹上撤銷這次回滾，再跑測試、開新的 PR；準備好之後要你再按一次［上線］。' }));
+    if (s.canBack) box.append(el('p', { class: 'cap', text: '回滾也是正式環境操作，要你按才做。' }));
+    // A fix under way keeps the rollback only until the fix starts going up (a new version is prepared): the person is told when.
+    if (s.canBack && (s.state === 'fixing' || s.state === 'after')) box.append(el('p', { class: 'cap', text: s.prod ? '要回滾的話，請在 QA 看完這次修正之前按：QA 看完之後 crew 開始準備新版本，這裡就不再提供回滾。' : '要回滾的話，請在你通過這次修正之前按：通過之後 crew 開始準備新版本，這裡就不再提供回滾。' }));
+    if (idle(said)) disable(acts, true);
+    else if (s.paused && (up || bk)) {
+      if (up) up.disabled = true;
+      if (bk) bk.disabled = true;
+      said.textContent = 'crew 暫停中：按［接續］之後才能' + (up && bk ? '重新上線或回滾' : up ? '重新上線' : '回滾') + '。';
+    }
+    return box;
+  }
+  function accBar(a) {
     var open = a.open || {};
     var where = a.where || {};
-    var box = el('div', { class: 'acc-where', role: 'group', 'aria-label': '去哪裡看' }, el('h3', { text: '去哪裡看' }));
-    // crew opens the app for them here (in QA's worktree): the button below says how, and no folder of crew's is theirs to start it in.
     var opens = appOpens(a);
-    var ver = el('div', { class: 'wv' }, el('p', { text: '這個功能在 crew 的分支上，還沒合回你平常用的分支' + (opens ? (open.app ? '：crew 在 QA 的工作目錄幫你開 app，狀態在下面。' : '：不用自己開，按下面的［開 app 並打開這一頁］，crew 會在 QA 的工作目錄幫你開。') : open.worktree ? '：要從 crew 的工作目錄啟動 app 才看得到。' : '。') }));
-    if (open.worktree && !opens) {
+    var box = el('div', { class: 'acc-bar', role: 'group', 'aria-label': '開 app' }, el('h3', { text: a.stage && a.stage.env === 'staging' ? '也可以在這台電腦開 app 看' : '開 app 看' }));
+    // The branch it is on: its own, with only its work; or the PRD's, with the others', and why.
+    var br = a.branch;
+    var mine = !!(br && br.own);
+    box.append(el('p', { class: 'cap', text: (mine ? '這個功能在 crew 的分支 ' + br.name + '，只有這個功能（和它用到的共用基礎）的修改，還沒合回你平常用的分支' : '這個功能在 crew 的分支上，還沒合回你平常用的分支') + (opens ? '：不用自己開，crew 在 QA 的工作目錄幫你開。' : mine ? '：要切到這個分支啟動 app 才看得到（方法在下面）。' : open.worktree ? '：要從 crew 的工作目錄啟動 app 才看得到（方法在下面）。' : '。') }));
+    if (br && !br.own) box.append(el('p', { class: 'cap', text: '這個功能和其他功能一起在 ' + br.name + '，驗收看到的也是一起的版本：' + (br.why || '') }));
+    if (br && br.clash) box.append(el('p', { class: 'cap', text: '共用基礎沒有帶進這個功能的分支：' + br.clash }));
+    var app = accApp(a);
+    if (app) box.append(app);
+    var body = el('div', { class: 'acc-where' });
+    if (mine) {
+      var name = el('code', { text: br.name });
+      var took = el('span', { class: 'cap' });
+      body.append(el('div', { class: 'wrow' }, el('span', { class: 'wl', text: '哪個版本' }), el('div', { class: 'wv' }, el('p', {}, '分支 ', name), el('p', { class: 'cap', text: '自己開的話：在你的 repo 執行 git worktree add <新資料夾> ' + br.name + '，到那個資料夾啟動 app。crew 的工作目錄不在這個分支上，在那裡啟動看不到這個功能最新的版本。' }), el('div', { class: 'row' }, el('button', { type: 'button', text: '複製分支名稱', onclick: function () { copyText(br.name, name, took); } }), took))));
+    } else if (open.worktree) {
       var dir = el('code', { text: open.worktree });
       var copied = el('span', { class: 'cap' });
-      ver.append(el('p', {}, dir), el('div', { class: 'row' }, el('button', { type: 'button', text: '複製路徑', onclick: function () { copyText(open.worktreeAt || open.worktree, dir, copied); } }), copied));
+      body.append(el('div', { class: 'wrow' }, el('span', { class: 'wl', text: '哪個版本' }), el('div', { class: 'wv' }, el('p', {}, dir), el('div', { class: 'row' }, el('button', { type: 'button', text: '複製路徑', onclick: function () { copyText(open.worktreeAt || open.worktree, dir, copied); } }), copied))));
     }
-    box.append(el('div', { class: 'wrow' }, el('span', { class: 'wl', text: '哪個版本' }), ver));
     var pg = el('div', { class: 'wv' });
-    var href = pageHref(open.url, where.page);
     if (where.page || where.menu) {
       var line = el('p', {});
       if (where.page) line.append(el('code', { text: where.page }));
@@ -1460,86 +2276,180 @@ const SCRIPT = String.raw`<script>
       if (where.menu) line.append(where.menu);
       pg.append(line);
     } else if (where.none) pg.append(el('p', { text: where.none }));
-    else pg.append(el('p', { class: 'cap', text: 'QA 這一輪沒有寫這個功能在哪一頁：先照下面每一件的「怎麼看」找。' }));
+    else pg.append(el('p', { class: 'cap', text: 'QA 這一輪沒有寫這個功能在哪一頁：' + (a.items.some(function (it) { return !!it.how; }) ? '照每一件的「怎麼看」找。' : '照每一件 QA 寫的找。') }));
+    var href = pageHref(open.url, where.page);
     if (href) {
-      var away = /^https?:\/\/(localhost|[a-z0-9-]+\.localhost|127\.0\.0\.1|\[::1\])(:\d+)?\//i.test(href) && !here();
-      var app = accApp(a);
-      if (app) pg.append(app);
       pg.append(accLinks(a, href));
-      if (away) pg.append(el('span', { class: 'cap', text: '這個連結只在跑 app 的那台電腦上打得開。' }));
+      if (/^https?:\/\/(localhost|[a-z0-9-]+\.localhost|127\.0\.0\.1|\[::1\])(:\d+)?\//i.test(href) && !here()) pg.append(el('span', { class: 'cap', text: '這個連結只在跑 app 的那台電腦上打得開。' }));
+    } else if (!where.none) pg.append(el('p', { class: 'cap', text: 'crew 還不知道這個 app 的網址，所以這裡沒有連結。' + W('在 crew 網頁的「設定」填好 app 的網址和啟動指令，這裡就會變成連結；這一輪沒有截圖，app 設定好後 QA 會實際操作並補圖。', '在面板的「設定」填好 app 的網址和啟動指令，這裡就會變成連結；這一輪沒有截圖，app 設定好後 QA 會實際操作並補圖。') }));
+    body.append(el('div', { class: 'wrow' }, el('span', { class: 'wl', text: '哪一頁' }), pg));
+    var lines = [];
+    if (open.start) lines.push('啟動指令：' + open.start);
+    if (open.url) lines.push('網址：' + open.url);
+    if (open.accounts) lines.push('測試帳號在：' + open.accounts);
+    if (lines.length) body.append(el('div', { class: 'wrow' }, el('span', { class: 'wl', text: '自己開' }), el('div', { class: 'wv text', text: lines.join('\n') })));
+    var more = el('details', { class: 'acc-more' }, el('summary', { text: '版本和自己打開的方法' }), body);
+    if (accMoreOpen[a.feature]) more.open = true;
+    more.addEventListener('toggle', function () { accMoreOpen[a.feature] = more.open; });
+    box.append(more);
+    return box;
+  }
+  // What the feature is, from the PRD: the PM's summary, what the person gets, and each criterion with who verified it.
+  var BYC = { you: ['要你驗', 'wait'], tick: ['要你打勾確認', 'wait'], qa: ['QA 驗過', 'ok'], tests: ['自動測試通過', 'ok'], testsfail: ['自動測試沒過', 'bad'], failed: ['QA 看到沒過', 'bad'], open: ['沒有證據', 'wait'] };
+  // Why a criterion has no evidence yet, from its test cases: the test commands' reason, else that nothing ran on it yet.
+  function openWhy(a, id) {
+    var cs = (a.cases || []).filter(function (x) { return x.criteria.indexOf(id) >= 0 && x.qa !== 'passed' && x.tests !== 'passed'; });
+    var why = cs.map(function (x) { return x.testsWhy; }).filter(Boolean)[0];
+    return why || (cs.length ? '自動測試還沒有結果' : '');
+  }
+  function accWhat(a) {
+    var cr = a.criteria || [];
+    if (!a.summary && !a.gain && !cr.length) return null;
+    var box = el('div', { class: 'acc-what', role: 'group', 'aria-label': '這個功能是什麼' }, el('h3', { text: '這個功能是什麼' }));
+    if (a.summary) box.append(el('p', { text: a.summary }));
+    if (a.gain) box.append(el('p', {}, el('b', { text: '做完你可以：' }), a.gain));
+    if (cr.length) {
+      var ul = el('ul', { class: 'crit' });
+      cr.forEach(function (c) {
+        var b = BYC[c.by] || BYC.open;
+        var ow = c.by === 'open' ? openWhy(a, c.id) : '';
+        ul.append(el('li', {}, el('span', { class: 'chip ' + b[1], text: b[0] + (c.by === 'you' && c.items ? ' 第 ' + c.items.join('、') + ' 件' : '') }), el('span', { class: 'ct' }, el('b', { text: c.id + ' ' }), c.text, ow ? el('span', { class: 'cap', text: '（' + ow + '）' }) : null)));
+      });
+      box.append(el('p', { class: 'cap', text: '驗收條件 ' + cr.length + ' 條，每一條是誰驗的：' }), ul);
     }
-    else if (!where.none) pg.append(el('p', { class: 'cap', text: 'crew 還不知道這個 app 的網址，所以這裡沒有連結。' + W('在 crew 網頁的「設定」填好 app 的網址和啟動指令，這裡就會變成連結；這一輪沒有截圖，app 設定好後 QA 會實際操作並補圖。', '在面板的「設定」填好 app 的網址和啟動指令，這裡就會變成連結；這一輪沒有截圖，app 設定好後 QA 會實際操作並補圖。') }));
-    box.append(el('div', { class: 'wrow' }, el('span', { class: 'wl', text: '哪一頁' }), pg));
+    if ((a.refs || []).length && tabs().some(function (t) { return t[0] === 'reqs'; })) box.append(el('button', { type: 'button', class: 'linkish', text: '看 PRD 原文（' + a.refs.length + ' 條需求）', onclick: function () { tab = 'reqs'; flashReq = a.refs[0]; draw(); } }));
+    return box;
+  }
+  // How QA looked this round, in one line.
+  function accQaLine(a) {
+    if (a.qa.app) return 'QA 用 crew 分支的版本把 app 開起來，用瀏覽器實際操作過（桌機 1440、手機 390）' + (a.qa.errors ? '，瀏覽器有 ' + a.qa.errors + ' 個錯誤訊息' : '') + '。';
+    if (a.qa.unseen) return 'QA 把 app 開起來操作過（桌機 1440、手機 390），但這個功能的 test case 在 app 畫面上都看不到或沒辦法操作：每一個的原因寫在下面，證據要看自動測試的結果；QA 附的畫面還是可以看。';
+    return '這一輪沒有截圖（' + (a.qa.why || '那時還沒有設定 app 的啟動指令和網址') + '）' + (a.items.length ? '：上面是 QA 看過驗收條件和程式後，要你看的地方和怎麼看。' : '。') + (a.qa.unset ? W('在 crew 網頁的「設定」設定好怎麼開 app，QA 會實際操作、補上截圖。', '在面板的「設定」設定好怎麼開 app，QA 會實際操作、補上截圖。') : 'app 已經設定好：QA 會再實際操作一次，補上截圖。');
+  }
+  var TESTW = { passed: ['自動測試通過', 'ok'], failed: ['自動測試沒過', 'bad'], none: ['自動測試還沒有結果', 'todo'] };
+  // QA's results, each test case with its screenshot, QA's note and the test commands' result: what failed first, then what QA could not check in the app, then what passed.
+  function accResults(a) {
+    var cs = a.cases || [];
+    var box = el('div', { class: 'acc-res', role: 'group', 'aria-label': 'QA 驗的結果' }, el('h3', { text: 'QA 驗的結果' }), el('p', { class: 'cap', text: accQaLine(a) }));
+    if (!cs.length) return box;
+    var groups = [];
+    var of = function (q) { return cs.filter(function (c) { return c.qa === q; }); };
+    var bad = of('failed'), off = of('blocked'), none = of('none'), ok = of('passed'), outs = of('out'), tick = of('tick');
+    if (bad.length) groups.push({ k: 'failed', t: 'QA 看到沒過 ' + bad.length + ' 個', c: 'bad', list: bad });
+    if (off.length) groups.push({ k: 'blocked', t: 'QA 在 app 裡驗不到 ' + off.length + ' 個 · 改看自動測試', c: 'wait', list: off });
+    if (none.length) groups.push({ k: 'none', t: a.qa.app || a.qa.unseen ? 'QA 這一輪沒有回報 ' + none.length + ' 個' : 'QA 沒有在 app 裡操作 ' + none.length + ' 個 · 看自動測試', c: 'todo', list: none });
+    if (ok.length) groups.push({ k: 'passed', t: 'QA 在 app 裡驗過 ' + ok.length + ' 個', c: 'ok', list: ok });
+    if (outs.length) groups.push({ k: 'out', t: '這一輪沒有給 QA 的 ' + outs.length + ' 個（它的驗收條件還沒有任務）', c: 'todo', list: outs });
+    if (tick.length) box.append(el('p', { class: 'cap', text: '另外 ' + tick.length + ' 個 test case（' + tick.map(function (c) { return c.id; }).join('、') + '）要你驗收時自己確認：QA 和自動測試都不驗，在下面「你驗收時確認」照步驟看過再打勾。' }));
+    groups.forEach(function (g) {
+      var key = a.feature + '|' + g.k;
+      var t = { passed: 0, failed: 0, none: 0 };
+      var why = [];
+      g.list.forEach(function (c) { t[c.tests] = (t[c.tests] || 0) + 1; if (c.tests === 'none' && c.testsWhy && why.indexOf(c.testsWhy) < 0) why.push(c.testsWhy); });
+      var d = el('details', { class: 'cgrp ' + g.c }, el('summary', {}, el('span', { class: 'chip ' + g.c, text: g.t })));
+      d.open = accResOpen[key] !== undefined ? accResOpen[key] : g.k === 'failed';
+      d.addEventListener('toggle', function () { accResOpen[key] = d.open; });
+      d.append(el('p', { class: 'cap', text: '自動測試：通過 ' + t.passed + '、沒過 ' + t.failed + '、還沒有結果 ' + t.none + (why.length ? '（' + why.join('；') + '）' : '') }));
+      var ul = el('ul', { class: 'clist' });
+      g.list.forEach(function (c) {
+        var tw = TESTW[c.tests] || TESTW.none;
+        var li = el('li', {}, el('p', { class: 'ch' }, el('b', { text: c.id + ' ' }), c.title), el('p', { class: 'cm' }, el('span', { class: 'chip ' + tw[1], text: tw[0] }), c.criteria.length ? el('span', { class: 'cap', text: ' 對應 ' + c.criteria.join('、') }) : null));
+        if (c.note) li.append(el('p', { class: 'sub', text: 'QA：' + c.note }));
+        if (c.shot) {
+          var sk = a.feature + '|' + c.id;
+          var sd = el('details', { class: 'cshot' }, el('summary', { text: '看截圖' }));
+          var put = function () { if (!sd.querySelector('.shot')) sd.append(el('div', { class: 'shot' }, keptImg('checks/' + c.shot, c.id + ' 的截圖', 'c:' + sk))); };
+          if (accResOpen[sk]) { sd.open = true; put(); }
+          sd.addEventListener('toggle', function () { accResOpen[sk] = sd.open; if (sd.open) put(); });
+          li.append(sd);
+        }
+        ul.append(li);
+      });
+      d.append(ul);
+      box.append(d);
+    });
     return box;
   }
   function drawAccept(panel) {
-    var order = { waiting: 0, again: 0, fixing: 1, passed: 2 };
+    accFrames = [];
+    var order = { waiting: 0, again: 0, proving: 1, fixing: 1, passed: 2, auto: 3 };
     var list = (data.accept || []).slice().sort(function (x, y) { return order[x.state] - order[y.state]; });
     if (!list.some(function (a) { return a.feature === accOpen; })) accOpen = (list.filter(accWaits)[0] || list[0]).feature;
     var nav = el('nav', { class: 'nav', 'aria-label': '待你驗收的功能' });
-    list.forEach(function (a) {
-      nav.append(el('button', { type: 'button', 'aria-current': String(a.feature === accOpen), onclick: function () { accOpen = a.feature; draw(); recheck(); } },
+    var navBtn = function (a) {
+      return el('button', { type: 'button', 'aria-current': String(a.feature === accOpen), onclick: function () { accOpen = a.feature; draw(); recheck(); } },
         el('span', { class: 'id' }, a.feature, accChip(a)),
-        el('span', { class: 't', text: a.title })));
-    });
+        el('span', { class: 't', text: a.title }));
+    };
+    list.filter(function (a) { return a.state !== 'auto'; }).forEach(function (a) { nav.append(navBtn(a)); });
+    // Those crew passed itself, folded in one line under the rest: each opens its card with its evidence and ［我要自己驗］.
+    var autos = list.filter(function (a) { return a.state === 'auto'; });
+    if (autos.length) {
+      var fold = el('details', { class: 'autos' }, el('summary', { text: 'crew 自動通過 ' + autos.length + ' 個' }));
+      fold.open = accAutoOpen || autos.some(function (a) { return a.feature === accOpen; });
+      fold.addEventListener('toggle', function () { accAutoOpen = fold.open; });
+      autos.forEach(function (a) { fold.append(navBtn(a)); });
+      nav.append(fold);
+    }
     var a = list.filter(function (x) { return x.feature === accOpen; })[0];
-    var n = Math.min(accLit[a.feature] || 0, Math.max(0, a.items.length - 1));
+    var turn = a.state === 'waiting' || a.state === 'again';
+    // QA's own test cases: not those the person ticks, nor those QA was not given this round.
+    var cs = (a.cases || []).filter(function (c) { return c.qa !== 'tick' && c.qa !== 'out'; });
+    var count = function (q) { return cs.filter(function (c) { return c.qa === q; }).length; };
+    var ticks = (a.confirm || []).length;
+    var clean = a.qa.app && cs.length > 0 && count('passed') === cs.length;
     var detail = el('div', { class: 'detail' });
     var box = el('section', { 'aria-label': a.feature + ' ' + a.title });
     box.style.display = 'flex'; box.style.flexDirection = 'column'; box.style.gap = '14px';
     box.append(el('div', { class: 'head' }, el('h2', { text: a.feature + ' ' + a.title }), accChip(a), a.round > 1 ? el('span', { class: 'cap', text: '第 ' + a.round + ' 輪' }) : null));
-    var qa = a.qa.app
-      ? 'QA 用 crew 分支的版本把 app 開起來，用瀏覽器實際操作過（桌機 1440、手機 390）' + (a.qa.cases ? '，test case 通過 ' + a.qa.cases.passed + '/' + a.qa.cases.total : '') + (a.qa.errors ? '，瀏覽器有 ' + a.qa.errors + ' 個錯誤訊息' : '') + '。'
-      : a.qa.unseen
-      ? 'QA 這一輪沒有在 app 裡確認任何 test case：' + (a.qa.why || '這個功能的 test case 在 app 裡都沒辦法操作') + '。'
-      : '這一輪沒有截圖（' + (a.qa.why || '那時還沒有設定 app 的啟動指令和網址') + '）' + (a.items.length ? '：下面是 QA 看過驗收條件和程式後，要你看的地方和怎麼看。' : '。') + (a.qa.unset ? W('在 crew 網頁的「設定」設定好怎麼開 app，QA 會實際操作、補上每一件的截圖。', '在面板的「設定」設定好怎麼開 app，QA 會實際操作、補上每一件的截圖。') : 'app 已經設定好：QA 會再實際操作一次，補上每一件的截圖。');
-    box.append(el('p', { class: 'cap', text: qa }));
-    box.append(accWhere(a));
+    // What this card asks of the person, at a glance.
+    var stats = el('div', { class: 'stats' });
+    if (turn && a.items.length) stats.append(el('span', { class: 'chip wait', text: '要你驗 ' + a.items.length + ' 件' }));
+    if (turn && ticks) stats.append(el('span', { class: 'chip wait', text: '要你打勾確認 ' + ticks + ' 項' }));
+    if (turn && !a.items.length && !ticks) stats.append(el('span', { class: 'chip ' + (clean ? 'ok' : 'todo'), text: clean ? '不用你特別驗' : 'QA 沒有列出要你看的地方' }));
+    if (a.state === 'auto') stats.append(el('span', { class: 'chip ok', text: 'crew 自動通過：沒有要你看的，證據齊了' }));
+    if (a.state === 'proving') stats.append(el('span', { class: 'chip draw', text: 'crew 還在補證據，還不用你看' }));
+    if (a.qa.app && cs.length) stats.append(el('span', { class: 'chip ok', text: 'QA 在 app 裡驗過 ' + count('passed') + '/' + cs.length }));
+    if (count('blocked')) stats.append(el('span', { class: 'chip todo', text: 'QA 在 app 裡驗不到 ' + count('blocked') + ' 個 · 證據看自動測試' }));
+    if (count('failed')) stats.append(el('span', { class: 'chip bad', text: 'QA 看到沒過 ' + count('failed') + ' 個' }));
+    if (stats.childNodes.length) box.append(stats);
     if (a.said || a.note || a.pm || (a.changed && a.changed.length)) {
       var q = el('div', { class: 'accq' });
-      if (a.said) q.append(el('span', { class: 'said', text: '你上次說：「' + a.said + '」' }));
+      if (a.said) q.append(saidWithPics('你上次說：', a.said, 'said'));
       if (a.changed && a.changed.length) q.append(el('span', { text: '這次改了：' + a.changed.join('；') }));
       if (a.pm && !a.note) q.append(el('span', { text: 'Tech lead 把你說的一部分轉給 PM，PM 說：' + a.pm }));
       if (a.note) q.append(el('span', { text: a.note }));
       box.append(q);
     }
+    var what = accWhat(a);
+    if (what) box.append(what);
+    var env = accEnv(a);
+    if (env) box.append(env);
+    var ship = accShip(a);
+    if (ship) box.append(ship);
+    box.append(accBar(a));
     var acts = accActions(a, box);
-    // QA's screenshots are the real screen: on top. Without them the screen is the approved design, which the app may not match: after the list, folded.
-    if (a.items.length && a.qa.app) box.append(accStage(a, n));
-    // Only a card that is theirs to look at now says 要你看的; one being changed or already passed names its list for what it was.
-    var turn = a.state === 'waiting' || a.state === 'again';
-    if (a.items.length || turn) box.append(el('h3', { text: (turn ? '要你看的 ' : a.state === 'fixing' ? '上一輪要你看的 ' : '你看過的 ') + a.items.length + ' 件' }));
-    if (a.items.length) box.append(accItems(a, n, acts.ta)); else if (turn) box.append(el('p', { class: 'cap', text: 'QA 這一輪沒有列出要你看的地方。' }));
-    if (a.items.length && !a.qa.app) {
-      var st = accStage(a, n);
-      var relight = accLight;
-      if (st.childNodes.length) {
-        var sc = a.screens[0];
-        var dm = el('details', { class: 'mockd' }, el('summary', { id: 'mockd-' + a.feature, text: '設計稿' + (sc ? ' ' + sc.id + ' ' + sc.title : '') + '（核准時的樣子，不是 app 的實際畫面）' }), st);
-        if (accMockOpen[a.feature]) dm.open = true;
-        // Lit while folded, the design found nothing to show: opened, it is lit again.
-        dm.addEventListener('toggle', function () { accMockOpen[a.feature] = dm.open; if (dm.open && relight) relight(); });
-        box.append(dm);
+    // Only a card that is theirs to look at now says 要你驗的; one being changed, passed, or still getting its evidence names its list for what it is.
+    if (a.items.length || turn) {
+      box.append(el('h3', { text: turn && !a.items.length ? '要你驗的：沒有' : (turn ? '要你驗的 ' : a.state === 'fixing' ? '上一輪要你看的 ' : a.state === 'proving' ? '證據補齊後要你驗的 ' : a.state === 'passed' ? '你看過的 ' : 'QA 看過的 ') + a.items.length + ' 件' }));
+      if (a.items.length) {
+        box.append(el('p', { class: 'cap', text: a.qa.app || a.qa.unseen ? 'QA 在 app 裡看過、要你自己判斷的。每一件的截圖只框它自己說的位置。' : 'QA 沒有在 app 裡操作：下面是 QA 看過驗收條件和程式後，要你看的地方。' }));
+        box.append(accItems(a, acts.ta));
+      } else {
+        var left = count('blocked') + count('none');
+        box.append(el('p', { class: 'cap', text: clean ? 'QA 在 app 裡把每個 test case 都驗過了，沒有要你特別驗的地方' + (ticks ? '；下面「你驗收時確認」的 ' + ticks + ' 項要你自己打勾' : '') + ((a.cases || []).some(function (c) { return c.shot; }) ? '。功能長什麼樣子，看下面的截圖。' : a.screens.length ? '。功能長什麼樣子，看下面的設計稿。' : '。')
+          : !a.qa.app && !a.qa.unseen ? 'QA 這一輪沒有在 app 裡操作，也沒有列出要你看的地方：原因寫在下面「QA 驗的結果」。'
+          : 'QA 沒有列出要你看的地方' + (left ? '，有 ' + left + ' 個 test case QA 在 app 裡驗不到：原因和自動測試的結果在下面「QA 驗的結果」' : '') + '。' }));
+        var glance = accGlance(a);
+        if (glance) box.append(glance);
       }
     }
-    if (a.open && (a.open.url || a.open.start)) {
-      var o = el('div', { class: 'text' });
-      var lines = [];
-      if (a.open.start) lines.push('啟動指令：' + a.open.start);
-      if (a.open.url) lines.push('網址：' + a.open.url);
-      if (a.open.accounts) lines.push('測試帳號在：' + a.open.accounts);
-      o.textContent = lines.join('\n');
-      box.append(el('details', {}, el('summary', { text: '想自己打開來操作' }), o));
-    }
+    box.append(accResults(a));
     box.append(acts.node);
     detail.append(box);
-    panel.append(el('div', { class: 'review built' }, nav, detail));
-    if (accFocus) {
-      accFocus = false;
-      var big = panel.querySelector('.acc-stage');
-      var calm = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      if (big && big.scrollIntoView) big.scrollIntoView({ block: 'nearest', behavior: calm ? 'auto' : 'smooth' });
-    }
+    var block = el('div', { class: 'review built', 'data-tab': 'accept', 'data-open': a.feature }, nav, detail);
+    panel.append(block);
+    backCols(block);
   }
 
   // ---- Progress ----
@@ -1594,7 +2504,8 @@ const SCRIPT = String.raw`<script>
     if (row && row.scrollIntoView) row.scrollIntoView({ block: 'center' });
     else if (onScreenTop(main) < 0) main.scrollIntoView({ block: 'start' });
   }
-  // On crew's web page the frame is as tall as the page, so the detail does not stay in view: a pick low in a long list scrolls up to it.
+  // On crew's web page the list and what is open fill the window side by side (fit), but a window too short for them leaves
+  // the block's top above the screen once the page is scrolled: a pick then scrolls up to it.
   function showDetail() {
     if (!WEB) return;
     var dt = document.querySelector('.review > .detail');
@@ -1605,6 +2516,77 @@ const SCRIPT = String.raw`<script>
     var t = e.getBoundingClientRect().top;
     try { if (window.frameElement) t += window.frameElement.getBoundingClientRect().top; } catch (x) {}
     return t;
+  }
+
+  // ---- The list and what is open, side by side on crew's web page ----
+  // crew's page says its window's height, where this frame starts on it and what it keeps below the frame (its viewport message):
+  // the block of list and detail is then as tall as the window leaves it, so the whole page fits the window and does
+  // not scroll, and the list and the detail each scroll inside the block. Nothing heard yet, or no block: as before.
+  var outer = { h: 0, top: 0, below: 0 };
+  function fit() {
+    if (!WEB || !(outer.h > 0)) return;
+    var r = document.querySelector('.review');
+    var wrapEl = document.querySelector('.wrap');
+    if (!r || !wrapEl) return;
+    var rr = r.getBoundingClientRect();
+    // Hidden on crew's page (another of its tabs open), the frame lays nothing out: nothing to measure till it shows again.
+    if (!rr.height) return;
+    // What follows the block in this page: the same whatever the block's height, so its height never feeds back into itself.
+    var after = Math.max(0, wrapEl.getBoundingClientRect().bottom - rr.bottom);
+    var h = Math.floor(outer.h - outer.top - (rr.top + window.scrollY) - after - outer.below) - 1;
+    var v = Math.max(240, h) + 'px';
+    var root = document.documentElement;
+    if (root.style.getPropertyValue('--fit-h') !== v) root.style.setProperty('--fit-h', v);
+    if (!root.classList.contains('fit')) root.classList.add('fit');
+  }
+  // A draw builds the list and the detail anew: each tab's list keeps where it was scrolled, its detail too while
+  // the same one is open (another one opens at its top). One opened from elsewhere (crew's pane, the first draw, the
+  // next one after a decision) is scrolled into the list when it is out of it; the list the person scrolled stays put.
+  // Where each column is goes down as the person scrolls it, so a draw while the frame is hidden (crew's page on another
+  // tab) loses nothing; a block drawn hidden, or before crew's page said how tall it may be, is put back once it shows.
+  var colsKept = {};
+  var colsLater = false;
+  var colsShow = false;
+  document.addEventListener('scroll', function (e) {
+    var t = e.target;
+    var r = t && t.parentNode;
+    if (!r || !r.classList || !r.classList.contains('review') || !t.clientHeight) return;
+    var k = r.getAttribute('data-tab');
+    var open = r.getAttribute('data-open');
+    var c = colsKept[k];
+    if (!c || c.open !== open) c = colsKept[k] = { open: open, nav: 0, detail: 0 };
+    if (t.classList.contains('nav')) c.nav = t.scrollTop;
+    else if (t.classList.contains('detail')) c.detail = t.scrollTop;
+  }, true);
+  function keepCols() {
+    var r = main.querySelector('.review');
+    if (!r || !r.getBoundingClientRect().height) return;
+    var nav = r.querySelector(':scope > .nav');
+    var dt = r.querySelector(':scope > .detail');
+    colsKept[r.getAttribute('data-tab')] = { open: r.getAttribute('data-open'), nav: nav ? nav.scrollTop : 0, detail: dt ? dt.scrollTop : 0 };
+  }
+  function backCols(r) {
+    fit();
+    if (!r.getBoundingClientRect().height || (WEB && !document.documentElement.classList.contains('fit'))) { colsLater = true; return; }
+    colsLater = false;
+    var shown = colsShow;
+    colsShow = false;
+    var k = r.getAttribute('data-tab');
+    var open = r.getAttribute('data-open');
+    var was = colsKept[k];
+    var nav = r.querySelector(':scope > .nav');
+    var dt = r.querySelector(':scope > .detail');
+    var same = !!was && was.open === open;
+    if (was && nav) nav.scrollTop = was.nav;
+    if (same && dt) dt.scrollTop = was.detail;
+    var cur = nav && nav.querySelector('[aria-current="true"]');
+    if ((!same || shown) && cur && nav.scrollHeight > nav.clientHeight) {
+      var nr = nav.getBoundingClientRect();
+      var cr = cur.getBoundingClientRect();
+      if (cr.top < nr.top) nav.scrollTop -= nr.top - cr.top + 8;
+      else if (cr.bottom > nr.bottom) nav.scrollTop += cr.bottom - nr.bottom + 8;
+    }
+    colsKept[k] = { open: open, nav: nav ? nav.scrollTop : 0, detail: dt ? dt.scrollTop : 0 };
   }
   function openTask(id) { var t = task(id); if (t) go(t.station, null, id); }
 
@@ -1836,7 +2818,7 @@ const SCRIPT = String.raw`<script>
   }
 
   // ---- Tabs ----
-  function accWaits(a) { return (a.state === 'waiting' || a.state === 'again') && !sent['a:' + a.feature]; }
+  function accWaits(a) { return ((a.state === 'waiting' || a.state === 'again') && !sent['a:' + a.feature]) || shipWaits(a); }
   function waiting() {
     var n = { prd: 0, designs: 0, questions: 0, accept: 0 };
     (data.accept || []).forEach(function (a) { if (accWaits(a)) n.accept++; });
@@ -2010,13 +2992,18 @@ const SCRIPT = String.raw`<script>
     if (want === 'designs' && id && data.designs.some(function (d) { return d.id === id; })) open = id;
     if (want === 'accept' && id && (data.accept || []).some(function (a) { return a.feature === id; })) accOpen = id;
     if (want && tabs().some(function (t) { return t[0] === want; })) tab = want;
+    colsShow = true;
     draw();
+    if (tab !== 'designs' && tab !== 'accept') colsShow = false;
     var target = null;
     if (id && (want === 'questions' || want === 'prd')) target = main.querySelector('section[aria-label="' + id + '"]');
     if (!target && (want === 'designs' || want === 'accept') && tab === want) target = main.querySelector('section');
     if (!target && want === 'prd' && tab === 'prd') target = main.querySelector('.box');
     var at = target || (tabsBox.hidden ? main : tabsBox);
-    if (at.scrollIntoView) setTimeout(function () { at.scrollIntoView({ block: 'start' }); }, 0);
+    // Side by side in the fitted block, the detail opens at its top in place: the window around it does not move.
+    var dtl = (want === 'designs' || want === 'accept') && tab === want && document.documentElement.classList.contains('fit') ? main.querySelector('.review > .detail') : null;
+    if (dtl && getComputedStyle(dtl).overflowY === 'auto') { dtl.scrollTop = 0; showDetail(); }
+    else if (at.scrollIntoView) setTimeout(function () { at.scrollIntoView({ block: 'start' }); }, 0);
     if (target) {
       target.classList.add('shown');
       setTimeout(function () { target.classList.remove('shown'); }, 2600);
@@ -2041,7 +3028,8 @@ const SCRIPT = String.raw`<script>
     var to = at && at.selectionEnd;
     draw();
     var back = id ? document.getElementById(id) : null;
-    if (back) { back.focus(); try { if (typeof from === 'number') back.setSelectionRange(from, to); } catch (e) {} }
+    // Back in the field without scrolling to it: the person may be reading elsewhere while crew's page updates.
+    if (back) { back.focus({ preventScroll: true }); try { if (typeof from === 'number') back.setSelectionRange(from, to); } catch (e) {} }
   }
 
   var drawnLate = 0;
@@ -2068,8 +3056,10 @@ const SCRIPT = String.raw`<script>
       });
       tabsBox.append(b);
     });
+    keepCols();
+    parkFrames();
     main.textContent = '';
-    if (tab === null) { main.append(el('div', { class: 'empty', text: '這個 PRD 現在沒有等你決定的事。有新的問題或設計稿時，這一頁會更新。' })); return; }
+    if (tab === null) { main.append(el('div', { class: 'empty', text: '這個 PRD 現在沒有等你決定的事。有新的問題或設計稿時，這一頁會更新。' })); placeFrames(main); return; }
     main.setAttribute('aria-labelledby', 'tab-' + tab);
     if (tab === 'progress') drawProgress(main);
     else if (tab === 'reqs') drawReqs(main);
@@ -2077,6 +3067,7 @@ const SCRIPT = String.raw`<script>
     else if (tab === 'designs') drawDesigns(main);
     else if (tab === 'accept') drawAccept(main);
     else drawQuestions(main);
+    placeFrames(main);
   }
 
   // Whether a decision can reach Claude Code changes after load: asked again on each move and when the page is shown again.
@@ -2092,6 +3083,7 @@ const SCRIPT = String.raw`<script>
   // this frame (its window, at its address); a role's mockup or picture inside this page is another window and is not heard.
   function bridge() {
     var waits = {};
+    var ups = {};
     var live = 'loading';
     var n = 0;
     var home = location.protocol + '//' + location.host;
@@ -2109,20 +3101,42 @@ const SCRIPT = String.raw`<script>
         delete waits[m.id];
         if (m.ok === true) w.ok(m.pending === true ? { pending: true, id: m.id } : undefined);
         else w.no({ code: typeof m.code === 'string' ? m.code : 'crew', message: typeof m.text === 'string' ? m.text : '' });
+      } else if (m.crew === 'uploaded' && typeof m.id === 'string' && ups[m.id]) {
+        var u = ups[m.id];
+        delete ups[m.id];
+        if (m.ok === true && typeof m.name === 'string' && PIC_NAME.test(m.name)) u.ok(m.name);
+        else u.no({ code: 'crew', message: typeof m.text === 'string' && m.text ? m.text : '圖沒有送出，請再送一次。' });
       } else if (m.crew === 'viewport' && typeof m.h === 'number' && isFinite(m.h)) {
         document.documentElement.style.setProperty('--vh', Math.max(3, Math.min(60, m.h / 100)) + 'px');
+        // Where the frame starts on crew's page and what that page keeps below it: from a crew that says so, the block fits.
+        if (typeof m.top === 'number' && isFinite(m.top) && typeof m.below === 'number' && isFinite(m.below)) {
+          outer = { h: Math.max(300, Math.min(6000, m.h)), top: Math.max(0, Math.min(100000, m.top)), below: Math.max(0, Math.min(1000, m.below)) };
+          fit();
+          var later = colsLater ? main.querySelector('.review') : null;
+          if (later) backCols(later);
+        }
       } else if (m.crew === 'late' && typeof m.id === 'string' && typeof m.ok === 'boolean') crewLate(m.id, m.ok, typeof m.text === 'string' ? m.text : '');
       else if (m.crew === 'refresh') reload();
       else if (m.crew === 'show') crewShow(m);
     });
     tell({ crew: 'ready' });
-    // As tall as what it shows: crew's page sizes the frame to it, so the two scroll as one page.
+    // As tall as what it shows: crew's page sizes the frame to it, so the two scroll as one page. What is above the
+    // list and detail grew or shrank: in the next frame the block fits the window again (its own height changes nothing it
+    // measures; in the observer's own call it would resize what the observer watches), and then the size goes out.
     var wrapEl = document.querySelector('.wrap');
     var sizeTold = -1;
-    var sizeUp = function () {
-      if (!wrapEl) return;
+    var sizeDue = false;
+    var sizeNow = function () {
+      sizeDue = false;
+      fit();
       var h = Math.ceil(wrapEl.getBoundingClientRect().height);
       if (h > 0 && h !== sizeTold) { sizeTold = h; tell({ crew: 'size', h: h }); }
+    };
+    var sizeUp = function () {
+      if (!wrapEl || sizeDue) return;
+      if (!window.requestAnimationFrame) return sizeNow();
+      sizeDue = true;
+      window.requestAnimationFrame(sizeNow);
     };
     if (window.parent !== window && wrapEl) {
       if (window.ResizeObserver) new ResizeObserver(sizeUp).observe(wrapEl);
@@ -2132,6 +3146,16 @@ const SCRIPT = String.raw`<script>
     return {
       anchorFor: function () { return Promise.resolve(null); },
       canSendToClaude: function () { return Promise.resolve(live); },
+      // A screenshot to crew's page, which keeps it with the server: its name back.
+      upload: function (file) {
+        return new Promise(function (ok, no) {
+          n += 1;
+          var id = 'u' + Date.now().toString(36) + n;
+          ups[id] = { ok: ok, no: no };
+          tell({ crew: 'upload', id: id, file: file });
+          setTimeout(function () { if (ups[id]) { delete ups[id]; no({ code: 'crew', message: '圖沒有送出：crew 一分鐘內沒有回覆，請再送一次。' }); } }, 60000);
+        });
+      },
       sendToClaude: function (x) {
         return new Promise(function (ok, no) {
           n += 1;

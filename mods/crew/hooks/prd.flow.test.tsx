@@ -345,6 +345,81 @@ describe('the board held to the PRD', () => {
     expect((await $.command.run(command('status'))).text).toMatch(/adding_tests[\s\S]*對準 PRD ✓/)
   })
 
+  test('starts a second PRD once the PM moves out of scope a requirement an earlier PRD rewrote, which the earlier feature still names', async ($, on) => {
+    const w = world($, on)
+    await start($)
+    await finished($)
+    // A revision of the first PRD rewrote a requirement, and its feature kept the old id beside REQ.
+    const path = `${ROOT}/.crew/prd-tracker.json`
+    const kept = JSON.parse(w.disk.get(path) ?? '{}') as { prd_items: { id: string; source_refs?: string[] }[] }
+    w.disk.set(path, JSON.stringify({ ...kept, prd_items: kept.prd_items.map(i => (i.id === 'PRD-001' ? { ...i, source_refs: [...(i.source_refs ?? []), 'R-0f0f0f'] } : i)) }))
+    const second = '# 帳單\n\n每月寄出電子發票。'
+    w.disk.set(`${ROOT}/docs/BILLING.md`, second)
+    const req2 = requirementsOf(second)[0]?.id ?? ''
+    await $.command.run(command('start docs/BILLING.md'))
+    const pm = agentOf('pm')
+    await write($, pm, [
+      { op: 'add_feature', title: '電子發票', summary: '', sources: [req2] },
+      { op: 'add_criterion', feature: 'PRD-003', text: '每月寄出發票' },
+    ])
+    await done($, pm)
+    // The PM hears which ids no PRD has, on a feature of the earlier PRD, and what to do with them.
+    const back = w.sent.filter(m => /看板還對不上 PRD/.test(m.text))
+    expect(back).toHaveLength(1)
+    expect(back[0]?.text).toMatch(/PRD-001 對到之前那份 PRD 的需求，另外掛著 R-0f0f0f[\s\S]*drop_requirement/)
+    await write($, pm, [{ op: 'drop_requirement', id: 'R-0f0f0f', reason: '之前的 PRD 改版拿掉的需求' }])
+    await done($, pm)
+    expect(((w.store.get(`state:${ROOT}`) as { questions?: { question: string }[] }).questions ?? []).some(q => q.question.includes('看板'))).toBe(false)
+    expect((await $.command.run(command('status'))).text).toMatch(/adding_tests[\s\S]*對準 PRD ✓/)
+  })
+
+  test('closes its question on the board and the PRD by itself once the board answers the PRD, at its next look', async ($, on) => {
+    const w = world($, on)
+    await start($)
+    await $.command.run(command('start docs/PRD.md'))
+    const loose = [
+      { op: 'add_feature', title: '方案選擇', summary: '' },
+      { op: 'add_criterion', feature: 'PRD-001', text: '可以選月繳方案' },
+    ]
+    await write($, 'a-pm-1', loose)
+    await done($, 'a-pm-1')
+    await done($, 'a-pm-1')
+    const asked = () => ((w.store.get(`state:${ROOT}`) as { questions?: { id: string; status: string; answer?: string; options?: string[]; question: string }[] }).questions ?? []).filter(q => q.question.includes('看板'))
+    expect(asked()).toHaveLength(1)
+    expect(asked()[0]).toMatchObject({ status: 'open', options: ['要做：PM 在看板上加一個功能來做它', '這一版不做：PM 把這條需求移出範圍'] })
+    // The PM, or the person, ties the feature to the PRD outside crew's flow.
+    const path = `${ROOT}/.crew/prd-tracker.json`
+    const kept = JSON.parse(w.disk.get(path) ?? '{}') as { prd_items: { id: string; source_refs?: string[] }[] }
+    w.disk.set(path, JSON.stringify({ ...kept, prd_items: kept.prd_items.map(i => (i.id === 'PRD-001' ? { ...i, source_refs: [REQ] } : i)) }))
+    await w.clock.advance(300_000)
+    expect(asked()[0]).toMatchObject({ status: 'answered', answer: '需求 1 已經由 PRD-001 負責：crew 照看板往下做，這一題不用回答。' })
+    expect((await $.command.run(command('status'))).text).toMatch(/writing_tests/)
+  })
+
+  test('leaves its question on the board and the PRD open while the PM is at work, and closes it at the look after', async ($, on) => {
+    const w = world($, on)
+    await start($)
+    await $.command.run(command('start docs/PRD.md'))
+    await write($, 'a-pm-1', [
+      { op: 'add_feature', title: '方案選擇', summary: '' },
+      { op: 'add_criterion', feature: 'PRD-001', text: '可以選月繳方案' },
+    ])
+    await done($, 'a-pm-1')
+    await done($, 'a-pm-1')
+    const asked = () => ((w.store.get(`state:${ROOT}`) as { questions?: { status: string; question: string }[] }).questions ?? []).filter(q => q.question.includes('看板'))
+    expect(asked()[0]?.status).toBe('open')
+    // The person sets the PM to work; the board answers the PRD while it is still at it.
+    await $.command.run(command('ask pm 先看一下方案選擇'))
+    const path = `${ROOT}/.crew/prd-tracker.json`
+    const kept = JSON.parse(w.disk.get(path) ?? '{}') as { prd_items: { id: string; source_refs?: string[] }[] }
+    w.disk.set(path, JSON.stringify({ ...kept, prd_items: kept.prd_items.map(i => (i.id === 'PRD-001' ? { ...i, source_refs: [REQ] } : i)) }))
+    await w.clock.advance(300_000)
+    expect(asked()[0]?.status).toBe('open')
+    await done($, 'a-pm-1')
+    await w.clock.advance(300_000)
+    expect(asked()[0]?.status).toBe('answered')
+  })
+
   test('brings a board made before crew numbered requirements in line, without calling it a PRD change', async ($, on) => {
     const w = world($, on)
     const old = applyOps(newTracker('x'), [{ op: 'add_feature', title: '方案選擇', summary: '' }, { op: 'add_criterion', feature: 'PRD-001', text: '可以選月繳方案' }], {
@@ -959,14 +1034,14 @@ describe('the board held to the PRD', () => {
     expect(w.spawned.map(s => s.subagentType)).toEqual(['crew:pm'])
   })
 
-  test('says once, in the transcript too, that it leaves a file of its alone that leads out of the repo', async ($, on) => {
+  test('says once, in a toast and to the brain but not in the transcript, that it leaves a file of its alone that leads out of the repo', async ($, on) => {
     const w = world($, on)
     w.disk.set('/elsewhere/memories.jsonl', '')
     w.links.set(`${ROOT}/.crew/memory/memories.jsonl`, '/elsewhere/memories.jsonl')
     await start($)
     await $.command.run(command('recall 價格'))
     await $.command.run(command('recall 價格'))
-    expect(w.shown.filter(t => /memories\.jsonl 是連結/.test(t))).toHaveLength(1)
+    expect(w.shown.filter(t => /memories\.jsonl 是連結/.test(t))).toHaveLength(0)
     expect(w.toasts.filter(t => /memories\.jsonl 是連結/.test(t))).toHaveLength(1)
   })
 })

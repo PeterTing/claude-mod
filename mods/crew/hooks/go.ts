@@ -50,6 +50,7 @@ const TAB_SAID: Record<CrewTab | 'decide', string> = {
   board: '看板',
   threads: '討論',
   log: '記錄',
+  brain: '大腦處理',
   memory: '記憶',
   tokens: 'Token',
   models: '模型',

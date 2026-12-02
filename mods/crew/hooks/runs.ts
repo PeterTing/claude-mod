@@ -11,6 +11,9 @@ import { fingerprint } from './prd'
 export type Outcome = 'passed' | 'failed'
 export type { NoneCause, NoneWhy } from './board'
 
+/** A setting env takes before the command it runs: NAME=value. */
+export const ENV_SET = /^[A-Za-z_][A-Za-z0-9_]*=/
+
 /** Shell syntax the command may not hold: crew runs one program by its words, never a shell. */
 const SHELL = /[|;&<>`]|\$\(/
 
@@ -55,6 +58,9 @@ export const parseCommand = (text: string): { ok: true; argv: string[] } | { ok:
  * inside a test's own name (PAYMENT_FAILED, ERROR state) are not a mark.
  */
 const MARKS: readonly [RegExp, Outcome][] = [
+  // pytest-xdist's -v (-n): `[gw0] [ 12%] PASSED tests/test_a.py::test_tc_001`, its mark after the worker and the percent.
+  [/^\s*\[gw\d+\]\s+\[\s*\d+%\]\s+(?:FAILED|ERROR)\b/, 'failed'],
+  [/^\s*\[gw\d+\]\s+\[\s*\d+%\]\s+PASSED\b/, 'passed'],
   [/^\s*[✗✕✖×❌]/, 'failed'],
   // mocha numbers its failures: `1) TC-002 …`.
   [/^\s*\d+\)\s/, 'failed'],
@@ -64,6 +70,10 @@ const MARKS: readonly [RegExp, Outcome][] = [
   [/^\s*--- FAIL\b/, 'failed'],
   [/^\s*--- PASS\b/, 'passed'],
   [/^\s*(?:FAILED|ERROR)\b/, 'failed'],
+  // pytest -rA's short summary (`PASSED tests/…`); bun's lines when not on a terminal (`(pass) TC-001 adds [0.12ms]`).
+  [/^\s*PASSED\s/, 'passed'],
+  [/^\s*\(fail\)\s/, 'failed'],
+  [/^\s*\(pass\)\s/, 'passed'],
   [/\s(?:FAILED|ERROR)(?:\s+\[\s*\d+%\])?\s*$/, 'failed'],
   [/\sPASSED(?:\s+\[\s*\d+%\])?\s*$/, 'passed'],
   [/\.\.\.\s*(?:FAIL|FAILED|ERROR)\s*$/, 'failed'],
@@ -145,6 +155,19 @@ export const runTotals = (output: string): string[] => {
 }
 
 /**
+ * The runner's totals line of a run that counted tests that passed while no
+ * line of it names one that passed: it printed dots or counts alone (pytest's
+ * -v cancelled by a -q in the project's addopts), so no test case's pass can
+ * be read from it. None when a line names a pass, or no totals count one. Pure.
+ */
+export const passesUnnamed = (output: string): string | undefined => {
+  const clean = output.replace(ANSI, '')
+  const line = runTotals(clean).find(l => /(?:^|[\s,(])[1-9]\d* (?:passed|passing|pass)\b/.test(l))
+  if (line === undefined) return undefined
+  return clean.split('\n').some(l => outcomeOf(l) === 'passed') ? undefined : line
+}
+
+/**
  * How a run of the test command went as a whole, for the person: its exit
  * code and the runner's own totals. Pure.
  */
@@ -160,6 +183,7 @@ export const runSummary = (output: string, exit?: number): string => {
 export type NoResult = { why: NoneWhy; dir?: string; cause?: NoneCause }
 
 /** A folder with tests no test command ran: the command crew suggests for it. */
+/** `error`: why crew's command for the folder could not start, or why crew does not run it (`nodep`). */
 export type DirHint = { suggest?: string; cause?: NoneCause; cmd?: string; rank?: number; error?: string; file?: string }
 
 /**
@@ -374,10 +398,11 @@ const RUNNER_VALUED = ['--reporter', '--reporters']
 const GO_QUIET = /^--?(?:v|race|json|cover|count(?:=\d+)?|timeout(?:=\S+)?|cover(?:mode|profile|pkg)(?:=\S+)?|C(?:=.*)?)$/
 /** Of go test's, the ones whose value may be the next word. */
 const GO_VALUED = ['-C', '--C', '-count', '--count', '-timeout', '--timeout', '-covermode', '--covermode', '-coverprofile', '--coverprofile', '-coverpkg', '--coverpkg']
-/** pytest's flags that change only what is printed or measured: verbosity, -r's summary, --tb, colors, output capture, durations, no header, coverage, and the cache plugin off. */
+/** pytest's flags that change only what is printed or measured: verbosity, -r's summary, --tb, colors, output capture, durations, no header, coverage, the cache plugin off, and pytest-xdist's workers (-n), which run the same tests at once. */
 const PY_QUIET = (flag: string, value?: string): boolean =>
-  /^(?:-v+|--verbose|-q+|--quiet|-r\S*|--tb=\S+|--colou?r=\S+|-s|--capture=\S+|--no-header|--durations=\d+|-pno:cacheprovider|--cov(?:=\S+)?|--cov-report=\S+|--no-cov)$/.test(flag) ||
+  /^(?:-v+|--verbose|-q+|--quiet|-r\S*|--tb=\S+|--colou?r=\S+|-s|--capture=\S+|--no-header|--durations=\d+|-pno:cacheprovider|--cov(?:=\S+)?|--cov-report=\S+|--no-cov|-n(?:\d+|auto|logical)|--numprocesses=\S+|--maxprocesses=\d+|--dist=\S+)$/.test(flag) ||
   ((flag === '--tb' || flag === '--color' || flag === '--durations' || flag === '-r' || flag === '--cov' || flag === '--cov-report') && value !== undefined) ||
+  ((flag === '-n' || flag === '--numprocesses' || flag === '--maxprocesses' || flag === '--dist') && value !== undefined) ||
   (flag === '-p' && value === 'no:cacheprovider')
 
 /** go test's flags that run part of the tests. */
@@ -385,7 +410,7 @@ const GO_PART = /^--?(?:run|skip|list)(?:=|$)/
 /** pytest's flags that run part of the tests. */
 const PY_PART = /^(?:-k|-m|--deselect|--ignore|--ignore-glob|--lf|--last-failed|--sw|--stepwise)(?:=|$)|^-[km]\S/
 /** pytest's flags whose value is the next word. */
-const PY_VALUED = ['-k', '-m', '-c', '-p', '-o', '-n', '-r', '--rootdir', '--maxfail', '--deselect', '--ignore', '--ignore-glob', '--junitxml', '--junit-xml', '--cov', '--cov-report', '--tb', '--durations', '--log-level', '--basetemp', '--confcutdir', '--color']
+const PY_VALUED = ['-k', '-m', '-c', '-p', '-o', '-n', '--numprocesses', '--maxprocesses', '--dist', '-r', '--rootdir', '--maxfail', '--deselect', '--ignore', '--ignore-glob', '--junitxml', '--junit-xml', '--cov', '--cov-report', '--tb', '--durations', '--log-level', '--basetemp', '--confcutdir', '--color']
 
 /** How much of the tests of a runner's folder a command runs: all of them, part (a filter, some packages), none, or crew cannot tell. */
 export type Reach = 'all' | 'part' | 'none' | 'unknown'
@@ -448,6 +473,12 @@ export const reachOf = (argv: readonly string[], r: { dir: string; kind: TestRoo
 export const narrowedOn = (argv: readonly string[], r: { dir: string; kind: TestRoot['kind'] | 'other' | undefined; test?: boolean }): boolean => reachRead(argv, r, false).narrowed
 
 const reachRead = (argv: readonly string[], r: { dir: string; kind: TestRoot['kind'] | 'other' | undefined; test?: boolean }, bare: boolean): { reach: Reach; narrowed: boolean } => {
+  // env NAME=value … runs the command after its settings as it is; env with a flag of its own crew does not read.
+  if (argv[0] === 'env') {
+    const at = argv.findIndex((a, i) => i > 0 && !ENV_SET.test(a))
+    if (at < 0 || (argv[at] ?? '').startsWith('-')) return { reach: 'unknown', narrowed: false }
+    return reachRead(argv.slice(at), r, bare)
+  }
   // uv run and poetry run run another command, from a folder of their own when told one: the folder is the repo's root to it.
   const inner = unwrapped(argv)
   if (inner !== undefined) {
@@ -498,7 +529,7 @@ const reachRead = (argv: readonly string[], r: { dir: string; kind: TestRoot['ki
       const picked = args.some(a => PY_PART.test(a))
       const { words, other } = argsOf(args, PY_VALUED, PY_QUIET)
       const paths = words.map(a => plainPath(a.split('::')[0] ?? a))
-      // All the folder's tests, unless a flag crew does not know (-x, --co, -n…) may run fewer or stop early.
+      // All the folder's tests, unless a flag crew does not know (-x, --co…) may run fewer or stop early.
       const whole = (): Reach => (picked ? fewer('part') : other ? fewer('unknown') : 'all')
       // Given no path, pytest collects from the repo's root, as far as the project's settings say.
       if (paths.length === 0) return r.dir === '' ? whole() : 'unknown'
@@ -621,7 +652,8 @@ export const noResultsOf = (o: {
   // Nothing ran: no command crew found or the person set (or each one crew found is turned off, or could not start).
   const idle = o.commands.length === 0 && o.found !== undefined
   // Why, for a test case no folder crew found holds: none found at all, or the person turned off every one there was.
-  const runnable = (o.found ?? []).filter(r => r.cmd !== undefined)
+  // A folder crew does not run for pytest missing is found all the same: a test case no test names is missing there.
+  const runnable = (o.found ?? []).filter(r => r.cmd !== undefined || r.cause === 'nodep')
   const idleCause: NoneCause | undefined = !idle ? undefined : runnable.length === 0 ? 'nocmd' : runnable.every(r => r.cause === 'off') ? 'alloff' : undefined
   const rowOf = (dir: string, root: TestRoot | undefined): RowHint | undefined => (root === undefined ? undefined : o.found?.find(r => r.dir === dir && r.kind === root.kind))
   const text = o.output.replace(ANSI, '')
@@ -716,7 +748,7 @@ export const noResultsOf = (o: {
       // A folder crew has a command for is crew's to run: the person is told why it did not, not a command to add.
       const suggest = root === undefined || row !== undefined || idle ? undefined : suggestFor(root)
       // Unclear, a folder the root's script or the person's command was to run says so too.
-      const said = cause ?? (row?.cause === 'covered' || row?.cause === 'replaced' ? row.cause : undefined)
+      const said = cause ?? (row?.cause === 'covered' || row?.cause === 'replaced' || row?.cause === 'brain' ? row.cause : undefined)
       dirs[dir] = {
         ...(suggest === undefined ? {} : { suggest }),
         ...(said === undefined ? {} : { cause: said }),
@@ -733,7 +765,7 @@ export const noResultsOf = (o: {
 const WHYS: readonly NoneWhy[] = ['unreached', 'skipped', 'unnamed', 'unclear', 'missing']
 
 /** The causes that say the folder's own command, crew's, did not run: nothing else was to run it. */
-const OWN_CAUSES: readonly NoneCause[] = ['off', 'over', 'norule', 'broken', 'bad']
+const OWN_CAUSES: readonly NoneCause[] = ['off', 'over', 'norule', 'nodep', 'broken', 'bad']
 
 /** What each command skipped, read back the way crew wrote it; anything else left out. Pure. */
 const skipsFrom = (v: unknown): SkipSet[] => {
@@ -787,10 +819,12 @@ export const causeSaid = (cause: NoneCause, dir: string | undefined): string => 
   if (cause === 'off') return `你關掉了 crew 找到的 ${where} 這條`
   if (cause === 'over') return `${where} 那條超過一次最多跑的 ${MAX_TEST_COMMANDS} 條，這次沒排進去`
   if (cause === 'norule') return `crew 看不出 ${where} 的 python 測試怎麼跑（沒有 pytest 設定）`
+  if (cause === 'nodep') return `crew 不自動跑 ${where} 的 python 測試（pytest 沒有列在專案的相依套件裡）`
   if (cause === 'broken') return `crew 找到的 ${where} 這條跑不起來`
   if (cause === 'bad') return `${where} 的資料夾名稱有 crew 不放進指令的字元，crew 不幫它組指令`
   if (cause === 'covered') return `${where} 由根目錄那條測試指令一起跑，但它的輸出裡看不到 ${where} 的測試，crew 下次會把 ${where} 這條加回來單獨跑`
   if (cause === 'replaced') return `${where} 由你設定的指令取代，你的指令沒有跑出這裡的測試`
+  if (cause === 'brain') return `${where} 由大腦換上的指令取代，那條指令沒有跑出這裡的測試`
   if (cause === 'alloff') return 'crew 找到的測試指令都被你關掉了，你也沒有設定自己的，沒有跑'
   return 'crew 在專案找不到測試指令，你也沒有設定，沒有跑'
 }
@@ -811,11 +845,17 @@ export const noneSaid = (n: { why: NoneWhy; dir?: string; cause?: NoneCause }): 
             : `看不出有沒有跑到：測試在 ${dirSaid(n.dir)}，從你的測試指令和輸出都看不出有沒有跑那裡`
           : '找不到測試：crew 分支上沒有測試檔寫這個編號'
 
-/** One test command as it ran: the command as shown (masked), its exit code, how long it ran in milliseconds, all it printed (masked), and whether crew found it in the project (`found`) or the person set it. */
-export type PartOut = { cmd: string; exit: number; ms: number; output: string; found?: true }
+/** One test command as it ran: the command as shown (masked), its exit code, how long it ran in milliseconds, all it printed (masked), and whether crew found it in the project (`found`), the brain set it (`brain`) or the person did. */
+export type PartOut = { cmd: string; exit: number; ms: number; output: string; found?: true; brain?: true }
 
 /** How one command of a run went, as crew keeps it: its exit code, how long it ran, the runner's totals in a line, whether it printed any, and whether crew found it. */
-export type PartSum = { cmd: string; exit: number; ms: number; sum: string; counted: boolean; found?: true }
+export type PartSum = { cmd: string; exit: number; ms: number; sum: string; counted: boolean; found?: true; brain?: true }
+
+/** Whose a command of a run is, in a word for the person: crew's found one, the brain's, or the person's. */
+const whoseWord = (s: { found?: true; brain?: true }): string => (s.brain === true ? '（大腦換上的）' : s.found === true ? '（crew 從專案找到的）' : '（使用者設定的）')
+
+/** Whether a run's commands come from more than one of crew's finding, the brain and the person. */
+const mixedOf = (all: readonly { found?: true; brain?: true }[]): boolean => new Set(all.map(whoseWord)).size > 1
 
 /** A while as the person reads it: seconds, or minutes and seconds. */
 export const durationSaid = (ms: number): string => {
@@ -827,9 +867,8 @@ export const durationSaid = (ms: number): string => {
 export const summaryOf = (sums: readonly PartSum[]): string => {
   const [only] = sums
   if (sums.length === 1 && only !== undefined) return only.sum
-  const mixed = sums.some(s => s.found === true) && sums.some(s => s.found !== true)
-  const whose = (s: PartSum): string => (!mixed ? '' : s.found === true ? '（crew 從專案找到的）' : '（使用者設定的）')
-  return sums.map((s, i) => `${i + 1}. ${s.cmd}${whose(s)}：${s.sum}`).join('\n')
+  const mixed = mixedOf(sums)
+  return sums.map((s, i) => `${i + 1}. ${s.cmd}${mixed ? whoseWord(s) : ''}：${s.sum}`).join('\n')
 }
 
 /**
@@ -852,7 +891,7 @@ export const combined = (parts: readonly PartOut[], ids: readonly string[], pref
   const exit = cut?.p.exit ?? parts.find(p => p.exit !== 0)?.exit ?? 0
   // A command that exited 0 ran to its end, totals or not (go test prints none): the run did when at least one printed totals.
   const counted = cut === undefined && each.some(e => e.counted) && each.every(e => e.p.exit === 0 || e.counted)
-  const sums: PartSum[] = each.map(e => ({ cmd: e.p.cmd, exit: e.p.exit, ms: e.p.ms, sum: runSummary(e.p.output, e.p.exit), counted: e.counted, ...(e.p.found === true ? { found: true as const } : {}) }))
+  const sums: PartSum[] = each.map(e => ({ cmd: e.p.cmd, exit: e.p.exit, ms: e.p.ms, sum: runSummary(e.p.output, e.p.exit), counted: e.counted, ...(e.p.found === true ? { found: true as const } : {}), ...(e.p.brain === true ? { brain: true as const } : {}) }))
   return { results, by, exit, counted, summary: summaryOf(sums), sums, output: outputTail(parts, tail) }
 }
 
@@ -982,10 +1021,10 @@ export const runnerMissing = (out: { exit: number; output?: string; stdout?: str
 }
 
 /** A command crew found that did not run: as shown, its exit code when it started (its runner not installed), and why. */
-export type Stopped = { cmd: string; exit?: number; why: string }
+export type Stopped = { cmd: string; exit?: number; why: string; brain?: true }
 
 /** The found commands that could not run, each with how it ended, on one line. Pure. */
-export const stoppedSaid = (stopped: readonly Stopped[]): string => stopped.map(s => `${s.cmd} ${s.exit === undefined ? '沒辦法啟動' : `exit ${s.exit}`}`).join('；')
+export const stoppedSaid = (stopped: readonly Stopped[]): string => stopped.map(s => `${s.cmd} ${s.exit === undefined ? '沒辦法啟動' : s.exit === 0 ? 'exit 0、讀不出結果' : `exit ${s.exit}`}`).join('；')
 
 /**
  * The overall result of a run with the commands crew found that did not run:
@@ -994,12 +1033,14 @@ export const stoppedSaid = (stopped: readonly Stopped[]): string => stopped.map(
  */
 export const summaryWith = (sums: readonly PartSum[], stopped: readonly Stopped[]): string => {
   if (stopped.length === 0) return summaryOf(sums)
-  const why = (s: Stopped): string => `跑不起來（${s.exit === undefined ? '沒辦法啟動' : `exit ${s.exit}`}：${s.why}）`
+  // One that ended 0 could not be read: its why (crew's own words) says so, with its exit code.
+  const why = (s: Stopped): string => (s.exit === 0 ? `讀不出結果（${s.why}）` : `跑不起來（${s.exit === undefined ? '沒辦法啟動' : `exit ${s.exit}`}：${s.why}）`)
   const [one] = stopped
   if (sums.length === 0 && stopped.length === 1 && one !== undefined) return `${one.cmd}：${why(one)}`
-  const mixed = sums.some(s => s.found !== true)
-  const whose = (found: boolean): string => (!mixed ? '' : found ? '（crew 從專案找到的）' : '（使用者設定的）')
-  return [...sums.map(s => `${s.cmd}${whose(s.found === true)}：${s.sum}`), ...stopped.map(s => `${s.cmd}${whose(true)}：${why(s)}`)].map((l, i) => `${i + 1}. ${l}`).join('\n')
+  // A command that did not run is crew's found one or the brain's.
+  const all = [...sums, ...stopped.map(s => (s.brain === true ? { brain: true as const } : { found: true as const }))]
+  const mixed = mixedOf(all)
+  return [...sums.map(s => `${s.cmd}${mixed ? whoseWord(s) : ''}：${s.sum}`), ...stopped.map((s, i) => `${s.cmd}${mixed ? whoseWord(all[sums.length + i] ?? {}) : ''}：${why(s)}`)].map((l, i) => `${i + 1}. ${l}`).join('\n')
 }
 
 /** The end of what a run printed, for the full-stack: the one command's, or a share of each command's under its name. Pure. */
@@ -1018,7 +1059,7 @@ const oneLog = (cmd: string, where: string, sha: string, exit: number, output: s
 
 /** The head's lines for the found commands that could not run, each with how it ended and why (none: no line). Pure. */
 const stoppedLines = (stopped: readonly Stopped[]): string =>
-  stopped.map(s => `# 跑不起來（crew 從專案找到的）：${s.cmd}：${s.exit === undefined ? '沒辦法啟動' : `exit ${s.exit}`}：${s.why}\n`).join('')
+  stopped.map(s => `# ${s.exit === 0 ? '讀不出結果' : '跑不起來'}（${s.brain === true ? '大腦換上的' : 'crew 從專案找到的'}）：${s.cmd}：${s.exit === 0 ? '' : `${s.exit === undefined ? '沒辦法啟動' : `exit ${s.exit}`}：`}${s.why}\n`).join('')
 
 /** The log a command of a run of several keeps of its own, by the run's name and the command's place (1 the first). */
 export const partLog = (run: string, i: number): string => `${run}-${i + 1}`
@@ -1059,4 +1100,49 @@ export const testScriptIn = (packageJson: string): boolean => {
 export const kindOf = (path: string): TestRoot['kind'] => {
   const base = path.split('/').pop() ?? path
   return base === 'package.json' ? 'npm' : base === 'go.mod' ? 'go' : 'py'
+}
+
+/**
+ * The person's test commands after what they typed: `off` clears them;
+ * `add <command>` adds one at the end; `remove <n>` takes the n-th out;
+ * `set <n> <command>` changes it (n one past the last adds one); a command
+ * alone is the one command while there is at most one, and with more names
+ * which to change. Pure.
+ */
+export const testCommandEdit = (list: readonly string[][], asked: string): { list: string[][] } | { error: string } => {
+  if (asked === 'off') return { list: [] }
+  const parsed = (text: string): { argv: string[] } | { error: string } => {
+    const p = parseCommand(text.trim())
+    return p.ok ? { argv: p.argv } : { error: `沒有設定：${p.error}` }
+  }
+  const same = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((w, i) => w === b[i])
+  const full = `最多 ${MAX_TEST_COMMANDS} 條測試指令：要加這一條，先刪掉一條，或把幾個資料夾的測試寫進同一條。`
+  const m = /^(add|remove|set)(?:\s+([\s\S]*))?$/.exec(asked)
+  if (m === null) {
+    if (list.length > 1) return { error: `已經有 ${list.length} 條測試指令，沒有改：要改哪一條，請在「設定」分頁改那一條，或用 /crew test-command set <編號> <指令>；要加一條用 /crew test-command add <指令>。` }
+    const p = parsed(asked)
+    return 'error' in p ? p : { list: [p.argv] }
+  }
+  const verb = m[1]
+  const tail = (m[2] ?? '').trim()
+  if (verb === 'add') {
+    if (list.length >= MAX_TEST_COMMANDS) return { error: full }
+    const p = parsed(tail)
+    if ('error' in p) return p
+    if (list.some(a => same(a, p.argv))) return { error: '這條測試指令已經有了，沒有再加。' }
+    return { list: [...list, p.argv] }
+  }
+  const n = /^(\d+)(?:\s+([\s\S]*))?$/.exec(tail)
+  const at = n === null ? NaN : Number(n[1]) - 1
+  if (verb === 'remove') {
+    if (list.length === 0) return { error: '沒有刪：現在沒有設定測試指令。' }
+    if (n === null || (n[2] ?? '').trim() !== '' || !(at >= 0 && at < list.length)) return { error: `沒有刪：請寫要刪第幾條（1 到 ${list.length}）。` }
+    return { list: list.filter((_, i) => i !== at) }
+  }
+  if (n === null || !(at >= 0 && at <= list.length)) return { error: `沒有改：請寫要改第幾條（1 到 ${Math.min(list.length + 1, MAX_TEST_COMMANDS)}）和指令。` }
+  if (at === list.length && list.length >= MAX_TEST_COMMANDS) return { error: full }
+  const p = parsed(n[2] ?? '')
+  if ('error' in p) return p
+  if (list.some((a, i) => i !== at && same(a, p.argv))) return { error: '這條測試指令已經有了，沒有改。' }
+  return { list: at === list.length ? [...list, p.argv] : list.map((a, i) => (i === at ? p.argv : a)) }
 }

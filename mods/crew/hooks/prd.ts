@@ -636,7 +636,7 @@ export const withoutOwnId = (r: Requirement): string => {
 }
 
 /** G0, with the requirements alone counted apart from the features, for progress. */
-export type G0 = { covered: number; total: number; gaps: { id: string; title: string; shown?: string }[]; requirements: { covered: number; total: number } }
+export type G0 = { covered: number; total: number; gaps: { id: string; title: string; shown?: string; stale?: string[]; older?: true }[]; requirements: { covered: number; total: number } }
 
 /** A PRD requirement's id, as crew numbers it. */
 export const REQUIREMENT_ID = /^R-[0-9a-f]{6}$/
@@ -689,6 +689,24 @@ export const prdFeatures = (board: Tracker, requirements: readonly Requirement[]
 }
 
 /**
+ * The features whose designs the person decides under the PRD under way: this
+ * PRD's, by the requirements the board keeps for it (every feature in scope on
+ * a board that keeps none). An earlier PRD's designs were decided under it.
+ */
+export const designFeatures = (board: Tracker): PrdItem[] => prdFeatures(board, baselineOf(board))
+
+/** The earlier PRDs the board keeps, oldest first: where their designs' decisions and mockup files are. */
+export const earlierPaths = (board: Tracker | null): string[] => {
+  const earlier = (board as { crew_prd?: { earlier?: unknown } } | null)?.crew_prd?.earlier
+  return Array.isArray(earlier) ? earlier.flatMap(e => { const p = (e as { path?: unknown } | null)?.path; return typeof p === 'string' && p !== '' ? [p] : [] }) : []
+}
+
+/** How G0 says what each gap misses, at the head of its title. */
+export const G0_UNANSWERED = 'PRD 需求沒有對應的功能：'
+export const G0_UNTRACED = '功能沒有對應的 PRD 需求：'
+export const G0_GONE = '功能對應的 PRD 需求已經不在 PRD 裡：'
+
+/**
  * G0: the board answers the PRD as it stands. Each requirement has a feature
  * (or a decision that moved it out of scope), and each feature in scope traces
  * to a requirement still in the PRD. Features that answer only an earlier PRD
@@ -699,17 +717,22 @@ export const gateG0 = (board: Tracker, requirements: readonly Requirement[]): G0
   const features = prdFeatures(board, requirements)
   const answered = new Set(features.flatMap(refsOf))
   const settled = droppedRequirements(board)
+  const earlier = earlierOf(board, 'ids')
   const gaps: G0['gaps'] = []
   let asked = 0
   for (const r of requirements) {
     if (answered.has(r.id) || settled.has(r.id)) asked += 1
-    else gaps.push({ id: r.id, ...(r.label === undefined ? {} : { shown: `需求 ${r.label}` }), title: `PRD 需求沒有對應的功能：${cut(redact(plainOf(r.text)), 40)}` })
+    else gaps.push({ id: r.id, ...(r.label === undefined ? {} : { shown: `需求 ${r.label}` }), title: `${G0_UNANSWERED}${cut(redact(plainOf(r.text)), 40)}` })
   }
   let traced = 0
   for (const f of features) {
     const refs = refsOf(f)
     if (refs.some(r => current.has(r))) traced += 1
-    else gaps.push({ id: f.id, title: refs.length === 0 ? `功能沒有對應的 PRD 需求：${f.title}` : `功能對應的 PRD 需求已經不在 PRD 裡：${f.title}` })
+    else if (refs.length === 0) gaps.push({ id: f.id, title: `${G0_UNTRACED}${f.title}` })
+    else {
+      const stale = refs.filter(r => !earlier.has(r) && !settled.has(r))
+      gaps.push({ id: f.id, title: `${G0_GONE}${f.title}`, ...(stale.length > 0 ? { stale } : {}), ...(refs.some(r => earlier.has(r)) ? { older: true as const } : {}) })
+    }
   }
   return { covered: asked + traced, total: requirements.length + features.length, gaps, requirements: { covered: asked, total: requirements.length } }
 }

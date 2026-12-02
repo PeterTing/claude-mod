@@ -51,8 +51,9 @@ const rooted = async ($: Engine, w: ReturnType<typeof world>): Promise<string> =
 const newVersion = (w: ReturnType<typeof world>, root: string) => w.disk.set(`${root}/hooks/board.ts`, 'export const a = 22\n')
 
 /** A flow built, reviewed and asked to test, whose test run Claude Code's timers refuse: the flow is left testing. */
-const leftTesting = async ($: Engine, w: ReturnType<typeof world>): Promise<string> => {
+const leftTesting = async ($: Engine, w: ReturnType<typeof world>, lead = false): Promise<string> => {
   const root = await rooted($, w)
+  if (lead) await $.command.run(command('lead on'))
   await $.command.run(command('start docs/PRD.md'))
   await write($, 'a-pm-1', SPLIT)
   await done($, 'a-pm-1')
@@ -72,13 +73,14 @@ const leftTesting = async ($: Engine, w: ReturnType<typeof world>): Promise<stri
   return root
 }
 
-type Codex = { run?: 'flow' | 'person'; paused?: 'person'; qa?: true; ask?: true }
+type Codex = { run?: 'flow' | 'person'; paused?: 'person'; qa?: true; ask?: true; lead?: true; brainAsked?: true }
 
 /**
  * The PM at work on a Codex run that the module before this one held, as
  * crew's next write of its record says: a reload, or a restart, then ends it.
  * Its run the flow's or the person's; the flow held by the person; QA at
- * work beside it on Claude, as `a-qa-x`.
+ * work beside it on Claude, as `a-qa-x`; the brain leading the flow (`lead`);
+ * the PM's run answering a question of the brain's (`brainAsked`).
  */
 const onCodex = (on: On, how: Codex = {}) => {
   const armed: { on: boolean; change?: (l: Record<string, any>) => Record<string, any> } = { on: false }
@@ -98,7 +100,8 @@ const onCodex = (on: On, how: Codex = {}) => {
     const roles = { ...l.roles, pm: { ...l.roles.pm, state: 'working', engine: 'codex', agentId: 'codex-pm-9', run: how.run ?? 'flow', doing: '拆 PRD' }, ...(how.qa ? { qa: { ...l.roles.qa, state: 'working', engine: 'claude', agentId: 'a-qa-x', run: 'person', doing: '回答你的問題' } } : {}) }
     const agents = { ...l.agents, 'codex-pm-9': 'pm', ...(how.qa ? { 'a-qa-x': 'qa' } : {}) }
     const questions = how.ask ? [...(l as unknown as { questions: unknown[] }).questions, { id: 'Q-01', question: '方案頁要放幾種方案？', from: 'uiux', status: 'open', t: 0 }] : (l as unknown as { questions: unknown[] }).questions
-    return next({ ...x, value: { ...l, agents, roles, questions, ...(how.paused === undefined ? {} : { paused: how.paused }) } } as never)
+    const asks = how.brainAsked ? { ...(l as unknown as { asks: Record<string, unknown> }).asks, pm: { id: 'A-9', by: 'brain' } } : (l as unknown as { asks: Record<string, unknown> }).asks
+    return next({ ...x, value: { ...l, agents, roles, questions, asks, ...(how.paused === undefined ? {} : { paused: how.paused }) } } as never)
   })
   return armed
 }
@@ -107,6 +110,7 @@ const onCodex = (on: On, how: Codex = {}) => {
 const codexAtWork = async ($: Engine, w: ReturnType<typeof world>, on: On, how: Codex = {}) => {
   const codex = onCodex(on, how)
   const root = await rooted($, w)
+  if (how.lead) await $.command.run(command('lead on'))
   await $.command.run(command('start docs/PRD.md'))
   codex.on = true
   await w.clock.advance(300_000)
@@ -581,6 +585,157 @@ describe('crew’s version', () => {
     expect(w.spawned).toHaveLength(spawned)
     expect(JSON.stringify(await ui.find({ key: 'resume' }))).toMatch(/接續/)
     await ui.unmount()
+  })
+
+  test('a reload of the same files the brain leads starts again by itself the flow’s Codex run it cut, and tells the brain', async ($, on) => {
+    const w = world($, on)
+    await codexAtWork($, w, on, { lead: true })
+    const spawned = w.spawned.length
+    const said = since(w)
+    const asked = w.submitted.length
+    // Another plugin's update reloads every plugin: crew's own files are the same.
+    await start($)
+    await w.clock.advance(1)
+    expect(said().filter(t => /這一輪沒有完成|換上新版了|重新開始|接續/.test(t))).toEqual(['crew：PM 剛才在 Codex 上的那一輪重新開始。'])
+    const ui = await paneUi($)
+    expect(await textOf(ui)).not.toMatch(/要接續嗎/)
+    await ui.press({ key: 'tab-threads' })
+    expect(w.spawned).toHaveLength(spawned + 1)
+    expect(w.spawned.at(-1)?.subagentType).toBe('crew:pm')
+    await ui.unmount()
+    await w.clock.advance(120_000)
+    const brain = w.submitted.slice(asked).map(s => s.text).join('\n')
+    expect(brain).toMatch(/crew 重新載入後：PM 剛才在 Codex 上的那一輪重新開始/)
+    expect(brain).not.toMatch(/換上新版|按［接續］/)
+  })
+
+  test('a reload of the same files the person leads still waits for their 接續', async ($, on) => {
+    const w = world($, on)
+    await codexAtWork($, w, on)
+    const spawned = w.spawned.length
+    const said = since(w)
+    await start($)
+    await w.clock.advance(1)
+    expect(said().some(t => /PM 這一輪沒有完成：crew 的程式重新載入了[\s\S]*在面板的「設定」分頁按［接續］重新開始/.test(t))).toBe(true)
+    expect(said().some(t => /剛才在 Codex 上的那一輪重新開始/.test(t))).toBe(false)
+    const ui = await paneUi($)
+    await ui.press({ key: 'tab-threads' })
+    expect(w.spawned).toHaveLength(spawned)
+    await ui.unmount()
+  })
+
+  test('a load that finds no version crew ran in this Claude Code (as after a restart) waits for 接續 though the brain leads, and tells the brain how to go on, not to press the pane', async ($, on) => {
+    const w = world($, on)
+    // As a restart's: the version crew ran in this Claude Code is not kept. (A real restart keeps no role at work, so cuts no run: this is the load's choice alone.)
+    const fresh = { on: false }
+    on('state.get', async (_$, e, next) => {
+      const x = e as unknown as { plugin: string; key: string }
+      const r = (await next(e)) as unknown as Record<string, unknown>
+      if (!fresh.on || x.plugin !== 'crew' || x.key !== 'loadedBuild') return r as never
+      if (typeof r.version === 'number') return { ...r, value: undefined } as never
+      return { ...r, value: { ...(r.value as Record<string, unknown>), value: undefined } } as never
+    })
+    await codexAtWork($, w, on, { lead: true })
+    const spawned = w.spawned.length
+    const said = since(w)
+    const asked = w.submitted.length
+    w.session.id = 'session-2'
+    fresh.on = true
+    await start($)
+    fresh.on = false
+    await w.clock.advance(1)
+    expect(said().some(t => /PM 這一輪沒有完成：crew 的程式重新載入了[\s\S]*按［接續］重新開始/.test(t))).toBe(true)
+    const ui = await paneUi($)
+    await ui.press({ key: 'tab-threads' })
+    expect(w.spawned).toHaveLength(spawned)
+    await ui.unmount()
+    await w.clock.advance(120_000)
+    const brain = w.submitted.slice(asked).map(s => s.text).join('\n')
+    expect(brain).toMatch(/PM 這一輪沒有完成[\s\S]*用 crew 工具的 resume（action: resume）重新開始/)
+    expect(brain).not.toMatch(/按［接續］/)
+  })
+
+  test('a Codex run cut that still waits when crew comes back long after starts again by itself while the brain leads', async ($, on) => {
+    const w = world($, on)
+    const stale = staleWord(on)
+    await codexAtWork($, w, on, { qa: true, lead: true })
+    const spawned = w.spawned.length
+    const said = since(w)
+    // Another plugin's update reloads crew: the run cut waits for QA, still at work.
+    await start($)
+    await w.clock.advance(1)
+    // Claude Code takes crew off and the person brings it back long after: crew's word is old, the run cut still waits.
+    stale.on = true
+    await start($)
+    stale.on = false
+    await done($, 'a-qa-x')
+    await w.clock.advance(60_000)
+    expect(said().filter(t => /PM 剛才在 Codex 上的那一輪重新開始/.test(t))).toEqual(['crew：PM 剛才在 Codex 上的那一輪重新開始。'])
+    const ui = await paneUi($)
+    await ui.press({ key: 'tab-threads' })
+    expect(w.spawned.slice(spawned).some(x => x.subagentType === 'crew:pm')).toBe(true)
+    expect(await textOf(ui)).not.toMatch(/要接續嗎/)
+    await ui.unmount()
+  })
+
+  test('a reload of the same files the brain leads runs again by itself the tests it cut', { timeoutMs: 60_000 }, async ($, on) => {
+    const w = world($, on)
+    await leftTesting($, w, true)
+    const runs = w.tests.runs.length
+    const said = since(w)
+    await start($)
+    await w.clock.advance(1)
+    expect(w.tests.runs).toHaveLength(runs + 1)
+    expect(said().filter(t => /換上新版了|接續|重新開始/.test(t))).toEqual(['crew：測試重新開始。'])
+  })
+
+  test('a reload the brain leads says on Claude Code what the cut run waits for, while other roles are still at work', async ($, on) => {
+    const w = world($, on)
+    await codexAtWork($, w, on, { qa: true, lead: true })
+    const said = since(w)
+    await start($)
+    await w.clock.advance(1)
+    expect(said().filter(t => /這一輪沒有完成|換上新版了|重新開始|接續/.test(t))).toEqual(['crew：PM 剛才在 Codex 上的那一輪等其他角色這一輪做完就重新開始。'])
+  })
+
+  test('a cut run the brain leads that cannot start again tells the brain to ask the person for 接續, as crew’s resume would refuse it', async ($, on) => {
+    const w = world($, on)
+    await codexAtWork($, w, on, { lead: true })
+    const asked = w.submitted.length
+    // The board is gone: crew's resume refuses, as it would on 接續.
+    w.disk.delete(`${ROOT}/.crew/prd-tracker.json`)
+    await start($)
+    await w.clock.advance(1)
+    await w.clock.advance(120_000)
+    const brain = w.submitted.slice(asked).map(s => s.text).join('\n')
+    expect(brain).toMatch(/crew 重新載入後：PM 剛才在 Codex 上的那一輪沒有自己重新開始[\s\S]*請使用者在面板的「設定」分頁按［接續］/)
+    expect(brain).not.toMatch(/action: resume/)
+  })
+
+  test('a cut run in a flow the person leads, answering the brain, has the brain ask the person for 接續 rather than go on itself', async ($, on) => {
+    const w = world($, on)
+    await codexAtWork($, w, on, { brainAsked: true })
+    const asked = w.submitted.length
+    await start($)
+    await w.clock.advance(1)
+    await w.clock.advance(120_000)
+    const brain = w.submitted.slice(asked).map(s => s.text).join('\n')
+    expect(brain).toMatch(/PM 這一輪沒有完成[\s\S]*請使用者在面板的「設定」分頁按［接續］重新開始/)
+    expect(brain).not.toMatch(/action: resume/)
+  })
+
+  test('a load that cannot read its own version still marks this Claude Code as one crew ran in: the next load is no new version', async ($, on) => {
+    const w = world($, on)
+    const kept = watched(on, 'loadedBuild')
+    // crew's own files are not where it looks: this first load cannot read its version.
+    await start($)
+    expect(kept).toContain('?')
+    lay(w, rootOf(w))
+    const said = since(w)
+    await start($)
+    await w.clock.advance(1)
+    expect(said().some(t => /換上新版了/.test(t))).toBe(false)
+    expect(kept.at(-1)).not.toBe('?')
   })
 
   test('carries the version to the page: the banner where the disk moved on, what started again', () => {

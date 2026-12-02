@@ -5,6 +5,9 @@
  * pairs and English words). Pure: no `$`, no files.
  */
 
+import { imagesShort } from './attach'
+import { maskKeys } from './pem'
+
 export type MemoryType = 'DEC' | 'MEM' | 'LES' | 'PREF'
 
 export const MEMORY_TYPES: readonly MemoryType[] = ['DEC', 'MEM', 'LES', 'PREF']
@@ -60,8 +63,6 @@ const MASK = '[已遮罩]'
 
 /** Whole values that are secrets whatever surrounds them. */
 const SECRETS: readonly RegExp[] = [
-  // To the end line, or to the end of the text when the key was cut short.
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
   /\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g,
   /\bsk-[A-Za-z0-9_-]{16,}/g,
   /\bsk_(?:live|test)_[A-Za-z0-9]{10,}/g,
@@ -119,7 +120,7 @@ const PASSWORD_LIKE = (key: string, sep: string, value: string): boolean =>
 
 /** `password: x`, `密碼是 x`, `password is x`, `pw=x`: x is masked when it looks like a secret, not a word in a rule ("密碼：至少 8 個字元"). */
 const ASSIGNED =
-  /((?<![A-Za-z])(?:password|passwd|passcode|passphrase|pass|pwd|pw|pin|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret)|密碼|密码|口令|金鑰|密鑰|權杖)(\s*(?:[:=：＝]|是|為|为)\s*["'`]?|\s+is\s+["'`]?)([\x21\x23-\x26\x28-\x2B\x2D-\x3A\x3D\x3F-\x5F\x61-\x7E]+)/gi
+  /((?<![A-Za-z])(?:password|passwd|passcode|passphrase|(?<!--- )pass|pwd|pw|pin|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret)|密碼|密码|口令|金鑰|密鑰|權杖)(\s*(?:[:=：＝]|是|為|为)\s*["'`]?|\s+is\s+["'`]?)([\x21\x23-\x26\x28-\x2B\x2D-\x3A\x3D\x3F-\x5F\x61-\x7E]+)/gi
 
 // Stars alone are a placeholder (`********`); a digit over and over (`111111`) is a weak password, still masked.
 const looksSecret = (value: string): boolean => value.length >= 6 && /[\d!@#$%^&*_+=-]/.test(value) && !/^\*+$/.test(value)
@@ -194,7 +195,7 @@ export const redact = (text: string): string => {
   const login = LOGIN_WORDS.test(text)
   return DOTTED.reduce(
     (s, re) => s.replace(re, MASK),
-    SHAPED.reduce((s, [re, to]) => s.replace(re, to), SECRETS.reduce((s, re) => s.replace(re, MASK), text))
+    SHAPED.reduce((s, [re, to]) => s.replace(re, to), SECRETS.reduce((s, re) => s.replace(re, MASK), maskKeys(text, MASK)))
       .replace(BASIC, (all: string, key: string, value: string) => (fromBase64(value)?.includes(':') === true ? `${key}${MASK}` : all))
       .replace(ASSIGNED, (all: string, key: string, sep: string, value: string) => (PASSWORD_LIKE(key, sep, value) ? `${key}${sep}${MASK}` : all))
       .replace(PASSWORD_SPACED, (all: string, key: string, sep: string, value: string) => (looksSecret(value) ? `${key}${sep}${MASK}` : all))
@@ -614,7 +615,8 @@ const forBuilders = (roles: readonly string[]): boolean => roles.length === 0 ||
  * saved; `supersedes` marks the older entry, which retrieval then leaves out.
  */
 export const addMemory = (list: readonly MemoryEntry[], input: MemoryInput, ctx: { t: number; taken: readonly string[] }): AddResult => {
-  const clean = same(redact(input.text))
+  // The paths of the person's screenshots would be cut part way: the memory says how many, and where the whole answer is.
+  const clean = same(redact(imagesShort(input.text, '完整路徑在原本的回答裡')))
   if (clean === '') return { ok: false, error: '記憶內容是空白的。' }
   const text = [...clean].slice(0, MAX_TEXT).join('')
   // A memory numbered elsewhere (the board's own decision) is kept under its number even when the words repeat.

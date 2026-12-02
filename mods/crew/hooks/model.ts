@@ -1,3 +1,6 @@
+import type { FixesView } from './brainops'
+import type { StagingView } from './staging'
+
 /** The five roles of the team. The brain is the person's main conversation. */
 export type RoleId = 'pm' | 'uiux' | 'fullstack' | 'qa' | 'techlead'
 
@@ -25,9 +28,14 @@ export type Route = { tier: Tier; model: string; effort: string; engine?: Engine
 
 /** Whether Codex can run on this machine: its CLI found, how it is logged in, and when its quota comes back if it ran out. */
 export type CodexStatus =
-  | { state: 'ready'; login: 'chatgpt' | 'apikey'; version: string; checked: string; limited?: string }
-  | { state: 'logged-out'; version: string; checked: string }
+  | { state: 'ready'; login: 'chatgpt' | 'apikey'; version: string; checked: string; limited?: string; update?: CodexUpdateSaid }
+  | { state: 'logged-out'; version: string; checked: string; update?: CodexUpdateSaid }
   | { state: 'missing'; checked: string }
+  /** The Codex module turned off: crew runs no codex command and every role is on Claude. */
+  | { state: 'off'; checked: string }
+
+/** A newer Codex than the one crew runs, as Codex's own check reported it: models it lists come once Codex is updated with `action`. */
+export type CodexUpdateSaid = { latest: string; action: string }
 
 /** A model and an effort on one engine: a role's floor there, or what it is fixed on. */
 export type Pick = { model: string; effort: string }
@@ -259,14 +267,18 @@ export type FoundRowView = {
   cmd: string
   src: string
   dir: string
-  status: 'run' | 'off' | 'replaced' | 'covered' | 'norule' | 'bad' | 'over'
+  status: 'run' | 'off' | 'replaced' | 'covered' | 'norule' | 'nodep' | 'bad' | 'over'
   chip: string
   tone: 'run' | 'todo' | 'kind' | 'wait'
   why?: string
   fresh?: true
   tc?: true
   broken?: string
+  /** It ran to its end and passed, but crew could not read each test's result from it (brainfix.ts). */
+  unread?: true
   last?: { sha: string; exit: number; took: string }
+  /** A command the brain set in place of one crew found that could not run (brainfix.ts). */
+  brain?: true
 }
 
 /**
@@ -277,7 +289,7 @@ export type FoundRowView = {
  * runs at once, and, by the place of each of the person's commands (1 the
  * first of theirs), the folder it runs in place of crew's.
  */
-export type FoundView = { rows: readonly FoundRowView[]; crew: number; user: number; scanned: boolean; sha?: string; cut?: true; over: number; replaces?: Readonly<Record<number, string>> }
+export type FoundView = { rows: readonly FoundRowView[]; crew: number; user: number; brain?: number; scanned: boolean; sha?: string; cut?: true; over: number; replaces?: Readonly<Record<number, string>> }
 
 /** crew's settings, set in the pane: the test command, and whether the pane opens when crew loads. */
 export type Settings = {
@@ -303,6 +315,8 @@ export type Settings = {
   selfPublishFailed?: string
   /** How many agents may work on the tasks at once in this repo, the tech lead's review counted. */
   agents?: number
+  /** How the project goes up to staging, as the person said it, and what crew found while they have not. */
+  staging?: StagingView
 }
 
 /**
@@ -599,7 +613,12 @@ export type Snapshot = {
    * `confirm`: how many test cases they confirm themselves as they pass it, ticked on its card.
    * `mark`: the card as the pane shows it; a decision sent with it is refused once the card has moved on.
    */
-  accepts?: { rows: readonly { feature: string; title?: string; round: number; state: 'waiting' | 'again' | 'fixing'; said?: string; confirm?: number; mark?: string }[]; passed: number }
+  accepts?: {
+    rows: readonly { feature: string; title?: string; round: number; state: 'waiting' | 'again' | 'fixing' | 'proving'; said?: string; confirm?: number; mark?: string; proof?: number }[]
+    passed: number
+    /** The features crew passed itself (nothing for the person to look at, every test case with its evidence), each with ［我要自己驗］. */
+    auto?: readonly { feature: string; title?: string; mark: string }[]
+  }
   /**
    * The app crew keeps up for the person's acceptance (started on their press
    * on a 待你驗收 card): on its way, up, or why not; the commit it runs, the
@@ -607,6 +626,8 @@ export type Snapshot = {
    * test runs and merges wait for it to close (`waits`).
    */
   acceptApp?: AcceptAppRow
+  /** The brain's handling of crew's system problems, newest first (brainops.ts). */
+  fixes?: FixesView
   /** The decide page has news crew could not publish outside a hook: it goes with Claude Code's next action. */
   pageDue?: true
   /**

@@ -90,6 +90,17 @@
     // Where a press on crew's pane sent this tab, said to crew with the first connection; and the last place brought into view.
     go: '',
     goSeen: '',
+    // Whether this page was opened with the pane's one-time key in its address.
+    keyed: false,
+    // What crew last took of this page, shown or a tab in the background: what the events stream's address said, then each /vis it
+    // answered; a /vis on its way, the timer of one tried again, and how long the next try waits (0: VIS_AGAIN_MS).
+    told: true,
+    telling: false,
+    visTimer: 0,
+    visWait: 0,
+    // The number of what the page last said of itself (the events stream's address, then each /vis): the server passes on none older
+    // than what crew heard last (a /vis given up on that still arrives). It counts on from when the page loaded, so a page reloaded does too.
+    visSeq: Date.now(),
   }
 
   const clientId = () => {
@@ -101,13 +112,14 @@
     return id
   }
 
-  const post = (path, body) =>
+  const post = (path, body, more) =>
     fetch(path, {
       method: 'POST',
       cache: 'no-store',
       credentials: 'omit',
       headers: { 'Content-Type': 'application/json', 'X-Crew': '1', 'X-Crew-Token': state.token || '' },
       body: JSON.stringify(body || {}),
+      ...more,
     })
 
   // ---------- words on the page ----------
@@ -169,14 +181,34 @@
       true,
     )
 
-  /** The link this page was opened with no longer works here: only the pane's newest link does. */
+  /**
+   * The link this page was opened with no longer works here: only the pane's newest link does.
+   * It says which of three it is: a pass this browser kept that no longer works; a link already
+   * used (each opens once, in one browser); or neither, a browser that never got in here. Each
+   * browser keeps its own pass, for each address it opened the page at.
+   */
   const needLink = () => {
+    const had = state.token !== ''
     state.stopped = true
     stop()
     kept.set('localStorage', 'crew.token', null)
     state.token = ''
     setLive(false)
-    cover('這個連結要重新打開', '這一頁的通行碼已經失效，例如連結用過了、換了一個瀏覽器，或 crew 的設定重設過。', '在 Claude Code 的 crew 面板按［開啟 ↗］，會用新的連結打開這一頁。', false)
+    const press = '在 Claude Code 的 crew 面板按［開啟 ↗］，會用新的連結打開這一頁。'
+    if (had) return cover('這個連結要重新打開', '這一頁的通行碼已經失效，例如 crew 的設定重設過。', press, false)
+    if (state.keyed)
+      return cover(
+        '這個連結已經用過了',
+        `每個連結只能打開一次：同一個連結已經在別的瀏覽器或分頁打開過，這個瀏覽器在 ${location.host} 也還沒有存過通行碼。crew 重新載入不會讓已經存的失效。`,
+        press,
+        false,
+      )
+    cover(
+      '這個瀏覽器還沒連上 crew',
+      `這個網址沒有帶通行碼，這個瀏覽器在 ${location.host} 也還沒有存過。每個瀏覽器（例如 Dia 和 Claude 裡的瀏覽器）、每種網址開頭（localhost、127.0.0.1）各存各的；crew 重新載入不會讓已經存的失效。`,
+      '在 Claude Code 的 crew 面板按［開啟 ↗］，會用帶通行碼的連結打開這一頁。',
+      false,
+    )
   }
 
   const denied = () => {
@@ -666,13 +698,30 @@
     if (w) w.postMessage(m, location.origin)
   }
 
-  // The decide page sizes what it shows by this window's height, not its own frame's (which is as tall as the page).
-  window.addEventListener('resize', () => tellDecide({ crew: 'viewport', h: window.innerHeight }))
+  /*
+   * The decide page sizes what it shows by this window's height, not its own frame's (which is as tall as the page),
+   * and fits its list and detail between where its frame starts on this page and what this page keeps below it, so
+   * the page does not scroll while the two scroll inside. Told again whenever something above the frame changes size.
+   */
+  const viewport = () => {
+    const d = state.decide
+    if (!d || !d.frame || ui.decide.hidden) return
+    const top = d.frame.getBoundingClientRect().top + window.scrollY
+    const below = parseFloat(getComputedStyle(ui.main).paddingBottom) || 0
+    tellDecide({ crew: 'viewport', h: window.innerHeight, top, below })
+  }
+  window.addEventListener('resize', viewport)
+  if (window.ResizeObserver) {
+    const above = new ResizeObserver(viewport)
+    for (const e of [document.querySelector('.app-head'), document.querySelector('.notes'), ui.tree]) if (e) above.observe(e)
+  }
 
   const showDecide = () => {
     const d = state.decide
     const on = d !== null && state.tab === 'decide' && !d.over
     ui.decide.hidden = !on
+    ui.main.classList.toggle('deciding', on)
+    if (on && d.frame && d.ready) viewport()
     if (!on || d.frame) return
     const f = document.createElement('iframe')
     f.className = 'decide-frame'
@@ -690,6 +739,7 @@
       state.decide = null
       ui.decide.replaceChildren()
       ui.decide.hidden = true
+      ui.main.classList.remove('deciding')
       return
     }
     const path = typeof d.path === 'string' ? d.path : ''
@@ -753,6 +803,43 @@
       })
   }
 
+  /*
+   * A screenshot the person attached on the decide page, sent here as the file itself: it goes to the server with the
+   * token, which keeps it and answers with its name; the decide page puts the names on the decision it sends next.
+   */
+  const UPLOAD_TYPES = ['image/png', 'image/jpeg', 'image/webp']
+  const UPLOAD_MAX = 10 * 1024 * 1024
+  const decideUpload = (id, file) => {
+    const answer = m => tellDecide({ crew: 'uploaded', id, ...m })
+    const no = words => answer({ ok: false, text: words })
+    if (!state.live) return no('現在和 crew 斷線，圖沒有送出。連回來之後再送一次。')
+    if (!UPLOAD_TYPES.includes(file.type)) return no('只收 PNG、JPG、WebP 圖片。')
+    if (file.size <= 0 || file.size > UPLOAD_MAX) return no('每張圖最多 10 MB。')
+    fetch(`/upload?client=${encodeURIComponent(state.client)}`, {
+      method: 'POST',
+      cache: 'no-store',
+      credentials: 'omit',
+      headers: { 'Content-Type': file.type, 'X-Crew': '1', 'X-Crew-Token': state.token || '' },
+      body: file,
+    })
+      .then(async r => {
+        let d = null
+        try {
+          d = await r.json()
+        } catch (e) {
+          d = null
+        }
+        if (r.ok && d && d.ok === true && typeof d.name === 'string' && /^[0-9a-f]{16}\.(?:png|jpg|webp)$/.test(d.name)) return answer({ ok: true, name: d.name })
+        if (r.status === 401) {
+          no('這一頁的通行碼失效了，圖沒有送出。')
+          return needLink()
+        }
+        if (r.status === 403) return no('這個帳號沒有權限送圖。')
+        no(d && typeof d.text === 'string' && d.text ? d.text : `圖沒有送出（${r.status}），請再送一次。`)
+      })
+      .catch(() => no('圖沒有送出：和 crew 的連線斷了。'))
+  }
+
   window.addEventListener('message', ev => {
     const d = state.decide
     if (!d || !d.frame || ev.source !== d.frame.contentWindow || ev.origin !== location.origin) return
@@ -760,7 +847,7 @@
     if (!m || typeof m !== 'object') return
     if (m.crew === 'ready') {
       tellDecide({ crew: 'live', on: state.live })
-      tellDecide({ crew: 'viewport', h: window.innerHeight })
+      viewport()
       // A thing a press on crew's pane named, waiting for the decide page to be there.
       d.ready = true
       if (d.show) {
@@ -771,6 +858,7 @@
       // As tall as what it shows: the decide page scrolls with this page, not inside a box of its own.
       d.frame.style.height = `${Math.max(120, Math.min(400000, Math.ceil(m.h)))}px`
     } else if (m.crew === 'send' && typeof m.id === 'string' && DECIDE_ID.test(m.id) && typeof m.text === 'string' && m.text !== '' && m.text.length <= DECIDE_MAX) decideSend(m.id, m.text)
+    else if (m.crew === 'upload' && typeof m.id === 'string' && DECIDE_ID.test(m.id) && m.file instanceof Blob) decideUpload(m.id, m.file)
   })
 
   // ---------- head, tabs, main ----------
@@ -1068,6 +1156,7 @@
 
   const stop = () => {
     clearTimeout(state.timer)
+    clearTimeout(state.visTimer)
     if (state.es) {
       state.es.onerror = null
       state.es.close()
@@ -1088,9 +1177,60 @@
     state.timer = setTimeout(hello, 300)
   }
 
+  // Shown, or its tab gone to the background: crew reads staging of its own only while a page of its is shown (an ssh agent may ask the person at each read).
+  // crew is told what it has not taken yet, one /vis at a time: one that got no answer, or the server's own error, is tried again in a
+  // while, twice as long after each up to VIS_MAX_MS; one for a page crew no longer has (409) connects anew, the new address saying it.
+  const VIS_AGAIN_MS = 8000
+  const VIS_MAX_MS = 60000
+  const VIS_WAIT_MS = 10000
+  const hidden = () => document.visibilityState === 'hidden'
+  // A /vis with no answer (a phone that changed networks) is given up after VIS_WAIT_MS, so it holds up none after it.
+  const visDeadline = () => (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? { signal: AbortSignal.timeout(VIS_WAIT_MS) } : {})
+  const sayShown = () => {
+    clearTimeout(state.visTimer)
+    const es = state.es
+    if (state.telling || !es || es.readyState !== 1) return
+    const shown = !hidden()
+    if (state.told === shown) return
+    state.telling = true
+    const done = how => {
+      state.telling = false
+      // Connected anew meanwhile: this /vis may have reached crew after the new stream's hello, so the page says how it is once more.
+      if (state.es !== es) {
+        state.told = undefined
+        return sayShown()
+      }
+      if (how === 'took') {
+        state.told = shown
+        state.visWait = 0
+        return sayShown()
+      }
+      if (how === 'gone') return reconnect()
+      if (how === 'again') {
+        // Given up on, or the server's own error: whether crew took it is not known (one given up on may still arrive), so the next
+        // one says how the page is then, whichever way; the server passes on none older than what crew heard.
+        state.told = undefined
+        const wait = state.visWait || VIS_AGAIN_MS
+        state.visWait = Math.min(wait * 2, VIS_MAX_MS)
+        state.visTimer = setTimeout(sayShown, wait)
+      }
+    }
+    // A tab going to the background, or closing, may not live to see the answer: keepalive lets the request go out all the same.
+    state.visSeq += 1
+    post('/vis', { client: state.client, visible: shown, seq: state.visSeq }, { ...(shown ? {} : { keepalive: true }), ...visDeadline() }).then(
+      r => done(r.ok ? 'took' : r.status === 409 ? 'gone' : r.status >= 500 ? 'again' : 'refused'),
+      () => done('again'),
+    )
+  }
+  document.addEventListener('visibilitychange', sayShown)
+
   const connect = () => {
     stop()
-    const url = `/events?client=${encodeURIComponent(state.client)}&tab=${encodeURIComponent(state.tab)}&t=${encodeURIComponent(state.token || '')}${state.go ? `&go=${encodeURIComponent(state.go)}` : ''}`
+    // The new stream's address says how the page is: crew takes it with the stream's hello. Tries of /vis start over.
+    state.told = !hidden()
+    state.visWait = 0
+    state.visSeq += 1
+    const url = `/events?client=${encodeURIComponent(state.client)}&tab=${encodeURIComponent(state.tab)}&t=${encodeURIComponent(state.token || '')}${state.go ? `&go=${encodeURIComponent(state.go)}` : ''}${state.told ? '' : '&v=0'}&vs=${state.visSeq}`
     const es = new EventSource(url)
     state.es = es
     es.onopen = () => {
@@ -1098,6 +1238,8 @@
       // crew has the place: a reconnect later does not take the page there again.
       state.go = ''
       setLive(true)
+      // Shown or hidden since the address was made: crew is told now.
+      sayShown()
     }
     es.onmessage = ev => {
       let f
@@ -1214,6 +1356,7 @@
     state.tab = kept.get('sessionStorage', 'crew.tab') || 'decide'
     const m = KEY.exec(location.hash)
     if (m) {
+      state.keyed = true
       state.go = m[2] || ''
       // The key leaves the address bar at once: it is not kept in history, bookmarks or a copied link.
       history.replaceState(null, '', location.pathname + location.search)

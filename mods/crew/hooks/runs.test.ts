@@ -210,7 +210,7 @@ describe('why a test case has no result', () => {
   })
 
   test('a runner that lists only the files that failed (vitest by default) still ran the others in its folder', () => {
-    // As artogo's frontend printed it: one failed file listed under the run's folder, the passed ones not at all.
+    // As a user's frontend project printed it: one failed file listed under the run's folder, the passed ones not at all.
     const output = [' RUN  v4.1.11 /repo/frontend', ' ❯ |node-and-file-environments| src/__tests__/conventions.test.ts (132 tests | 4 failed) 57186ms', '     × SMK-441 畫面字串', ' Test Files  1 failed | 187 passed (188)'].join('\n')
     const roots: TestRoot[] = [{ dir: '', kind: 'npm', test: false }, { dir: 'frontend', kind: 'npm', test: true }, { dir: 'backend/api', kind: 'npm', test: true }]
     const named = new Map([
@@ -292,5 +292,17 @@ describe('a run of several test commands', () => {
     expect(logOutput(logs[2]?.text ?? '')).toBe('two')
     expect(logOutput('no head')).toBe('')
     expect([durationSaid(0), durationSaid(59_400), durationSaid(60_000), durationSaid(165_000)]).toEqual(['0 秒', '59 秒', '1 分', '2 分 45 秒'])
+  })
+})
+
+describe('a run with nothing to run but python tests crew does not run for pytest missing', () => {
+  test('a test case no test names is missing there, not out of reach for no command', () => {
+    const named = new Map([['TC-001', ['tests/test_a.py']]])
+    const roots: TestRoot[] = [{ dir: '', kind: 'py' }]
+    const r = noResultsOf({ ids: ['TC-001', 'TC-002'], output: '', prefix: 'TC-', named, roots, commands: [], found: [{ dir: '', kind: 'py', cause: 'nodep' }] })
+    expect(r.none).toEqual({ 'TC-001': { why: 'unreached', dir: '', cause: 'nodep' }, 'TC-002': { why: 'missing' } })
+    expect(r.dirs['']?.cause).toBe('nodep')
+    // With nothing crew found at all, as before: no command.
+    expect(noResultsOf({ ids: ['TC-002'], output: '', prefix: 'TC-', named, roots, commands: [], found: [] }).none).toEqual({ 'TC-002': { why: 'unreached', cause: 'nocmd' } })
   })
 })

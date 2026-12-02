@@ -1,16 +1,18 @@
+import { imagesShort } from './attach'
 import type { CrewLive, CrewLiveRole, CrewMessage, CrewUsage } from '../types'
-import { acceptCasesOf, approvedNow, checkOf, criteriaOf, decisionOf, designsOf, failedNow, g6PassedNow, gateG1, gateG2, gateG3, gateG4, gateG5, gateG6, liveCasesOf, liveDesignsOf, liveTasksOf, METHOD_LABEL, methodOf, needsMockup, noneOf, openProposalOf, resultOf, reviewOf, tasksOf, tipOf, unmergedNow } from './board'
+import { fixesView } from './brainops'
+import { acceptCasesOf, approvedNow, checkOf, criteriaOf, decisionOf, designsOf, failedNow, g6PassedNow, gateG1, gateG2, gateG3, gateG4, gateG5, gateG6, liveCasesOf, liveDesignsOf, METHOD_LABEL, methodOf, needsMockup, noneOf, openProposalOf, prdTasksOf, resultOf, reviewOf, tasksOf, tipOf, unmergedNow, waitsSaid } from './board'
 import type { GateResult, PrdItem, Task, TestCase, Tracker } from './board'
 import { entryLine, estimateTokens, PIN_MAX, PIN_TOKENS, pinnedOf, redact } from './memory'
 import type { MemoryEntry } from './memory'
-import { baselineOf, cut, droppedRequirements, gateG0, goneWords, headlineOf, knownRequirements, plainOf, refsOf, withoutOwnId } from './prd'
+import { baselineOf, cut, designFeatures, droppedRequirements, gateG0, goneWords, headlineOf, knownRequirements, plainOf, refsOf, withoutOwnId } from './prd'
 import { labelOf, routeFor } from './router'
 import { dirSaid, noneSaid } from './runs'
 import type { Requirement } from './prd'
 import { hitRate, ITEM_STATUS_NAMES, percent, ROLE_NAMES } from './model'
 import { RESET_WAIT } from './guard'
 import { CARRY_RECENT_MS } from './carry'
-import { acceptMark, acceptsOf, doingOf, normalizeFlow, planFeatures, waitingOf } from './flow'
+import { acceptMark, acceptsOf, acceptStand, doingOf, normalizeFlow, planFeatures, proofLeft, waitingOf } from './flow'
 import type { FlowState } from './flow'
 import type { AcceptAppRow, Decision, Feature, Gate, IdPrefixes, Item, RequirementRow, RoleId, RoleRow, RoleRun, Route, Snapshot, Stage, StageCell, Thread, Tier, UsageRow } from './model'
 
@@ -167,13 +169,35 @@ export const STAGE_ROLE: Record<string, string> = {
  * anyone is at work, work is queued, or the person has the flow to decide on;
  * the brain's proposal on usage is no such thing.
  */
+/** A role at work, or a message waiting for one. */
+/** What a lane says once its run ended unfinished (an error, an interrupt, a refusal, a load of crew that cut it): the flow waits for 接續. */
+export const UNFINISHED = '這一輪沒有完成'
+
+/** What a lane says once 接續 found its agent gone without a word. */
+export const AGENT_GONE = '原本的 agent 不在了'
+
+/**
+ * A lane its last run left stuck: ended unfinished, or its agent found gone at
+ * 接續. 接續 takes the flow's work on again from the board, so once it does the
+ * lane holds nothing of its own: the flow gives it work again, or goes on
+ * elsewhere (its task reviewed, merged, built in another slot), and the lane
+ * would read 卡住 on the pane and to the brain for good.
+ */
+export const leftStuck = (r: { state?: unknown; doing?: unknown }): boolean =>
+  r.state === 'blocked' && typeof r.doing === 'string' && (r.doing.startsWith(`${UNFINISHED}（`) || r.doing === AGENT_GONE)
+
+export const rolesBusy = (l: CrewLive): boolean =>
+  (['pm', 'qa', 'uiux', 'techlead', 'fullstack'] as const).some(r => l.roles[r].state === 'working') || Object.values(l.slots ?? {}).some(r => r.state === 'working') || Object.values(l.pending).some(p => p.length > 0)
+
 export const stopKey = (l: CrewLive, running: readonly string[]): string | undefined => {
   if (l.prdPath === null || l.paused !== undefined || !running.includes(l.flow.stage)) return undefined
-  if ((['pm', 'qa', 'uiux', 'techlead', 'fullstack'] as const).some(r => l.roles[r].state === 'working') || Object.values(l.slots ?? {}).some(r => r.state === 'working') || Object.values(l.pending).some(p => p.length > 0)) return undefined
+  if (rolesBusy(l)) return undefined
   if (l.questions.some(q => q.status === 'open' && !(q.from === 'brain' && q.item === 'tune'))) return undefined
   // Work held for the person's answer on a role's model: the flow waits for them, as for any question.
   if ((l.modelAsks ?? []).some(a => a.work !== undefined)) return undefined
   const f = normalizeFlow(l.flow)
+  // Waiting at its tests for the commands the brain sets is not stopped: crew's heartbeat looks after that wait itself.
+  if (f.stage === 'testing' && f.brainFix === true) return undefined
   const hand = Object.entries(f.jobs ?? {})
     .map(([id, j]) => `${id}@${j.fixing ?? ''}`)
     .sort()
@@ -323,6 +347,7 @@ export const factsOf = (
 ): Map<string, ItemFacts> => {
   const facts = new Map<string, ItemFacts>()
   const statuses = new Map(items.map(i => [i.id, ITEM_STATUS_NAMES[i.status]]))
+  const ours = new Set(board === null ? [] : designFeatures(board).map(i => i.id))
   for (const item of board?.prd_items ?? []) {
     const feature = { id: item.id, title: item.title }
     const gone = (why: string | undefined, status?: string) =>
@@ -331,7 +356,7 @@ export const factsOf = (
     for (const c of criteriaOf(item)) facts.set(c.id, { kind: '驗收條件', title: c.text, feature, ...gone(undefined) })
     for (const d of designsOf(item)) {
       const decision = decisionOf(d)
-      const said = decision === undefined ? '等你核准' : decision.verdict === 'approved' ? '你核准了' : `你退回了${decision.reason === undefined ? '' : `：${decision.reason}`}`
+      const said = decision === undefined ? waitsSaid(item.crew_dropped === undefined && !ours.has(item.id)) : decision.verdict === 'approved' ? '你核准了' : `你退回了${decision.reason === undefined ? '' : `：${imagesShort(decision.reason)}`}`
       facts.set(d.id, { kind: '設計稿', title: d.title, feature, ...gone(d.crew_dropped, said) })
     }
     for (const x of tasksOf(item)) facts.set(x.id, { kind: '任務', title: x.title, feature, ...gone(x.crew_dropped, statuses.get(x.id)) })
@@ -389,7 +414,7 @@ const threadsOf = (live: CrewLive, facts: Map<string, ItemFacts>, prefixes: IdPr
       const gistOf = (m: CrewMessage): string | undefined => {
         if (m.from !== 'person' && m.from !== 'brain') return undefined
         const q = answers.find(x => m.text.endsWith(` → ${x.answer}`))
-        return q?.answer === undefined ? undefined : `回答：${redact(q.answer)}`
+        return q?.answer === undefined ? undefined : `回答：${imagesShort(redact(q.answer))}`
       }
       const yours = (m: CrewMessage) => [m.from, m.to].some(w => w === 'person' || w === 'brain')
       const mineAt = messages.filter(yours).reduce((t, m) => Math.max(t, m.t), 0)
@@ -406,7 +431,7 @@ const threadsOf = (live: CrewLive, facts: Map<string, ItemFacts>, prefixes: IdPr
             const gist = gistOf(m)
             return {
               from: m.to === undefined ? name(m.from) : `${name(m.from)} → ${name(m.to)}`,
-              text: m.text,
+              text: imagesShort(m.text),
               ...(gist === undefined ? {} : { gist }),
               ...(yours(m) ? { mine: true } : {}),
               at: stampOf(m.t, now),
@@ -452,7 +477,8 @@ export const reviewNote = (x: Task, flow: CrewLive['flow']): string | undefined 
   const r = reviewOf(x)
   if (r === undefined) return '等 review'
   if (r.sha !== tip) return 'review 過期（新的 commit 還沒 review）'
-  return r.verdict === 'approve' ? 'review 通過' : `review 要修改${r.notes === undefined ? '' : `：${r.notes}`}`
+  // One line on the board: the notes whole are on the task's own page.
+  return r.verdict === 'approve' ? 'review 通過' : `review 要修改${r.notes === undefined ? '' : `：${cut(r.notes.replace(/\s+/g, ' ').trim(), 160)}`}`
 }
 
 /** Why a task is not yet through G5, said as where it stands. */
@@ -751,22 +777,32 @@ export const acceptAppRow = (a: NonNullable<CrewLive['acceptApp']>, now: number,
 /** The features waiting on the person to accept, and how many they passed: none before QA hands one over. */
 const acceptRows = (board: Tracker | null, flow: CrewLive['flow']): { accepts?: NonNullable<Snapshot['accepts']> } => {
   if (board === null) return {}
-  const all = Object.entries(acceptsOf(normalizeFlow(flow), board))
+  const f = normalizeFlow(flow)
+  const all = Object.entries(acceptsOf(f, board))
   if (all.length === 0) return {}
   const order = new Map(board.prd_items.map((i, n) => [i.id, n]))
+  const byOrder = ([x]: [string, unknown], [y]: [string, unknown]) => (order.get(x) ?? 0) - (order.get(y) ?? 0)
   const rows = all
     .filter(([, a]) => a.state !== 'passed')
-    .sort(([x], [y]) => (order.get(x) ?? 0) - (order.get(y) ?? 0))
-    .map(([feature, a]) => ({
-      feature,
-      ...titleOf(board, feature),
-      round: a.round,
-      state: a.state === 'fixing' ? ('fixing' as const) : (a.asks ?? 0) > 0 ? ('again' as const) : ('waiting' as const),
-      ...(a.said === undefined ? {} : { said: a.said }),
-      ...confirmCount(board, feature),
-      mark: acceptMark(feature, a),
-    }))
-  return { accepts: { rows, passed: all.length - rows.length } }
+    .sort(byOrder)
+    .map(([feature, a]) => {
+      const stand = acceptStand(f, board, feature, a)
+      return {
+        feature,
+        ...titleOf(board, feature),
+        round: a.round,
+        state: stand === 'fixing' || stand === 'proving' || stand === 'again' ? stand : ('waiting' as const),
+        ...(stand === 'proving' ? { proof: proofLeft(f, board, feature, a).length } : {}),
+        ...(a.said === undefined ? {} : { said: imagesShort(a.said) }),
+        ...confirmCount(board, feature),
+        mark: acceptMark(feature, a),
+      }
+    })
+  const auto = all
+    .filter(([, a]) => a.auto === true)
+    .sort(byOrder)
+    .map(([feature, a]) => ({ feature, ...titleOf(board, feature), mark: acceptMark(feature, a) }))
+  return { accepts: { rows, passed: all.length - rows.length - auto.length, ...(auto.length === 0 ? {} : { auto }) } }
 }
 
 /** A feature's title on the board, when it is there. */
@@ -845,11 +881,12 @@ export const snapshotOf = ({
   const g1 = board === null ? { covered: 0, total: 0, gaps: [] } : gateG1(board)
   const g4 = board === null ? { covered: 0, total: 0, gaps: [] } : gateG4(board)
   const g3 = board === null ? { covered: 0, total: 0, gaps: [] } : gateG3(board)
-  // The tasks in the plan, those with a commit doing them, and those the tech lead approved.
-  const liveTasks = board === null ? [] : liveTasksOf(board)
+  // The tasks this PRD builds, those with a commit doing them, and those the tech lead approved: an earlier PRD's were done under it.
+  const liveTasks = board === null ? [] : prdTasksOf(board)
   const g5 = board === null ? { covered: 0, total: 0, gaps: [] } : gateG5(board)
   const g6 = board === null ? { covered: 0, total: 0, gaps: [] } : gateG6(board)
-  const g2 = board === null ? { covered: 0, total: 0, gaps: [] } : gateG2(board)
+  // The designs decided under this PRD: an earlier PRD's features keep theirs.
+  const g2 = board === null ? { covered: 0, total: 0, gaps: [] } : gateG2(board, designFeatures(board))
   const cases = board === null ? [] : liveCasesOf(board)
   const built: GateResult = {
     covered: liveTasks.filter(x => (x.crew_commits ?? []).length > 0).length,
@@ -942,8 +979,7 @@ export const snapshotOf = ({
   // once crew has asked about it, never while its mockup is missing or before it is asked.
   const ux = live.roles.uiux
   const asked = new Set(live.questions.filter(q => q.status === 'open' && q.from === 'crew' && q.item !== undefined).map(q => q.item))
-  const designItems: Item[] = (board?.prd_items ?? [])
-    .filter(i => i.crew_dropped === undefined)
+  const designItems: Item[] = (board === null ? [] : designFeatures(board))
     .flatMap(i =>
       designsOf(i)
         .filter(d => d.crew_dropped === undefined)
@@ -957,7 +993,7 @@ export const snapshotOf = ({
             owner: 'uiux' as const,
             status: waits ? ('review' as const) : decision?.verdict === 'approved' ? ('done' as const) : ('doing' as const),
             route: { tier: ux.tier ?? 'S', model: ux.label ?? labelOf('sonnet'), effort: ux.effort ?? 'medium' },
-            note: `${i.id}・${d.kind === 'screen' ? '畫面' : '沒有畫面'} · ${decision === undefined ? undecidedSaid : decision.verdict === 'approved' ? '你核准了' : `你退回了${decision.reason === undefined ? '' : `：${decision.reason}`}`}`,
+            note: `${i.id}・${d.kind === 'screen' ? '畫面' : '沒有畫面'} · ${decision === undefined ? undecidedSaid : decision.verdict === 'approved' ? '你核准了' : `你退回了${decision.reason === undefined ? '' : `：${imagesShort(decision.reason)}`}`}`,
           }
         }),
     )
@@ -1047,7 +1083,7 @@ export const snapshotOf = ({
             gate('G1', g1, stage === 'splitting', { name: '每個功能都有驗收條件', fill: 'PM 補', confirm: 'PM 自查' }, live.threads),
             {
               ...gate('G2', g2, stage === 'designing' || stage === 'approving', { name: '每個有介面的功能都有畫面和各種狀態', fill: 'UI/UX 補', confirm: '你核准' }, live.threads),
-              gaps: (board?.prd_items ?? []).filter(i => i.crew_dropped === undefined && !designed(i)).map(i => ({ id: i.id, title: i.title, status: designGap(i) })),
+              gaps: (board === null ? [] : designFeatures(board)).filter(i => !designed(i)).map(i => ({ id: i.id, title: i.title, status: designGap(i) })),
             },
             gate('G3', g3, stage === 'planning', { name: '每條驗收條件都拆好任務', fill: 'Tech lead 補', confirm: 'Tech lead 自查' }, live.threads),
             gate('G4', g4, stage === 'writing_tests' || stage === 'adding_tests', { name: '每條驗收條件都有 test case', fill: 'QA 補', confirm: 'PM 確認缺口' }, live.threads),
@@ -1063,7 +1099,8 @@ export const snapshotOf = ({
           ],
     decisions: reviewed(
       live.questions
-        .filter(q => q.status === 'open')
+        // One crew holds for the brain is the brain's to handle first: the person sees it under 大腦處理 (brainops.ts).
+        .filter(q => q.status === 'open' && q.brain === undefined)
         .map(q => ({
           id: q.id,
           question: q.question,
@@ -1117,6 +1154,7 @@ export const snapshotOf = ({
       : { checks: checksIn(board, live.flow.checks, live.flow.checkOpen) }),
     ...acceptRows(board, live.flow),
     ...(live.acceptApp === undefined ? {} : { acceptApp: acceptAppRow(live.acceptApp, now, appWaits) }),
+    ...((live.fixes ?? []).length === 0 ? {} : { fixes: fixesView(live.fixes ?? [], live.questions, now) }),
     ...(live.resident === undefined ? {} : { resident: residentOf(live.resident, now) }),
     ...(boardProblem === undefined ? {} : { boardProblem: { text: boardProblem, ...(live.prdPath === null ? {} : { prd: live.prdPath }) } }),
     ...(boardFile === undefined ? {} : { boardFile }),

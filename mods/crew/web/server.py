@@ -58,7 +58,15 @@ KINDS = ("press", "submit", "select", "nav")
 GO = re.compile(r"^[A-Za-z0-9_.:@~-]{1,160}$")
 # What crew's decide page folder may hand out: the page, its data, a design's mockup, QA's screenshots.
 DECIDE_FILE = re.compile(r"^(web\.html|data\.json|prd\.json|SCR-\d{1,6}\.json|checks/[a-z0-9][a-z0-9-]{0,80}\.(?:png|jpe?g))$")
-DECIDE_TYPES = {".html": "text/html; charset=utf-8", ".json": "application/json; charset=utf-8", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
+DECIDE_TYPES = {".html": "text/html; charset=utf-8", ".json": "application/json; charset=utf-8", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+# What the person attaches to an answer, a 要改 or a 退回 on the decide page: a screenshot, told by its first bytes, kept in
+# the uploads folder crew names under a name made of its own bytes, and handed back to the page under /decide/<cap>/uploads/.
+MAX_UPLOAD = 10 * 1024 * 1024
+UPLOADS_KEPT = 400
+# Once the folder holds UPLOADS_KEPT, those this old make room, the oldest first: a decision that old has long been taken.
+UPLOAD_AGE = 30 * 24 * 3600
+UPLOAD_TYPES = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}
+UPLOAD_NAME = re.compile(r"^[0-9a-f]{16}\.(?:png|jpg|webp)$")
 MAX_DECIDE_TEXT = 12_000
 # How long a decision waits for crew's answer before the page is told crew did not answer.
 DECIDE_WAIT_S = 20.0
@@ -84,6 +92,27 @@ HEADERS = (
 )
 
 out_lock = threading.Lock()
+# Around a page's hello and each /vis it sends: the number checked and the line said together, so crew hears a page shown or not in the
+# order the page said it, and never what the page said before what crew heard last (a /vis given up on that still arrives).
+vis_lock = threading.Lock()
+
+
+def image_kind(data):
+    """The image type a file's first bytes say it is: PNG, JPEG or WebP; nothing for anything else."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def seq_of(value):
+    """The number a page gives what it says of being shown: a whole number from 1 below 2**53 (digits, on an events stream's address), else nothing."""
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,16}", value):
+        value = int(value)
+    return value if type(value) is int and 0 < value < 2**53 else None
 
 
 def say(event):
@@ -108,11 +137,15 @@ class State:
         self.tailnet = tailnet_of(tailnet) if tailnet is not None else None
         self.tailnet_up = False
         self.clients = {}
+        # Per page, the number of the newest it said of being shown or not that crew heard: its events stream's address, then each /vis.
+        self.vis_seq = {}
         self.frames = {}
         self.whois = {}
         # The decide page: the folder crew names, and the part of its address only pages that got in are given.
         self.cap = secrets.token_hex(16)
         self.decide_dir = None
+        # Where the person's screenshots go: crew's own folder for them, made at the first one.
+        self.uploads_dir = None
         # Decisions waiting for crew's answer, by the page's id for each.
         self.replies = {}
 
@@ -285,7 +318,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(404, b"not found")
         with state.lock:
             folder = state.decide_dir
-        if folder is None or not DECIDE_FILE.match(name):
+            uploads = state.uploads_dir
+        # A screenshot the person attached: from the uploads folder, by the name it was given.
+        up = name.startswith("uploads/") and UPLOAD_NAME.match(name[len("uploads/"):]) is not None
+        if up:
+            folder, name = uploads, name[len("uploads/"):]
+        if folder is None or not (up or DECIDE_FILE.match(name)):
             return self.send(404, b"not found")
         path = os.path.realpath(os.path.join(folder, name))
         if not path.startswith(os.path.realpath(folder) + os.sep) or not os.path.isfile(path):
@@ -323,22 +361,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
         go = (query.get("go") or [""])[0]
         if not GO.fullmatch(go):
             go = ""
+        # A tab opened in the background says so: crew's own reads of staging wait for a page shown.
+        hidden = (query.get("v") or [""])[0] == "0"
+        # The page's number for what the address says (none from a page of an earlier version).
+        seq = seq_of((query.get("vs") or [""])[0])
         if not CLIENT.match(cid):
             return self.send(400, b"bad client")
         if not self.token_ok((query.get("t") or [""])[0]):
             return self.send(401, b"no")
         client = Client(self.mode)
-        with state.lock:
-            state.clients[cid] = client
-            last = state.frames.get(cid)
-        self.send_response(200)
-        for k, v in HEADERS:
-            self.send_header(k, v)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Connection", "keep-alive")
-        self.end_headers()
-        say({"t": "hello", "client": cid, "tab": tab, "via": self.mode, **({"go": go} if go else {})})
+        # The stream's number and its hello go together, as a /vis's do: a /vis the page sent before this address reaches crew before
+        # this hello, or not at all.
+        with vis_lock:
+            with state.lock:
+                state.clients[cid] = client
+                state.vis_seq[cid] = seq
+                last = state.frames.get(cid)
+            # crew hears of the page before the page hears it is connected: what the page says once it is (a /vis) comes after this.
+            say({"t": "hello", "client": cid, "tab": tab, "via": self.mode, **({"go": go} if go else {}), **({"visible": False} if hidden else {})})
         try:
+            self.send_response(200)
+            for k, v in HEADERS:
+                self.send_header(k, v)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
             self.wfile.write(b"retry: 3000\n\n")
             if last is not None:
                 self.wfile.write(b"data: " + last + b"\n\n")
@@ -364,13 +411,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
-            # A page that came back on a new connection is already its own again: only the last one's end is said.
-            with state.lock:
-                gone = state.clients.get(cid) is client
+            # A page that came back on a new connection is already its own again: only the last one's end is said. Under
+            # vis_lock, as its hello and each /vis are: crew hears this connection's bye before the next one's hello and after
+            # any /vis it passed on, never a bye for a page connected again.
+            with vis_lock:
+                with state.lock:
+                    gone = state.clients.get(cid) is client
+                    if gone:
+                        del state.clients[cid]
+                        state.vis_seq.pop(cid, None)
                 if gone:
-                    del state.clients[cid]
-            if gone:
-                say({"t": "bye", "client": cid})
+                    say({"t": "bye", "client": cid})
             self.close_connection = True
 
     def gone(self):
@@ -426,6 +477,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not isinstance(data, dict):
                 return self.send(400, b"bad body")
             return self.crew(url.path, data)
+        if url.path == "/upload":
+            return self.upload(url.query)
         if not self.read_body():
             self.close_connection = True
             return self.send(413, b"too large")
@@ -443,6 +496,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.json(200, {"ok": True, "via": self.mode})
         if url.path == "/decide":
             return self.decision()
+        if url.path == "/vis":
+            return self.visibility()
         if url.path != "/press":
             return self.send(404, b"not found")
         if not self.token_ok(self.headers.get("X-Crew-Token") or ""):
@@ -472,6 +527,112 @@ class Handler(http.server.BaseHTTPRequestHandler):
             event["frame"] = mark
         say(event)
         self.send(204)
+
+    def visibility(self):
+        """A page shown, or its tab gone to the background: crew's own reads of staging wait for a page shown (an ssh agent may ask the person at each)."""
+        if not self.token_ok(self.headers.get("X-Crew-Token") or ""):
+            return self.send(401, b"no")
+        data = self.body()
+        if not isinstance(data, dict):
+            return self.send(400, b"bad body")
+        cid, visible, seq = data.get("client"), data.get("visible"), data.get("seq")
+        if not isinstance(cid, str) or not CLIENT.match(cid) or not isinstance(visible, bool):
+            return self.send(400, b"bad vis")
+        # The page's number for it: a page of an earlier version gives none, and is passed on as before.
+        if seq is not None and (type(seq) is not int or seq_of(seq) is None):
+            return self.send(400, b"bad vis")
+        with vis_lock:
+            with state.lock:
+                known = cid in state.clients
+                heard = state.vis_seq.get(cid)
+                # Said before what crew heard last (a /vis given up on that still arrives): crew is not told it.
+                old = seq is not None and heard is not None and seq <= heard
+                if known and not old and seq is not None:
+                    state.vis_seq[cid] = seq
+            if known and not old:
+                say({"t": "vis", "client": cid, "visible": visible})
+        if not known:
+            return self.send(409, b"not connected")
+        # One crew was not told as it is older: crew has the page's newer word already, so it is answered as taken.
+        self.send(204)
+
+    def upload(self, query):
+        """A screenshot attached on the decide page: who sends it and what it says it is are checked before up to 10 MB are read."""
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if not self.host_ok():
+            self.close_connection = True
+            return self.send(421, b"wrong host")
+        origin_ok = (self.headers.get("Origin") or "") == "http://%s" % (self.headers.get("Host") or "") and self.headers.get("X-Crew") == "1"
+        if not origin_ok or not self.peer_ok():
+            self.close_connection = True
+            return self.send(403, b"no")
+        # A token crew no longer knows (crew started again, another pairing): the page pairs again, as for its other requests.
+        if not self.token_ok(self.headers.get("X-Crew-Token") or ""):
+            self.close_connection = True
+            return self.send(401, b"no")
+        cid = (urllib.parse.parse_qs(query).get("client") or [""])[0]
+        with state.lock:
+            known = CLIENT.match(cid) is not None and cid in state.clients
+            folder = state.uploads_dir
+        if not known:
+            self.close_connection = True
+            return self.json(409, {"ok": False, "text": "crew 還沒看到這一頁，等它連上之後再送一次。"})
+        if ctype not in UPLOAD_TYPES:
+            self.close_connection = True
+            return self.json(415, {"ok": False, "text": "只收 PNG、JPG、WebP 圖片。"})
+        if not self.read_body(MAX_UPLOAD):
+            self.close_connection = True
+            return self.json(413, {"ok": False, "text": "這張圖超過 10 MB。"})
+        data = self.raw
+        if not data or image_kind(data) != ctype:
+            return self.json(415, {"ok": False, "text": "這個檔案不是它標示的圖片格式，換一張 PNG、JPG 或 WebP。"})
+        if folder is None:
+            return self.json(409, {"ok": False, "text": "crew 還沒準備好放圖的地方，等一下再送。"})
+        name = hashlib.sha256(data).hexdigest()[:16] + UPLOAD_TYPES[ctype]
+        path = os.path.join(folder, name)
+        try:
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+            # A folder that is a link leads somewhere else than crew's own: nothing is written through it.
+            if os.path.islink(folder) or not os.path.isdir(folder):
+                return self.json(500, {"ok": False, "text": "放圖的資料夾（%s）是連到別處的連結，crew 不往那裡寫。" % folder})
+            # Kept out of git even where crew's own .gitignore does not yet say so; a link there is not followed.
+            ignore = os.path.join(folder, ".gitignore")
+            try:
+                fd = os.open(ignore, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write("*\n")
+            except FileExistsError:
+                pass
+            # The same screenshot sent again is the one already kept: it counts as new for the room made below.
+            if os.path.isfile(path) and not os.path.islink(path):
+                os.utime(path)
+            else:
+                kept = [n for n in os.listdir(folder) if UPLOAD_NAME.match(n)]
+                if len(kept) >= UPLOADS_KEPT:
+                    now = time.time()
+                    aged = sorted((os.lstat(os.path.join(folder, n)).st_mtime, n) for n in kept)
+                    for mtime, n in aged[: len(kept) - UPLOADS_KEPT + 1]:
+                        if now - mtime < UPLOAD_AGE:
+                            break
+                        os.unlink(os.path.join(folder, n))
+                        kept.remove(n)
+                if len(kept) >= UPLOADS_KEPT:
+                    return self.json(507, {"ok": False, "text": "放圖的地方已經有 %d 張一個月內的圖，crew 先不收新的：刪掉 %s 裡用不到的圖之後再送。" % (UPLOADS_KEPT, folder)})
+                part = "%s.part-%s" % (path, secrets.token_hex(4))
+                fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(data)
+                    os.replace(part, path)
+                except OSError:
+                    try:
+                        os.unlink(part)
+                    except OSError:
+                        pass
+                    raise
+        except OSError:
+            return self.json(500, {"ok": False, "text": "crew 存不了這張圖，請再送一次。"})
+        return self.json(200, {"ok": True, "name": name})
 
     def decision(self):
         """A decision from the decide page, through the page: crew takes it and its answer goes back on this request."""
@@ -540,8 +701,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             folder = data.get("dir")
             if folder is not None and (not isinstance(folder, str) or not os.path.isabs(folder) or not os.path.isdir(folder)):
                 return self.send(400, b"bad dir")
+            # The uploads folder may not be there yet (made at the first screenshot), but the folder it is in is.
+            uploads = data.get("uploads")
+            if uploads is not None and (not isinstance(uploads, str) or not os.path.isabs(uploads) or not os.path.isdir(os.path.dirname(uploads))):
+                return self.send(400, b"bad uploads")
             with state.lock:
                 state.decide_dir = folder
+                if uploads is not None:
+                    state.uploads_dir = uploads
             return self.send(204)
         if path == "/_crew/reply":
             did, ok, text = data.get("id"), data.get("ok"), data.get("text")

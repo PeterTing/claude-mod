@@ -5,7 +5,7 @@ import { applyOps, newTracker } from './board'
 import type { Op } from './board'
 import { parseMemories } from './memory'
 import { requirementsOf } from './prd'
-import { AGENT_SPECS, TOOLS } from './roles'
+import { AGENT_SPECS, checkerSpec, finderSpec, TOOLS } from './roles'
 import { command, done, paneUi, ROOT, SPLIT, start, textOf, world, write } from './world'
 
 /** Regression tests for what the pre-release review found. */
@@ -254,7 +254,7 @@ describe('housekeeping', () => {
     w.disk.set(`${ROOT}/.crew/.gitignore`, 'mine/\n')
     await start($)
     await $.command.run(command('remember 用新台幣'))
-    expect(w.disk.get(`${ROOT}/.crew/.gitignore`)).toBe('mine/\nusage/\nlog/\nwork/\nruns/\ncodex/\nshelved/\ndesigns/*/index.html\ndesigns/*/data.json\ndesigns/*/prd.json\nqa-shots/\ndesigns/*/checks/\ndesigns/*/acceptance.json\nsession.json\nwriter.json\n')
+    expect(w.disk.get(`${ROOT}/.crew/.gitignore`)).toBe('mine/\nusage/\nlog/\nwork/\nruns/\ncodex/\nshelved/\ndesigns/*/index.html\ndesigns/*/data.json\ndesigns/*/prd.json\nqa-shots/\ndesigns/*/checks/\ndesigns/*/acceptance.json\ntrails/\nuploads/\nsession.json\nwriter.json\n')
   })
 
   test('refuses a start while a PRD is under way without touching any file', async ($, on) => {
@@ -291,6 +291,15 @@ describe('housekeeping', () => {
 
   test('gives QA the ask_person tool its card tells it to use', () => {
     expect(AGENT_SPECS.qa.tools).toContain(TOOLS.ask)
+  })
+
+  test('tells every role its last message is its report, and a refused SubagentHandback is not tried again nor asked about', () => {
+    for (const spec of Object.values(AGENT_SPECS)) {
+      expect(spec.prompt).toContain('寫成這一輪的最後一則文字：crew 收的就是這一則')
+      expect(spec.prompt).toContain('session 不在 auto mode 時每次都會這樣）就不要重試，也不要為它用 ask_person 開問題，直接用最後一則文字結束')
+    }
+    // QA checking in the app, and finding how to start it, have no ask_person: they end with their last message too.
+    for (const prompt of [checkerSpec('/out').prompt, finderSpec.prompt]) expect(prompt).toContain('session 不在 auto mode 時每次都會這樣）就不要重試，直接用最後一則文字結束')
   })
 })
 

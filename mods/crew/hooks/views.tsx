@@ -20,6 +20,7 @@ import { cut } from './prd'
 import { MAX_TEST_COMMANDS } from './runs'
 import { VERIFY_ALL, VERIFY_NONE, VERIFY_NOT, VERIFY_ONE } from './verify'
 import { asCards } from './web'
+import { BrainLine, BrainTab } from './brainview'
 import { claudeFixedModels, CLAUDE_MODELS, claudeEfforts, codexChoices, codexLabel, CODEX_MINIMUM, fitEffort, labelOf, ladderOf, limitsByTier, pickSaid, TIER_NAMES } from './router'
 import type { Model } from './router'
 
@@ -95,9 +96,11 @@ export type Actions = {
   /** The person decided on the page: the brain reads its comments, which may not have woken it. */
   readPage: () => void | Promise<void>
   /** A feature handed to the person: passed, or to change as they say. */
-  accept: (feature: string, verdict: 'passed' | 'changes', said?: string, code?: string) => void | Promise<void>
+  accept: (feature: string, verdict: 'passed' | 'changes' | 'mine', said?: string, code?: string) => void | Promise<void>
   /** The app crew keeps up for the person's acceptance closes: their own press, in the pane or on crew's web page. */
   closeApp: () => void | Promise<void>
+  /** A problem the brain handled, taken back by the person on crew's page: theirs to decide (brainhold.ts). */
+  reopenFix: (id: string) => void | Promise<void>
   /** Opens or closes a part of the pane the person asked for: a setting's help, a role's model editor, the PRD path field. */
   toggle: (key: string) => void | Promise<void>
   /** Opens a role's question field, or closes it with null; asks it; rotates it. */
@@ -119,6 +122,8 @@ export type Actions = {
   stopCommand: (text: string) => void | Promise<void>
   appUrl: (text: string) => void | Promise<void>
   testAccounts: (text: string) => void | Promise<void>
+  /** How the project goes up to staging, said by the person: `use`, `branch <name> [url]`, `url <url|off>`, `none`, `off`, `find`. */
+  staging: (text: string) => void | Promise<void>
   /** How a test case is verified, set by the person on its page: the test commands, QA in the app, or their own check at acceptance. */
   verifyMethod: (testCase: string, method: 'command' | 'qa' | 'accept') => void | Promise<void>
   /** A memory pinned for every builder, or the pin taken off. */
@@ -158,6 +163,8 @@ export type Actions = {
   /** A question on a role's model, settled by one of its two answers. */
   modelAnswer: (id: string, yes: boolean) => void | Promise<void>
   checkCodex: () => void | Promise<void>
+  /** The Codex module turned on or off: off, every role runs on Claude and what the person set on Codex is kept for when it is on again. */
+  codexModule: (on: boolean) => void | Promise<void>
   /** crew's web page: opened in the browser now, or each time crew starts; open to the person's tailnet, and the phones paired with it. */
   openWeb: () => void | Promise<void>
   webOnStart: (open: boolean) => void | Promise<void>
@@ -199,6 +206,8 @@ export function workOf(key: string, value?: string): PaneWork | undefined {
     if (key === 'start-command') return act => did(act.startCommand(value))
     if (key === 'stop-command') return act => did(act.stopCommand(value))
     if (key === 'app-url') return act => did(act.appUrl(value))
+    if (key === 'staging-branch') return act => did(act.staging(`branch ${value}`))
+    if (key === 'staging-url') return act => did(act.staging(`url ${value}`))
     if (key === 'test-accounts') return act => did(act.testAccounts(value))
     if (key === 'pin-memory') return act => did(act.pinMemory(value))
     const floored = key.match(/^floor-(\w+)-(claude|codex)-(model|effort)$/)
@@ -218,7 +227,7 @@ export function workOf(key: string, value?: string): PaneWork | undefined {
     const changes = id('acc-change-')
     if (changes !== undefined) {
       return async (act, _view, snap) => {
-        const row = snap.accepts?.rows.find(r => r.feature === changes && r.state !== 'fixing')
+        const row = snap.accepts?.rows.find(r => r.feature === changes && r.state !== 'fixing' && r.state !== 'proving')
         return row === undefined ? false : did(act.accept(changes, 'changes', value, row.mark))
       }
     }
@@ -226,6 +235,15 @@ export function workOf(key: string, value?: string): PaneWork | undefined {
     if (asked !== undefined) return act => did(act.ask(asked, value))
     return undefined
   }
+  // A problem the brain handled, taken back: only while it still can be.
+  const reopen = id('fix-reopen-')
+  if (reopen !== undefined) return async (act, _view, snap) => (snap.fixes?.rows.some(r => r.id === reopen && r.reopen) === true ? did(act.reopenFix(reopen)) : false)
+  // What crew found as the tab showed it, named in full: that alone is kept, whatever crew finds by the time it is pressed.
+  if (key === 'staging-use')
+    return async (act, _view, snap) => {
+      const f = snap.settings?.staging?.found
+      return f?.branch === undefined || f.remote === undefined ? false : did(act.staging(`use ${f.remote} ${f.branch}${f.url === undefined ? '' : ` ${f.url}`}`))
+    }
   // Only while the app kept for acceptance is there to close.
   if (key === 'acc-app-close') return async (act, _view, snap) => (snap.acceptApp === undefined ? false : did(act.closeApp()))
   const simple: Record<string, (act: Actions) => void | Promise<void>> = {
@@ -237,6 +255,9 @@ export function workOf(key: string, value?: string): PaneWork | undefined {
     'carry-no': act => act.skipCarry(),
     'run-tests': act => act.runTests(),
     'setup-run': act => act.setupRun(),
+    'staging-none': act => act.staging('none'),
+    'staging-off': act => act.staging('off'),
+    'staging-find': act => act.staging('find'),
     'tuning-auto': act => act.tuning('auto'),
     'tuning-ask': act => act.tuning('ask'),
     'usage-on': act => act.usageGuard(true),
@@ -260,6 +281,8 @@ export function workOf(key: string, value?: string): PaneWork | undefined {
     'review-on-page': act => act.reviewOnPage(),
     'read-page': act => act.readPage(),
     'codex-check': act => act.checkCodex(),
+    'codex-on': act => act.codexModule(true),
+    'codex-off': act => act.codexModule(false),
     'ask-switch-on': act => act.askBeforeSwitch(true),
     'ask-switch-off': act => act.askBeforeSwitch(false),
     'web-open': act => act.openWeb(),
@@ -305,8 +328,16 @@ export function workOf(key: string, value?: string): PaneWork | undefined {
   const passed = id('acc-pass-')
   if (passed !== undefined) {
     return async (act, _view, snap) => {
-      const row = snap.accepts?.rows.find(r => r.feature === passed && r.state !== 'fixing')
+      const row = snap.accepts?.rows.find(r => r.feature === passed && r.state !== 'fixing' && r.state !== 'proving')
       return row === undefined ? false : did(act.accept(passed, 'passed', undefined, row.mark))
+    }
+  }
+  // ［我要自己驗］ on one crew passed itself: only while it still is.
+  const mine = id('acc-mine-')
+  if (mine !== undefined) {
+    return async (act, _view, snap) => {
+      const row = snap.accepts?.auto?.find(r => r.feature === mine)
+      return row === undefined ? false : did(act.accept(mine, 'mine', undefined, row.mark))
     }
   }
   const moded = key.match(/^mode-(\w+)-(auto|fixed)$/)
@@ -368,6 +399,7 @@ export const TABS: readonly [CrewTab, string][] = [
   ['board', '看板'],
   ['threads', '討論'],
   ['log', '記錄'],
+  ['brain', '大腦處理'],
   ['memory', '記憶'],
   ['tokens', 'Token'],
   ['models', '模型'],
@@ -907,7 +939,7 @@ function Row({ el, cells, tail, head = false }: { el: Elements; cells: readonly 
 }
 
 /** The guard's hold, first on the overview: why, until when, the work it holds, and the person's way past it. */
-function HoldCard({ el, g, act }: { el: Elements; g: Guard; act: Actions }) {
+function HoldCard({ el, g, act, codex }: { el: Elements; g: Guard; act: Actions; codex: boolean }) {
   const { Box, Text, Button } = el
   const hold = g.hold
   if (hold === undefined) return undefined
@@ -916,7 +948,7 @@ function HoldCard({ el, g, act }: { el: Elements; g: Guard; act: Actions }) {
       <Text bold color="warning">
         ⏸ crew 暫停中：Claude {hold.name}用量 {percentWords(hold.percent)}{hold.full ? '，額度用完了' : ''}
       </Text>
-      <Text>{hold.resets} 重置後自動接著做。跑在 Codex 的角色照常。</Text>
+      <Text>{hold.resets} 重置後自動接著做。{codex ? '跑在 Codex 的角色照常。' : ''}</Text>
       {hold.waiting.length > 0 && <Text dimColor>等著的工作：{hold.waiting.join(' · ')}</Text>}
       {!hold.full && (
         <Box flexDirection="row" flexWrap="wrap" rowGap={ROW_GAP} columnGap={1}>
@@ -1233,8 +1265,9 @@ function Overview({ el, snap, view, act }: { el: Elements; snap: Snapshot; view:
         </Text>
       )}
       {snap.carry !== undefined && CarryCard({ el, c: snap.carry, act })}
+      {BrainLine({ el, fixes: snap.fixes, act })}
       {PageRow({ el, snap, act })}
-      {snap.guard?.hold !== undefined && HoldCard({ el, g: snap.guard, act })}
+      {snap.guard?.hold !== undefined && HoldCard({ el, g: snap.guard, act, codex: snap.engines?.codex.state !== 'off' })}
       {snap.start?.resumable !== undefined && (
         <Box flexDirection="row" flexWrap="wrap" rowGap={ROW_GAP} columnGap={1}>
           <Text color="suggestion">{snap.start.resumable}</Text>
@@ -1324,7 +1357,7 @@ function Overview({ el, snap, view, act }: { el: Elements; snap: Snapshot; view:
           {MoreLine({ el, act, id: 'decisions', total: snap.decisions.length, all: capped(view, 'decisions', snap.decisions).all, noun: '項' })}
         </Box>
       )}
-      {el.web !== true && snap.accepts !== undefined && snap.accepts.rows.length > 0 && AcceptRows({ el, snap, act, view })}
+      {el.web !== true && hasAccepts(snap) && AcceptRows({ el, snap, act, view })}
       {el.web !== true && snap.opened !== undefined && (
         <Box flexDirection="column" rowGap={ROW_GAP}>
           <Box flexDirection="row" flexWrap="wrap" rowGap={ROW_GAP} columnGap={1}>
@@ -1396,7 +1429,8 @@ function AcceptRows({ el, snap, act, view }: { el: Elements; snap: Snapshot; act
   if (all === undefined) return null
   const rows = capped(view, 'accepts', all.rows)
   const url = snap.decidePage?.url
-  const open = all.rows.filter(r => r.state !== 'fixing').length
+  const open = all.rows.filter(r => r.state !== 'fixing' && r.state !== 'proving').length
+  const auto = all.auto ?? []
   return (
     <Box key="accepts" flexDirection="column" rowGap={ROW_GAP} {...look(el, 'list')}>
       <Text color="warning" {...look(el, 'h3')}>
@@ -1406,16 +1440,22 @@ function AcceptRows({ el, snap, act, view }: { el: Elements; snap: Snapshot; act
       {rows.rows.map(r => (
         <Box key={`acc-${r.feature}`} flexDirection="column" rowGap={ROW_GAP} {...look(el, 'item')}>
           <Box flexDirection="row" flexWrap="wrap" rowGap={ROW_GAP} columnGap={1} {...look(el, 'item-head')}>
-            {el.web === true && <Text {...look(el, `chip ${r.state === 'fixing' ? 'run' : 'ok'}`)}>{r.state === 'fixing' ? '修改中' : '待你驗收'}</Text>}
+            {el.web === true && <Text {...look(el, `chip ${r.state === 'fixing' || r.state === 'proving' ? 'run' : 'ok'}`)}>{r.state === 'fixing' ? '修改中' : r.state === 'proving' ? '補證據中' : '待你驗收'}</Text>}
             <Text>
               {r.feature} {r.title ?? ''}
             </Text>
             <Text dimColor>
-              {r.state === 'fixing' ? '照你說的改中，改好、QA 看過再交給你' : r.state === 'again' ? `照你上次說的改好了，QA 又看過（第 ${r.round} 輪）` : `QA 看過（第 ${r.round} 輪），等你看`}
+              {r.state === 'fixing'
+                ? '照你說的改中，改好、QA 看過再交給你'
+                : r.state === 'proving'
+                  ? `crew 還在補證據：${r.proof ?? 0} 個 test case 還沒有結果，自動測試跑過、證據齊了才交給你`
+                  : r.state === 'again'
+                    ? `照你上次說的改好了，QA 又看過（第 ${r.round} 輪）`
+                    : `QA 看過（第 ${r.round} 輪），等你看`}
             </Text>
           </Box>
           {r.said !== undefined && <Text dimColor>你上次說：{r.said}</Text>}
-          {r.state !== 'fixing' && (
+          {r.state !== 'fixing' && r.state !== 'proving' && (
             <Box flexDirection="row" flexWrap="wrap" rowGap={ROW_GAP} columnGap={1}>
               {el.web === true ? <Text dimColor>要看的地方在這個網頁「待你決定」的「待你驗收」</Text> : url === undefined ? <Text dimColor>要看的地方在待你決定頁的「待你驗收」，頁面發佈後會有連結</Text> : ReviewLink({ el, url })}
               {r.confirm === undefined ? (
@@ -1427,13 +1467,32 @@ function AcceptRows({ el, snap, act, view }: { el: Elements; snap: Snapshot; act
               )}
             </Box>
           )}
-          {r.state !== 'fixing' && Field({ el, id: `acc-change-${r.feature}`, label: '要改', placeholder: '哪裡不對、要改成怎樣', submit: '要改', what: '要改的地方', onSubmit: text => act.accept(r.feature, 'changes', text, r.mark) })}
+          {r.state !== 'fixing' && r.state !== 'proving' && Field({ el, id: `acc-change-${r.feature}`, label: '要改', placeholder: '哪裡不對、要改成怎樣', submit: '要改', what: '要改的地方', onSubmit: text => act.accept(r.feature, 'changes', text, r.mark) })}
         </Box>
       ))}
       {MoreLine({ el, act, id: 'accepts', total: all.rows.length, all: rows.all, noun: '項' })}
+      {auto.length > 0 && (
+        <Box key="acc-auto" flexDirection="column" rowGap={ROW_GAP} {...look(el, 'item')}>
+          <Text>crew 自動通過（{auto.length}）</Text>
+          <Text dimColor wrap="wrap">
+            沒有要你看的畫面，每個 test case 都有證據（自動測試或 QA 的截圖）。{el.web === true ? '證據在這個網頁「待你決定」的「待你驗收」' : '證據在待你決定頁的「待你驗收」'}；覺得不對就按［我要自己驗］，它會回到待你驗收。
+          </Text>
+          {auto.map(r => (
+            <Box key={`acc-auto-${r.feature}`} flexDirection="row" flexWrap="wrap" rowGap={ROW_GAP} columnGap={1}>
+              <Text>
+                {r.feature} {r.title ?? ''}
+              </Text>
+              <Button key={`acc-mine-${r.feature}`} label="我要自己驗" onPress={() => act.accept(r.feature, 'mine', undefined, r.mark)} />
+            </Box>
+          ))}
+        </Box>
+      )}
     </Box>
   )
 }
+
+/** Whether the pane has features handed to the person to list: theirs to look at, being changed, or passed by crew itself. */
+const hasAccepts = (snap: Snapshot): boolean => snap.accepts !== undefined && (snap.accepts.rows.length > 0 || (snap.accepts.auto?.length ?? 0) > 0)
 
 /** What the app kept up for the person's acceptance is doing, in a few words: the pane's line and crew's web page's. */
 export const acceptAppWords = (a: AcceptAppRow): string => {
@@ -1511,7 +1570,7 @@ const twinWords = (twin: string): string =>
  */
 export const waitingAll = (snap: Snapshot): number =>
   waitingCount(snap) +
-  (snap.accepts?.rows.filter(r => r.state !== 'fixing').length ?? 0) +
+  (snap.accepts?.rows.filter(r => r.state !== 'fixing' && r.state !== 'proving').length ?? 0) +
   (snap.modelAsks?.length ?? 0) +
   (snap.takeover?.on === true && snap.takeover.draft !== undefined ? 1 : 0) +
   (snap.start?.resumable !== undefined && (snap.start.paused !== true || snap.start.stalled === true) ? 1 : 0) +
@@ -1871,6 +1930,7 @@ function StartScreen({ el, snap, view, act }: { el: Elements; snap: Snapshot; vi
 
 /** Codex as crew last found it: what the line says, and its color. */
 const codexLine = (codex: Engines['codex']): [string, string] => {
+  if (codex.state === 'off') return ['Codex 模組：已停用，角色都在 Claude 上', 'warning']
   // A ChatGPT login is the usual one and goes unsaid; an API key is said, as its use is paid by the token.
   const login = codex.state === 'ready' && codex.login !== 'chatgpt' ? '（API key）' : ''
   if (codex.state === 'ready' && codex.limited !== undefined) return [`Codex ⚠ 額度用完，${codex.limited}`, 'warning']
@@ -1913,7 +1973,7 @@ function Picks({ el, role, engine, pick, prefix, label, models, act }: { el: Ele
 
 /** What a role fixed on Codex waits for while Codex cannot take it, as the heartbeat says it: what comes back by itself, and what is the person's. */
 const codexWait = (codex: Engines['codex']): string =>
-  codex.state === 'missing' ? '這台電腦找不到 codex 指令，裝好之後按上面的［重新檢查］' : codex.state === 'logged-out' ? 'Codex 還沒登入，登入後 crew 會自己接續一次' : `Codex 額度用完（${codex.limited ?? ''}），時間到了 crew 會自己接續一次`
+  codex.state === 'off' ? 'Codex 模組已停用，crew 會改在 Claude 上接著做' : codex.state === 'missing' ? '這台電腦找不到 codex 指令，裝好之後按上面的［重新檢查］' : codex.state === 'logged-out' ? 'Codex 還沒登入，登入後 crew 會自己接續一次' : `Codex 額度用完（${codex.limited ?? ''}），時間到了 crew 會自己接續一次`
 
 /**
  * The engine a role not at work starts its next work on, where its last run
@@ -1980,7 +2040,9 @@ function RoleModelsRow({ el, view, role, r, engines, ask, blocked, act, isDemo }
   const [now, color] = nowWords(r, engines, ask, blocked)
   const limitValue = r.limit === 'tier' ? 'tier' : String(r.limit)
   const open = view.shown.includes(`models-${role}`)
-  const start = r.mode === 'fixed' ? `固定 ${pickSaid(r.fixed.engine, r.fixed)}` : `${pickSaid('claude', r.floors.claude)}／${pickSaid('codex', r.floors.codex)}`
+  // The Codex module off: only Claude's settings are shown; what the person set on Codex waits in the store.
+  const off = engines.codex.state === 'off'
+  const start = r.mode === 'fixed' ? `固定 ${pickSaid(r.fixed.engine, r.fixed)}` : off ? pickSaid('claude', r.floors.claude) : `${pickSaid('claude', r.floors.claude)}／${pickSaid('codex', r.floors.codex)}`
   const limit = r.limit !== 'tier' ? `${r.limit / 1000}K` : r.tuned === undefined ? '依難易度' : `大腦調成 ${r.tuned.limit / 1000}K`
   // Under the row only what needs the person: a role stopped, waiting, or about to change. The rest is in its editor.
   return (
@@ -2018,6 +2080,7 @@ function RoleModelsRow({ el, view, role, r, engines, ask, blocked, act, isDemo }
             ],
           })}
           {r.mode === 'auto' &&
+            !off &&
             EditLine({
               el,
               name: '先用',
@@ -2027,10 +2090,11 @@ function RoleModelsRow({ el, view, role, r, engines, ask, blocked, act, isDemo }
               ],
             })}
           {r.mode === 'auto' &&
-            (['claude', 'codex'] as const).map(engine =>
+            (off ? (['claude'] as const) : (['claude', 'codex'] as const)).map((engine: Engine) =>
               EditLine({ el, name: `${ENGINE_NAMES[engine]} 起點`, body: Picks({ el, role, engine, pick: r.floors[engine], prefix: `floor-${role}-${engine}`, models: engines.models, act: pick => act.roleFloor(role, engine, pick) }) }),
             )}
           {r.mode === 'fixed' &&
+            !off &&
             EditLine({
               el,
               name: '引擎',
@@ -2069,8 +2133,8 @@ function RoleModelsRow({ el, view, role, r, engines, ask, blocked, act, isDemo }
           )}
           {r.mode === 'auto' ? (
             <Box flexDirection="column">
-              <Text dimColor wrap="wrap">越難越往上（Claude）：{ladderOf(role, 'claude', r.floors.claude)}</Text>
-              <Text dimColor wrap="wrap">越難越往上（Codex）：{ladderOf(role, 'codex', r.floors.codex)}</Text>
+              <Text dimColor wrap="wrap">越難越往上{off ? '' : '（Claude）'}：{ladderOf(role, 'claude', r.floors.claude)}</Text>
+              {!off && <Text dimColor wrap="wrap">越難越往上（Codex）：{ladderOf(role, 'codex', r.floors.codex)}</Text>}
               {r.limit === 'tier' && <Text dimColor>輪替門檻依難易度：{limitsByTier()}</Text>}
             </Box>
           ) : (
@@ -2122,6 +2186,8 @@ function ModelsTab({ el, snap, view, act, isDemo }: { el: Elements; snap: Snapsh
       </Box>
     )
   const [line, color] = codexLine(engines.codex)
+  // The Codex module off: one line says so with the way back on, and the rest of the tab is Claude's.
+  const off = engines.codex.state === 'off'
   const least = Object.keys(CODEX_MINIMUM).map(r => ROLE_NAMES[r as RoleId]).join(' 和 ')
   const claudeOffered = [...CLAUDE_MODELS].reverse().map(m => labelOf(m)).join('・')
   // Codex's newest of each family, strongest first; how many it lists in all.
@@ -2136,11 +2202,28 @@ function ModelsTab({ el, snap, view, act, isDemo }: { el: Elements; snap: Snapsh
     <Box flexDirection="column" gap={1}>
       {snap.modelAsks !== undefined && snap.modelAsks.length > 0 && ModelAsks({ el, asks: snap.modelAsks, act, hints: false })}
       <Box flexDirection="column" rowGap={ROW_GAP}>
-        <Box flexDirection="row" flexWrap="wrap" rowGap={ROW_GAP} columnGap={1}>
-          <Text color={color}>{line}</Text>
-          <Button key="codex-check" label="重新檢查" onPress={() => act.checkCodex()} />
-        </Box>
-        {engines.codex.state !== 'ready' && (
+        {off ? (
+          <Box flexDirection="column">
+            <Box flexDirection="row" flexWrap="wrap" rowGap={ROW_GAP} columnGap={1}>
+              <Text color={color}>{line}</Text>
+              <Button key="codex-on" label="打開 Codex" onPress={() => act.codexModule(true)} />
+            </Box>
+            <Text dimColor wrap="wrap">你在 Codex 的設定（先用、起點、固定用 Codex）都留著；有 Codex 帳號後按［打開 Codex］，就照原本的設定。</Text>
+          </Box>
+        ) : (
+          <Box flexDirection="row" flexWrap="wrap" rowGap={ROW_GAP} columnGap={1}>
+            <Text color={color}>{line}</Text>
+            <Button key="codex-check" label="重新檢查" onPress={() => act.checkCodex()} />
+            <Button key="codex-off" label="停用 Codex" variant="secondary" onPress={() => act.codexModule(false)} />
+          </Box>
+        )}
+        {(engines.codex.state === 'ready' || engines.codex.state === 'logged-out') && engines.codex.update !== undefined && (
+          <Box flexDirection="column">
+            <Text color="warning" wrap="wrap">Codex 有新版 {engines.codex.update.latest}，新出的模型要更新 Codex 後才會列出。</Text>
+            <Text dimColor wrap="wrap">在你的終端機執行 {engines.codex.update.action}，再按［重新檢查］。</Text>
+          </Box>
+        )}
+        {engines.codex.state !== 'ready' && !off && (
           <Box flexDirection="column">
             {engines.codex.state === 'logged-out' && <Text dimColor wrap="wrap">在你自己的終端機執行 codex login（用 API key 就加 --with-api-key）。key 只交給 Codex，不要貼進對話。</Text>}
             {engines.codex.state === 'missing' && <Text dimColor wrap="wrap">在終端機執行 npm install -g @openai/codex 安裝並登入。</Text>}
@@ -2160,8 +2243,12 @@ function ModelsTab({ el, snap, view, act, isDemo }: { el: Elements; snap: Snapsh
             <Button key="ask-switch-off" label="不用問" variant={engines.askBeforeSwitch ? 'secondary' : 'primary'} onPress={() => act.askBeforeSwitch(false)} />,
           ],
           help: engines.askBeforeSwitch
-            ? '大腦要換引擎、模型或 effort 前（依難易度往上、失敗後升級、Codex 不能用時改用 Claude 都算），先在「模型的事」問你，那個角色等你回答。你自己挑選的角色不會被換；它卡住時一樣會問你。'
-            : '大腦自己換引擎、模型或 effort，事後記成決定。你自己挑選的角色不會被換；它卡住時會問你。',
+            ? off
+              ? '大腦要換模型或 effort 前（依難易度往上、失敗後升級都算），先在「模型的事」問你，那個角色等你回答。你自己挑選的角色不會被換；它卡住時一樣會問你。'
+              : '大腦要換引擎、模型或 effort 前（依難易度往上、失敗後升級、Codex 不能用時改用 Claude 都算），先在「模型的事」問你，那個角色等你回答。你自己挑選的角色不會被換；它卡住時一樣會問你。'
+            : off
+              ? '大腦自己換模型或 effort，事後記成決定。你自己挑選的角色不會被換；它卡住時會問你。'
+              : '大腦自己換引擎、模型或 effort，事後記成決定。你自己挑選的角色不會被換；它卡住時會問你。',
         })}
         {SettingRow({
           el,
@@ -2175,18 +2262,20 @@ function ModelsTab({ el, snap, view, act, isDemo }: { el: Elements; snap: Snapsh
                 Claude：{claudeOffered}
                 <Text color="success">（跟著 Claude Code 更新）</Text>
               </Text>
-              <Text wrap="truncate-end">
-                Codex：{codexOffered.join('・')}
-                {engines.models.length > codexOffered.length ? ` 等 ${engines.models.length} 個` : ''}
-                <Text color="success">（讀 codex 的清單）</Text>
-              </Text>
+              {!off && (
+                <Text wrap="truncate-end">
+                  Codex：{codexOffered.join('・')}
+                  {engines.models.length > codexOffered.length ? ` 等 ${engines.models.length} 個` : ''}
+                  <Text color="success">（讀 codex 的清單）</Text>
+                </Text>
+              )}
             </Box>
           ),
-          help: '選「最新」的角色跟著新版本走：Claude Code 更新後，crew 查一次各系列最新是哪一版。舊版本也可以選，例如 Fable 5.1；Opus 只列最新。Codex 的清單照 codex 自己列出的。',
+          help: `選「最新」的角色跟著新版本走：Claude Code 更新後，crew 查一次各系列最新是哪一版。舊版本也可以選，例如 Fable 5.1；Opus 只列最新。${off ? '' : 'Codex 的清單照 codex 自己列出的：清單放了 6 小時以上或 Codex 換版後，下次檢查時重讀，按［重新檢查］馬上重讀；Codex 舊了，新模型要更新 Codex 後才會出現。'}`,
         })}
       </Box>
       <Box flexDirection="column" rowGap={ROW_GAP}>
-        {Row({ el, cells: MODEL_COLUMNS.map(([w, t]) => [w, t, { dimColor: true }] as [string, string, Record<string, unknown>]), head: true })}
+        {Row({ el, cells: MODEL_COLUMNS.map(([w, t]) => [w, off && t.startsWith('起點') ? '起點' : t, { dimColor: true }] as [string, string, Record<string, unknown>]), head: true })}
         {ROLE_IDS.map(r =>
           RoleModelsRow({
             el,
@@ -2206,14 +2295,14 @@ function ModelsTab({ el, snap, view, act, isDemo }: { el: Elements; snap: Snapsh
       <Box flexDirection="column" rowGap={ROW_GAP}>
         <Box flexDirection="row" columnGap={1}>
           <Button key="help-models" label="?" variant={footer ? 'primary' : 'secondary'} onPress={() => act.toggle('help-models')} />
-          <Text dimColor>系統預設、Codex 權限、各模型的用途</Text>
+          <Text dimColor>系統預設、{off ? '' : 'Codex 權限、'}各模型的用途</Text>
         </Box>
         {footer && (
           <Box flexDirection="column">
-            <Text dimColor wrap="wrap">系統預設：用你設的「先用」引擎，大腦可以提議換。每件工作從起點開始，越難或失敗兩次往上一格。自己挑選：固定用你選的模型。換了從下一件工作生效。</Text>
-            <Text dimColor wrap="wrap">Codex：Sol 寫程式和 review；Astra 最強也最貴，留給失敗過的難題；Terra 快，寫規格、文案和看畫面；Luna 最省，只適合抽取和分類。{least}在 Codex 上至少 6.1 Sol・xhigh。</Text>
+            <Text dimColor wrap="wrap">{off ? '系統預設：大腦可以提議換模型。' : '系統預設：用你設的「先用」引擎，大腦可以提議換。'}每件工作從起點開始，越難或失敗兩次往上一格。自己挑選：固定用你選的模型。換了從下一件工作生效。</Text>
+            {!off && <Text dimColor wrap="wrap">Codex：Sol 寫程式和 review；Astra 最強也最貴，留給失敗過的難題；Terra 快，寫規格、文案和看畫面；Luna 最省，只適合抽取和分類。{least}在 Codex 上至少 6.1 Sol・xhigh。</Text>}
             <Text dimColor wrap="wrap">輪替門檻依難易度時大腦可以調；你固定了，大腦就不動。門檻不會超過模型的 context。</Text>
-            <Text dimColor wrap="wrap">Codex 角色的權限和 Claude 一樣：只有全端能改檔，而且只在 crew 的工作目錄；由沙箱守住，蓋過你 Codex 設定裡的 danger-full-access。Codex 用你在這台電腦的登入，額度另外算，crew 不經手金鑰。</Text>
+            {!off && <Text dimColor wrap="wrap">Codex 角色的權限和 Claude 一樣：只有全端能改檔，而且只在 crew 的工作目錄；由沙箱守住，蓋過你 Codex 設定裡的 danger-full-access。Codex 用你在這台電腦的登入，額度另外算，crew 不經手金鑰。</Text>}
           </Box>
         )}
       </Box>
@@ -2369,6 +2458,7 @@ function Settings({ el, snap, view, act, isDemo }: { el: Elements; snap: Snapsho
           TestCommands({ el, snap, view, act }),
           SetupCommand({ el, snap, view, act }),
           AppCheck({ el, snap, view, act }),
+          StagingRow({ el, snap, view, act }),
           row(
             'agents',
             '同時做任務',
@@ -3090,6 +3180,72 @@ const ACCOUNTS_HINT =
   '測試密碼如果是 admin、password、test 這類一般用字，或和帳號同一個字，crew 分不出它和畫面上的字，只有寫成像登入的樣子（例如「密碼 admin」「admin / admin」）才會擋。建議改用含數字的測試密碼（例如在字後面加幾個數字）。'
 
 /**
+ * How the project goes up to staging, in the settings tab: what the person
+ * said, or what crew found in the repo for them to confirm once, or that the
+ * project has none. Confirmed, crew pushes each feature QA checked there.
+ */
+function StagingRow({ el, snap, view, act }: { el: Elements; snap: Snapshot; view: View; act: Actions }) {
+  const { Box, Text, Button } = el
+  const s = snap.settings?.staging
+  const set = s?.set
+  const none = set !== undefined && 'none' in set
+  const on = set !== undefined && !('none' in set) ? set : undefined
+  const f = s?.found
+  // What crew found, with the remote it would push to: the button names both.
+  const found = f?.branch !== undefined && f.remote !== undefined ? { ...f, remote: f.remote, branch: f.branch } : undefined
+  const status = none
+    ? '這個專案沒有 staging：功能在這台電腦開 app 驗收'
+    : on !== undefined
+      ? `QA 看過的功能，crew 自動 merge 進 ${on.remote}/${on.branch} 並推上去${on.url === undefined ? '' : `，到 ${on.url} 驗收`}`
+      : found !== undefined
+        ? `crew 在 repo 找到：推到 ${found.remote}/${found.branch}${found.deploy === undefined ? '' : '，推上去會跑 CI'}${found.url === undefined ? '' : `，網址 ${found.url}`}（從 ${found.where.join('、')}）。確認之後才會用`
+        : s?.looking === true
+          ? 'crew 正在 repo 裡找這個專案上 staging 的做法'
+          : s?.failed === true
+            ? 'crew 在 repo 裡找 staging 的做法時出錯了：按［找找看］再找一次，或填分支'
+            : s?.looked === true
+              ? 'crew 在 repo 裡沒有找到 staging 的做法：填分支，或選「沒有 staging」'
+              : '還沒設定：功能交給你驗收時 crew 會在 repo 裡找，也可以按［找找看］'
+  return (
+    <Box flexDirection="column" rowGap={ROW_GAP}>
+      {SettingRow({
+        el,
+        view,
+        act,
+        id: 'staging',
+        name: 'staging 驗收',
+        body: [
+          // The remote a branch typed here is pushed to, beside it: not known yet (crew still looks, or the look failed), the one
+          // the checkout tracks, which the answer to the press names.
+          Field({ el, id: 'staging-branch', label: s?.remote === undefined ? '推到 checkout 追蹤的遠端（送出後會說是哪一個）的' : `推到 ${s.remote}/`, placeholder: f?.branch ?? 'staging', value: on?.branch, submit: '用這條分支', what: 'staging 分支', onSubmit: text => act.staging(`branch ${text}`) }),
+          on !== undefined && Field({ el, id: 'staging-url', placeholder: f?.url ?? 'https://staging.example.com', value: on.url, submit: '儲存網址', what: 'staging 網址', onSubmit: text => act.staging(`url ${text}`) }),
+          set === undefined && found !== undefined && <Button key="staging-use" label="用找到的做法" variant="primary" onPress={() => act.staging(`use ${found.remote} ${found.branch}${found.url === undefined ? '' : ` ${found.url}`}`)} />,
+          !none && <Button key="staging-none" label="沒有 staging" onPress={() => act.staging('none')} />,
+          set !== undefined && <Button key="staging-off" label="清掉" onPress={() => act.staging('off')} />,
+          set === undefined && <Button key="staging-find" label="找找看" onPress={() => act.staging('find')} />,
+        ],
+        help: '確認之後，QA 看過一個功能，crew 就把這個功能自己的分支（QA 看過的那個版本）merge 進 staging 分支並推上去，卡片會寫在 staging 驗收、附上 staging 那一頁的連結。crew 只 merge 和推，不改寫 staging 的歷史；staging 要從主幹重建（reset）時只提醒你。推的時候跟 crew 其他 git 指令一樣不跑 repo 的 git hooks（pre-push 檢查不會跑），staging 的 CI 照常跑。衝突或推不上去，只有那個功能改回這台電腦驗收，卡片寫原因和可以自己跑的指令。和別的功能一起在 PRD 分支上的功能不推。',
+      })}
+      <Box paddingLeft={NAME_WIDTH + 1}>
+        {on !== undefined || none ? (
+          <Text color="success" wrap="wrap">
+            {status}
+          </Text>
+        ) : found !== undefined ? (
+          <Text color="suggestion" wrap="wrap">
+            {status}
+          </Text>
+        ) : (
+          <Text dimColor wrap="wrap">
+            {status}
+          </Text>
+        )}
+      </Box>
+    </Box>
+  )
+}
+
+/**
  * What QA checks each finished feature in the running app with, in the
  * settings tab: the start command, the stop command, the URL, the test
  * accounts file, and how the checks went. While the app is not set, the
@@ -3152,7 +3308,7 @@ function AppCheck({ el, snap, view, act }: { el: Elements; snap: Snapshot; view:
 }
 
 /** What the settings say of the test commands behind 「?」. */
-const TESTS_HELP = `每個任務通過 review、每次合併後都跑。crew 每次跑之前，從 crew 分支最新的版本找專案的測試設定（每個資料夾 package.json 的 test script、go.mod、pytest 設定，不看 node_modules、vendor），用固定的寫法組成指令；專案裡寫的其他指令（README、Makefile、CI 設定）不照抄。你設定的先占位置，crew 不會改。最多 ${MAX_TEST_COMMANDS} 條，crew 照順序一條一條跑，每條各存一個紀錄檔；任何一條說失敗就是失敗。每一條都是一條指令、不經 shell、最多 10 分鐘，在全端的工作目錄直接執行，不會每次問你。沒跑到的 test case 在測試那一關（G6）算缺口，不算通過。指令設定好就要能直接跑：需要的資料庫、環境變數由專案自己的指令或腳本準備。你設定的存在這台機器上，不在 repo 裡；只能由你在這裡設定，crew 找到的關掉或恢復也一樣。`
+const TESTS_HELP = `每個任務通過 review、每次合併後都跑。crew 每次跑之前，從 crew 分支最新的版本找專案的測試設定（每個資料夾 package.json 的 test script、go.mod、pytest 設定，不看 node_modules、vendor），用固定的寫法組成指令；專案裡寫的其他指令（README、Makefile、CI 設定）不照抄。你設定的先占位置，crew 不會改。最多 ${MAX_TEST_COMMANDS} 條，crew 照順序一條一條跑，每條各存一個紀錄檔；任何一條說失敗就是失敗。每一條都是一條指令、不經 shell、最多 10 分鐘，在全端的工作目錄直接執行，不會每次問你。沒跑到的 test case 在測試那一關（G6）算缺口，不算通過。指令設定好就要能直接跑：需要的資料庫、環境變數由專案自己的指令或腳本準備。你設定的存在這台機器上，不在 repo 裡；只能由你在這裡設定，crew 找到的關掉或恢復也一樣。crew 找到的跑不起來時（例如專案沒有宣告 pytest），大腦帶 crew 的話，大腦會從專案自己的設定（CI、交接文件）找出能跑的指令，先用 Bash 在 crew 的工作目錄試跑過、經過你的權限設定，再換上，排在你設定的後面，不用你按；大腦不會動你設定的。大腦換上的標明從哪裡找到，按［不要跑這條］就拿掉，之後跑不起來的改問你。大腦一小時內沒換好，crew 也改問你。`
 
 /** A chip as a surface shows it: the page's coloured pill, the pane's bracketed word. */
 function Chip({ el, text, tone }: { el: Elements; text: string; tone: string }) {
@@ -3185,10 +3341,10 @@ function FoundRowBox({ el, r, act }: { el: Elements; r: FoundRowView; act: Actio
           {r.cmd === '' ? `${r.dir} 的測試` : r.cmd}
         </Text>
         {Chip({ el, text: r.chip, tone: r.tone })}
-        {r.broken !== undefined && Chip({ el, text: '跑不起來', tone: 'wait' })}
+        {r.broken !== undefined && Chip({ el, text: r.unread === true ? '讀不出結果' : '跑不起來', tone: 'wait' })}
         {r.fresh === true && Chip({ el, text: '新找到', tone: 'kind' })}
         {r.tc === true && Chip({ el, text: '測試寫了 test case 編號', tone: 'kind' })}
-        {runs && <Button key={`found-off-${r.key}`} label="不要跑這條" onPress={() => act.foundTest(r.key, false)} />}
+        {(runs || r.brain === true) && <Button key={`found-off-${r.key}`} label="不要跑這條" onPress={() => act.foundTest(r.key, false)} />}
         {r.status === 'off' && <Button key={`found-on-${r.key}`} label="恢復" onPress={() => act.foundTest(r.key, true)} />}
       </Box>
       <Text dimColor wrap="wrap">
@@ -3223,15 +3379,18 @@ function TestCommands({ el, snap, view, act }: { el: Elements; snap: Snapshot; v
   const list = snap.settings?.testCommands ?? (one === undefined ? [] : [one])
   const run = snap.settings?.testRun
   const found = snap.settings?.found
-  const rows = found?.rows ?? []
+  const all = found?.rows ?? []
+  const rows = all.filter(r => r.brain !== true)
+  const mine = all.filter(r => r.brain === true)
   const crew = found?.crew ?? 0
-  const total = crew + list.length
+  const brain = found?.brain ?? 0
+  const total = crew + list.length + brain
   const single = list.length <= 1
   const userRows: (string | undefined)[] = list.length === 0 ? [undefined] : [...list]
-  const from = [crew > 0 ? `crew 找到的 ${crew} 條` : '', list.length > 0 ? `你設定的 ${list.length} 條` : ''].filter(x => x !== '').join('、')
+  const from = [crew > 0 ? `crew 找到的 ${crew} 條` : '', list.length > 0 ? `你設定的 ${list.length} 條` : '', brain > 0 ? `大腦換上的 ${brain} 條` : ''].filter(x => x !== '').join('、')
   const sum = total === 0 ? '這次不跑測試' : `這次會照順序跑 ${total} 條：${from}`
   // Nothing crew found can run, and the person set none: the tests do not run, and the flow goes on.
-  const none = found?.scanned === true && rows.every(r => r.status === 'norule' || r.status === 'bad')
+  const none = found?.scanned === true && rows.every(r => r.status === 'norule' || r.status === 'nodep' || r.status === 'bad')
   return (
     <Box flexDirection="column" rowGap={ROW_GAP}>
       {SettingRow({
@@ -3261,10 +3420,16 @@ function TestCommands({ el, snap, view, act }: { el: Elements; snap: Snapshot; v
         {none && (
           <Box flexDirection="column" rowGap={ROW_GAP} {...look(el, 'note')}>
             <Text bold wrap="wrap">
-              crew 在這個專案找不到測試指令{list.length === 0 ? '，所以不跑測試' : '，只跑你設定的'}。
+              {rows.some(r => r.status === 'nodep') ? 'crew 找到的測試都不會自動跑（原因寫在下面每一條）' : 'crew 在這個專案找不到測試指令'}
+              {list.length === 0 ? '，所以不跑測試' : '，只跑你設定的'}。
             </Text>
-            <Text wrap="wrap">找過：每個資料夾 package.json 的 test script、go.mod、pytest 設定。</Text>
-            {list.length === 0 && <Text wrap="wrap">沒有測試結果的 test case 在測試那一關（G6）算缺口，不算通過。流程照常往下走，不會問你。</Text>}
+            {!rows.some(r => r.status === 'nodep') && <Text wrap="wrap">找過：每個資料夾 package.json 的 test script、go.mod、pytest 設定。</Text>}
+            {list.length === 0 && (
+              <Text wrap="wrap">
+                沒有測試結果的 test case 在測試那一關（G6）算缺口，不算通過。
+                {rows.some(r => r.status === 'nodep') ? '大腦帶 crew 時，crew 請大腦從專案找出能跑的指令換上；不然 crew 會問你要加指令還是照現在繼續。' : '流程照常往下走，不會問你。'}
+              </Text>
+            )}
             {list.length === 0 && <Text wrap="wrap">需要的話，在下面自己加一條。</Text>}
           </Box>
         )}
@@ -3336,6 +3501,15 @@ function TestCommands({ el, snap, view, act }: { el: Elements; snap: Snapshot; v
           name: '',
           body: [Field({ el, id: 'test-command-add', placeholder: 'npm --prefix backend test', submit: '加一條', what: '測試指令', onSubmit: text => act.testCommand(`add ${text}`) })],
         })}
+      {mine.length > 0 && (
+        <Box flexDirection="column" rowGap={ROW_GAP} paddingLeft={NAME_WIDTH + 1} {...look(el, 'list under')}>
+          <Text bold>大腦換上的</Text>
+          <Text dimColor wrap="wrap">
+            crew 找到的跑不起來，大腦從專案找出這{mine.length === 1 ? '條' : '些'}、用 Bash 試跑過再換上，排在你設定的後面。按［不要跑這條］就拿掉，之後跑不起來的改問你。
+          </Text>
+          {mine.map(r => FoundRowBox({ el, r, act }))}
+        </Box>
+      )}
     </Box>
   )
 }
@@ -3361,7 +3535,7 @@ function SetupCommand({ el, snap, view, act }: { el: Elements; snap: Snapshot; v
           Field({ el, id: 'setup-command', placeholder: 'bash scripts/setup.sh', value: cmd, submit: '儲存', what: 'worktree 準備指令', onSubmit: text => act.setupCommand(text) }),
           cmd !== undefined && <Button key="setup-run" label="試跑" onPress={() => act.setupRun()} />,
         ],
-        help: `每開一個 worktree 先跑它（裝套件、放 .env.local），跑完全端才開工；合回的任務改到套件設定檔時，crew 會在自己的分支再跑一次，試跑也是，這時有 CREW_AGAIN=1，所以它要能重跑。不經過 shell，最多 10 分鐘。指令拿得到 CREW_MAIN、CREW_BASE、CREW_WORKTREE、CREW_TASK。腳本用相對路徑時跑的是新 worktree 裡那一份，全端改得到；寫 repo 外的絕對路徑，跑的就只會是你寫的版本。只能由你在這裡設定。${cmd === undefined ? '還沒設定時，每個全端開工要自己準備環境。' : ''}`,
+        help: `每開一個 worktree 先跑它（裝套件、放 .env.local），跑完全端才開工；合回的任務改到套件設定檔時，crew 會在自己的分支再跑一次，試跑、crew 的分支移到遠端最新之後也是，這時有 CREW_AGAIN=1，所以它要能重跑。不經過 shell，最多 10 分鐘。指令拿得到 CREW_MAIN、CREW_BASE、CREW_WORKTREE、CREW_TASK。腳本用相對路徑時跑的是新 worktree 裡那一份，全端改得到；寫 repo 外的絕對路徑，跑的就只會是你寫的版本。只能由你在這裡設定。${cmd === undefined ? '還沒設定時，每個全端開工要自己準備環境。' : ''}`,
       })}
       <Box flexDirection="column" paddingLeft={NAME_WIDTH + 1}>
         {(setup?.running ?? []).map(r => (
@@ -3594,6 +3768,7 @@ export function CrewPane({ el, snap, view, act, isDemo = true, watching, tabs = 
       {tab === 'board' && Board({ el, snap, view, act })}
       {tab === 'threads' && Threads({ el, snap, view, act })}
       {tab === 'log' && LogTab({ el, snap, view, act })}
+      {tab === 'brain' && BrainTab({ el, fixes: snap.fixes, view, act })}
       {tab === 'memory' && MemoryList({ el, snap, view, act })}
       {tab === 'tokens' && Tokens({ el, snap, view, act })}
       {tab === 'models' && ModelsTab({ el, snap, view, act, isDemo })}
@@ -3719,7 +3894,7 @@ const paneDoing = (snap: Snapshot): string => {
  * A crew older than its files on disk says so (`behind`): how to take the new
  * one is on the page, as the pane writes no command to type.
  */
-export function MinimalPane({ el, snap, web, behind = false, waits, restart, go, copy, closeApp = () => {} }: { el: Elements; snap: Snapshot; web: WebStatus; behind?: boolean; waits: readonly PaneWait[]; restart: () => void; go: (word: string) => void; copy: (text: string, surface?: string) => void; closeApp?: () => void }) {
+export function MinimalPane({ el, snap, web, behind = false, waits, restart, go, copy, closeApp = () => {} }: { el: Elements; snap: Snapshot; web: WebStatus; behind?: boolean; waits: readonly PaneWait[]; restart: () => void; go: (word: string, surface?: string) => void; copy: (text: string, surface?: string) => void; closeApp?: () => void }) {
   const { Box, Text, Button } = el
   const status = statusWords(snap)
   const total = Math.max(waitingAll(snap), waits.length)
@@ -3740,26 +3915,26 @@ export function MinimalPane({ el, snap, web, behind = false, waits, restart, go,
   const windows = snap.guard?.windows ?? []
   return (
     <Box flexDirection="column" rowGap={ROW_GAP}>
-      <Button key="go-home" plain onPress={() => go('overview')}>
+      <Button key="go-home" plain onPress={(p?: { surface?: string }) => go('overview', p?.surface)}>
         <Text bold>{title}</Text> {chip === undefined ? '' : <Text color={chip === '暫停中' ? 'warning' : chip === '還沒開始' ? 'subtle' : 'suggestion'}>［{chip}］</Text>} {doing === '' ? '' : <Text dimColor>{doing}</Text>}
       </Button>
       {snap.guard?.hold !== undefined && (
-        <Button key="go-hold" plain onPress={() => go('tokens')}>
+        <Button key="go-hold" plain onPress={(p?: { surface?: string }) => go('tokens', p?.surface)}>
           <Text color="warning">{status.text} ↗</Text>
         </Button>
       )}
       {snap.boardProblem !== undefined && (
-        <Button key="go-board-problem" plain onPress={() => go('overview')}>
+        <Button key="go-board-problem" plain onPress={(p?: { surface?: string }) => go('overview', p?.surface)}>
           <Text color="warning">⚠ 看板讀不到：{cut(snap.boardProblem.text, 80)} ↗</Text>
         </Button>
       )}
       {snap.twin !== undefined && (
-        <Button key="go-twin" plain onPress={() => go('overview')}>
+        <Button key="go-twin" plain onPress={(p?: { surface?: string }) => go('overview', p?.surface)}>
           <Text color="warning">{snap.twin === '另一個 Claude Code session' ? '⚠ 另一個 session 也開著 crew' : '⚠ 另一份 crew 也在做這個 repo'} ↗</Text>
         </Button>
       )}
       {behind && (
-        <Button key="go-behind" plain onPress={() => go('overview')}>
+        <Button key="go-behind" plain onPress={(p?: { surface?: string }) => go('overview', p?.surface)}>
           <Text color="warning">crew 有新版本還沒換上・換的方法在網頁上 ↗</Text>
         </Button>
       )}
@@ -3780,25 +3955,25 @@ export function MinimalPane({ el, snap, web, behind = false, waits, restart, go,
         </Box>
       )}
       {snap.prd === null && !draft && (
-        <Button key="go-start" plain onPress={() => go('overview')}>
+        <Button key="go-start" plain onPress={(p?: { surface?: string }) => go('overview', p?.surface)}>
           <Text color="suggestion">{waitsForWord(snap) ? status.text : '還沒有 PRD。在網頁上開始第一份 ↗'}</Text>
         </Button>
       )}
       {total > 0 ? (
         <Box flexDirection="column" rowGap={LIST_GAP}>
-          <Button key="go-decide" plain onPress={() => go('decide')}>
+          <Button key="go-decide" plain onPress={(p?: { surface?: string }) => go('decide', p?.surface)}>
             <Text color="warning" bold>
               {total} 件事等你決定 ↗
             </Text>
           </Button>
           {waits.slice(0, PANE_WAITS).map(w => (
-            <Button key={`go-wait-${w.id}`} plain onPress={() => go(w.go)}>
+            <Button key={`go-wait-${w.id}`} plain onPress={(p?: { surface?: string }) => go(w.go, p?.surface)}>
               {'  '}
               {w.label} <Text dimColor>{w.sub}</Text>
             </Button>
           ))}
           {total > Math.min(waits.length, PANE_WAITS) && (
-            <Button key="go-wait-more" plain dimColor onPress={() => go('decide')}>
+            <Button key="go-wait-more" plain dimColor onPress={(p?: { surface?: string }) => go('decide', p?.surface)}>
               {'  '}還有 {total - Math.min(waits.length, PANE_WAITS)} 件
             </Button>
           )}
@@ -3810,7 +3985,7 @@ export function MinimalPane({ el, snap, web, behind = false, waits, restart, go,
       {(snap.alignment !== undefined || snap.resident !== undefined || windows.length > 0) && (
         <Box flexDirection="column" rowGap={LIST_GAP}>
           {snap.alignment !== undefined && (
-            <Button key="go-align" plain onPress={() => go('progress')}>
+            <Button key="go-align" plain onPress={(p?: { surface?: string }) => go('progress', p?.surface)}>
               <Text color={aligned(snap.alignment) ? 'success' : 'warning'}>
                 對準 PRD {snap.alignment.covered}/{snap.alignment.total} {aligned(snap.alignment) ? '✓' : '⚠'}
               </Text>{' '}
@@ -3820,7 +3995,7 @@ export function MinimalPane({ el, snap, web, behind = false, waits, restart, go,
             </Button>
           )}
           {(snap.resident !== undefined || windows.length > 0) && (
-            <Button key="go-pulse" plain onPress={() => go('tokens')}>
+            <Button key="go-pulse" plain onPress={(p?: { surface?: string }) => go('tokens', p?.surface)}>
               {snap.resident === undefined ? (
                 ''
               ) : snap.resident.found === undefined ? (
@@ -3843,7 +4018,7 @@ export function MinimalPane({ el, snap, web, behind = false, waits, restart, go,
       )}
       {p !== null && (
         <Box flexDirection="column" rowGap={LIST_GAP}>
-          <Button key="go-progress" plain onPress={() => go('progress')}>
+          <Button key="go-progress" plain onPress={(p?: { surface?: string }) => go('progress', p?.surface)}>
             <Text bold>整體進度 {pct}%</Text> <Text color="success">{bar(pct, 10)}</Text> <Text dimColor>{p.done}/{p.total} 項</Text>
           </Button>
           <Box flexDirection="row" flexWrap="wrap" rowGap={LIST_GAP} columnGap={1}>
@@ -3852,17 +4027,17 @@ export function MinimalPane({ el, snap, web, behind = false, waits, restart, go,
               // The test results are the test gate's: its gaps, opened on the overview.
               const results = st.label === '測試結果'
               return (
-                <Button key={results ? 'go-results' : `go-stage-${i}`} dimColor={st.state === 'pending'} onPress={() => go(results ? 'overview~gate~G6' : `progress~stage~${i}`)}>
+                <Button key={results ? 'go-results' : `go-stage-${i}`} dimColor={st.state === 'pending'} onPress={(p?: { surface?: string }) => go(results ? 'overview~gate~G6' : `progress~stage~${i}`, p?.surface)}>
                   <Text color={STAGE_COLORS[st.state]}>{label}</Text>
                 </Button>
               )
             })}
           </Box>
-          <Button key="go-today" plain onPress={() => go('log')}>
+          <Button key="go-today" plain onPress={(p?: { surface?: string }) => go('log', p?.surface)}>
             目前在：{p.stages.filter(st => st.state === 'active').map(st => st.label).join('、') || '—'} · 今天完成 {p.daily.at(-1)?.done ?? 0} 項 <Text dimColor>（昨天 {p.daily.at(-2)?.done ?? 0} 項）</Text>
           </Button>
           {latest !== undefined && (
-            <Button key="go-recent" plain onPress={() => go(`item~${latest.id}`)}>
+            <Button key="go-recent" plain onPress={(p?: { surface?: string }) => go(`item~${latest.id}`, p?.surface)}>
               最近完成{' '}
               <Text dimColor>
                 {latest.id} {cut(latest.title, 30)}（{ROLE_NAMES[latest.role]}，{latest.age}）
@@ -3880,7 +4055,7 @@ export function MinimalPane({ el, snap, web, behind = false, waits, restart, go,
             <Box flexDirection="column" rowGap={LIST_GAP}>
               {busy.slice(0, PANE_ROLES).map(r => (
                 <Box key={`role-${keyOf(r)}`} flexDirection="row" flexWrap="wrap" rowGap={LIST_GAP} columnGap={1}>
-                  <Button key={`go-role-${keyOf(r)}`} plain onPress={() => go(roleWord(r))}>
+                  <Button key={`go-role-${keyOf(r)}`} plain onPress={(p?: { surface?: string }) => go(roleWord(r), p?.surface)}>
                     <Text color={r.held === 'paused' ? 'warning' : STATE_COLORS[r.state]}>●</Text> {rowName(r)}{' '}
                     <Text dimColor>
                       {r.held === 'paused' ? '暫停' : ROLE_STATE_NAMES[r.state]} · {cut(r.held === 'finishing' ? `${r.doing}（這一輪做完就停）` : r.doing, 40)}
@@ -3888,11 +4063,11 @@ export function MinimalPane({ el, snap, web, behind = false, waits, restart, go,
                       {r.slot === undefined ? ` · 今日 ${tokens(r.today)}` : ''}
                     </Text>
                   </Button>
-                  {r.run !== undefined && <Button key={`go-run-${keyOf(r)}`} label="看執行過程" onPress={() => go(goWord(['run', r.id, ...(r.run?.item === undefined ? [] : [r.run.item])], 'overview'))} />}
+                  {r.run !== undefined && <Button key={`go-run-${keyOf(r)}`} label="看執行過程" onPress={(p?: { surface?: string }) => go(goWord(['run', r.id, ...(r.run?.item === undefined ? [] : [r.run.item])], 'overview'), p?.surface)} />}
                 </Box>
               ))}
               {busy.length > PANE_ROLES && (
-                <Button key="go-role-more" plain dimColor onPress={() => go('overview')}>
+                <Button key="go-role-more" plain dimColor onPress={(p?: { surface?: string }) => go('overview', p?.surface)}>
                   還有 {busy.length - PANE_ROLES} 個角色在做事
                 </Button>
               )}
@@ -3900,7 +4075,7 @@ export function MinimalPane({ el, snap, web, behind = false, waits, restart, go,
                 <Box flexDirection="row" flexWrap="wrap" rowGap={LIST_GAP} columnGap={1}>
                   <Text dimColor>閒著</Text>
                   {idle.map(r => (
-                    <Button key={`go-idle-${keyOf(r)}`} label={rowName(r)} dimColor onPress={() => go(roleWord(r))} />
+                    <Button key={`go-idle-${keyOf(r)}`} label={rowName(r)} dimColor onPress={(p?: { surface?: string }) => go(roleWord(r), p?.surface)} />
                   ))}
                 </Box>
               )}
@@ -3918,14 +4093,14 @@ export function MinimalPane({ el, snap, web, behind = false, waits, restart, go,
           <Text dimColor>關卡</Text>
           <Box flexDirection="row" flexWrap="wrap" rowGap={LIST_GAP} columnGap={1}>
             {passed.length > 0 && (
-              <Button key="go-gates" onPress={() => go(goWord(['overview', 'gates', (passed[0] as Gate).id], 'overview'))}>
+              <Button key="go-gates" onPress={(p?: { surface?: string }) => go(goWord(['overview', 'gates', (passed[0] as Gate).id], 'overview'), p?.surface)}>
                 <Text color="success">{passedGates(snap.gates)}</Text>
               </Button>
             )}
             {snap.gates
               .filter(g => g.state !== 'pass')
               .map(g => (
-                <Button key={`go-gate-${g.id}`} dimColor={g.state === 'pending'} onPress={() => go(goWord(['overview', 'gate', g.id], 'overview'))}>
+                <Button key={`go-gate-${g.id}`} dimColor={g.state === 'pending'} onPress={(p?: { surface?: string }) => go(goWord(['overview', 'gate', g.id], 'overview'), p?.surface)}>
                   <Text color={GATE_TEXT(g)[1]}>{GATE_TEXT(g)[0]}</Text>
                 </Button>
               ))}
@@ -3933,14 +4108,14 @@ export function MinimalPane({ el, snap, web, behind = false, waits, restart, go,
         </Box>
       )}
       {alert !== undefined && (
-        <Button key="go-alert" plain onPress={() => go('tokens~alerts')}>
+        <Button key="go-alert" plain onPress={(p?: { surface?: string }) => go('tokens~alerts', p?.surface)}>
           <Text color="warning">⚠ 提醒已送大腦：{cut(alert.text, 60)}</Text>
           {snap.alerts.length > 1 ? <Text dimColor>（共 {snap.alerts.length} 則）</Text> : ''}
         </Button>
       )}
       <Box flexDirection="row" flexWrap="wrap" rowGap={LIST_GAP} columnGap={1}>
         {TABS.filter(([id]) => id !== 'overview' && id !== 'progress').map(([id, label]) => (
-          <Button key={`go-tab-${id}`} label={label} onPress={() => go(id)} />
+          <Button key={`go-tab-${id}`} label={label} onPress={(p?: { surface?: string }) => go(id, p?.surface)} />
         ))}
       </Box>
       <Box flexDirection="column" rowGap={ROW_GAP}>
@@ -3953,7 +4128,7 @@ export function MinimalPane({ el, snap, web, behind = false, waits, restart, go,
         {web.state === 'up' && (
           <Box flexDirection="row" flexWrap="wrap" rowGap={ROW_GAP} columnGap={1} paddingLeft={2}>
             {/* A button, not a link: the desktop app opens only https links. It goes to the overview as every press here does: every crew tab open on this Mac is moved there, else one opens. */}
-            <Button key="web-page-open" label="開啟 ↗" variant="primary" onPress={() => go('overview')} />
+            <Button key="web-page-open" label="開啟 ↗" variant="primary" onPress={(p?: { surface?: string }) => go('overview', p?.surface)} />
             <Button key="web-copy-local" label="複製" onPress={(press: { surface?: string } | undefined) => copy(web.open, press?.surface)} />
           </Box>
         )}
@@ -3992,7 +4167,7 @@ export function DecideTab({ el, snap, view, act, embedded = false }: { el: Eleme
   // The brain's own questions are on the decide page too, all but its proposals on usage: answered there, not twice.
   const decisions = embedded ? snap.decisions.filter(d => d.kind !== 'review' && !(d.from === 'brain' && d.kind !== 'proposal')) : snap.decisions
   const waiting = embedded ? decisions.reduce((n, d) => n + (d.count ?? 1), 0) : waitingCount(snap)
-  const accepts = !embedded && snap.accepts !== undefined && snap.accepts.rows.length > 0
+  const accepts = !embedded && hasAccepts(snap)
   const asks = snap.modelAsks !== undefined && snap.modelAsks.length > 0
   const draft = !embedded && snap.takeover?.on === true && snap.takeover.draft !== undefined
   const nothing = !embedded && waiting === 0 && !accepts && !asks && !draft && snap.start?.resumable === undefined && snap.carry === undefined
@@ -4110,6 +4285,8 @@ export function WebMain({ el, snap, view, act, isDemo, tab, embedded = false }: 
                     ? Threads({ el, snap, view, act })
                     : tab === 'log'
                       ? LogTab({ el, snap, view, act })
+                      : tab === 'brain'
+                        ? BrainTab({ el, fixes: snap.fixes, view, act })
                       : tab === 'memory'
                         ? MemoryList({ el, snap, view, act })
                         : tab === 'tokens'

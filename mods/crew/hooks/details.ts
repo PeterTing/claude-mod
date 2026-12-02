@@ -5,8 +5,9 @@
  */
 
 import type { CrewLive } from '../types'
-import { approvedNow, checkOf, criteriaOf, decisionOf, designsOf, g6PassedNow, liveTasksOf, METHOD_LABEL, methodOf, openProposalOf, resultOf, reviewOf, tasksOf, tipOf } from './board'
+import { approvedNow, checkOf, criteriaOf, decisionOf, designsOf, EARLIER_WAITS, g6PassedNow, METHOD_LABEL, methodOf, openProposalOf, prdTasksOf, resultOf, reviewOf, tasksOf, tipOf } from './board'
 import type { Design, PrdItem, Task, TestCase, Tracker } from './board'
+import { earlierDesigns } from './designs'
 import { factsOf, reviewGap, reviewNote, runGap, stampOf, talkedOn } from './live'
 import type { ItemFacts } from './live'
 import { ITEM_STATUS_NAMES } from './model'
@@ -195,7 +196,7 @@ export const itemPageOf = ({ board, live, snap, requirements, handedOut = [], ke
       sections: [
         { title: d.kind === 'screen' ? '畫面的規格' : '為什麼沒有畫面', text: d.body },
         ...named(d.body),
-        ...(mockup === undefined ? [] : [{ title: '可以點的畫面', lines: [`第 ${mockup.version} 版，在待你決定頁上看${live.review?.url === undefined ? '。現在沒有開著的待你決定頁，要看的話請大腦重新發佈' : ''}`] }]),
+        ...(mockup === undefined ? [] : [{ title: '可以點的畫面', lines: [board !== null && earlierDesigns(board).has(d.id) ? `第 ${mockup.version} 版，${EARLIER_WAITS}，不在這次的待你決定頁上` : `第 ${mockup.version} 版，在待你決定頁上看${live.review?.url === undefined ? '。現在沒有開著的待你決定頁，要看的話請大腦重新發佈' : ''}`] }]),
       ],
       runs: lastRun('uiux'),
     }
@@ -205,7 +206,8 @@ export const itemPageOf = ({ board, live, snap, requirements, handedOut = [], ke
     const commits = x.crew_commits ?? []
     const review = reviewOf(x)
     const reviewed = review !== undefined || (live.flow.stage === 'reviewing' && live.flow.reviewing?.task === x.id)
-    const saidNow = reviewNote(x, live.flow)
+    // The board's line for the review, without the notes: they are said once, whole, in the line for the tech lead's words.
+    const saidNow = reviewNote(x, live.flow)?.replace(/^(review 要修改)：[\s\S]*$/, '$1')
     // What crew told the roles on this task: its messages, the work that started a role, and that work where the log has no word of it yet.
     const told = [
       ...(live.threads[x.id] ?? []).filter(m => m.kind === 'route' && m.from === 'crew').map(m => ({ t: m.t, to: m.to as unknown, slot: m.slot, text: m.text })),
@@ -234,8 +236,7 @@ export const itemPageOf = ({ board, live, snap, requirements, handedOut = [], ke
                 `commit ${commits.map(c => c.slice(0, 7)).join('、')}（最新的在前面）`,
                 ...(saidNow === undefined ? [] : [saidNow]),
                 ...(review === undefined ? [] : [`Tech lead 上次看的是 commit ${review.sha.slice(0, 7)}${review.sha === tipOf(x) ? '，就是最新的' : '，之後又有新的 commit'}`]),
-                // Changes asked for are in the line above; an approval's or an old review's words are here.
-                ...(review?.notes === undefined || saidNow?.includes(review.notes) === true ? [] : [`Tech lead 的意見：${review.notes}`]),
+                ...(review?.notes === undefined || review.notes === '' ? [] : [`Tech lead 的意見：${review.notes}`]),
               ],
         },
         ...(given.length === 0 ? [] : [{ title: 'crew 交代的內容', lines: given }]),
@@ -333,7 +334,7 @@ export const itemPageOf = ({ board, live, snap, requirements, handedOut = [], ke
         { title: `任務 ${count('tasks')}`.trim(), hint: '已經有任務的驗收條件', links: links(criteria, a => (planned.has(a) ? '有任務' : '還沒有任務')), empty: '還沒有驗收條件' },
         { title: `實作 ${count('code')}`.trim(), hint: '已經 commit 的任務', links: serving.flatMap(x => link(x.id, (x.crew_commits ?? []).length > 0 ? `commit ${(x.crew_commits ?? [])[0]?.slice(0, 7) ?? ''}` : '還沒有 commit') ?? []), empty: '還沒有任務' },
         { title: `Review ${count('review')}`.trim(), hint: '最新 commit 被 Tech lead 核准的任務', links: serving.flatMap(x => link(x.id, approvedNow(x) ? 'review 通過' : reviewGap(x, live.flow)) ?? []), empty: '還沒有任務' },
-        { title: `測試結果 ${count('runs')}`.trim(), hint: '最新一次跑測試通過的測試案例', lines: board !== null && liveTasksOf(board).some(x => !approvedNow(x)) ? ['看板上全部任務 review 過才會跑測試'] : [], links: cases.flatMap(c => link(c.id, caseResult(c)) ?? []), empty: '還沒有測試案例' },
+        { title: `測試結果 ${count('runs')}`.trim(), hint: '最新一次跑測試通過的測試案例', lines: board !== null && prdTasksOf(board).some(x => !approvedNow(x)) ? ['這份 PRD 的任務全部 review 過才會跑測試'] : [], links: cases.flatMap(c => link(c.id, caseResult(c)) ?? []), empty: '還沒有測試案例' },
       ],
     }
   }

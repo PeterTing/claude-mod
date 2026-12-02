@@ -13,6 +13,7 @@ import {
   tokensOf,
 } from './memory'
 import type { MemoryEntry } from './memory'
+import { resultsOf } from './runs'
 
 const entry = (over: Partial<MemoryEntry> & Pick<MemoryEntry, 'id' | 'text'>): MemoryEntry => ({
   type: 'MEM',
@@ -119,6 +120,300 @@ describe('redact', () => {
     expect(redact('-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----')).toBe('[已遮罩]')
     expect(redact('前 -----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\nabc')).toBe('前 [已遮罩]')
     expect(redact('token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc')).toBe('token [已遮罩]')
+  })
+
+  test('a begin line with no key after it (a test’s id naming one) masks no more than itself: the output after it stays', () => {
+    const out = [
+      'tests/test_ai_prompts.py::TestProblems::test_a_bare_value_in_a_well_known_key_format_is_refused[-----BEGIN PRIVATE KEY-----] PASSED [ 40%]',
+      'tests/test_ai_prompts.py::TestProblems::test_a_bare_value_in_a_well_known_key_format_is_refused[-----BEGIN RSA PRIVATE KEY-----] FAILED [ 60%]',
+      'tests/test_ai_prompts.py::TestProblems::test_after_the_keys PASSED [ 80%]',
+      'FAILED tests/test_ai_prompts.py::TestProblems::test_a_bare_value_in_a_well_known_key_format_is_refused[-----BEGIN RSA PRIVATE KEY-----]',
+      '========================= 1 failed, 4 passed in 2.31s =========================',
+    ].join('\n')
+    const got = redact(out)
+    expect(got.split('\n')).toHaveLength(5)
+    expect(got).toContain('test_after_the_keys PASSED [ 80%]')
+    expect(got).toContain('] FAILED [ 60%]')
+    expect(got).toContain('1 failed, 4 passed in 2.31s')
+    expect(got).not.toContain('BEGIN PRIVATE KEY')
+    // On its own line, the lines after it are not a key's body either.
+    const own = redact('-----BEGIN PRIVATE KEY-----\ntests/test_x.py::test_y PASSED\n===== 1 passed in 0.1s =====')
+    expect(own).toBe('[已遮罩]\ntests/test_x.py::test_y PASSED\n===== 1 passed in 0.1s =====')
+    // Its end line far after it, with output between that is no key's body: the output stays.
+    const far = redact(`[-----BEGIN PRIVATE KEY-----] PASSED [ 10%]\n${'tests/a.py::t PASSED [ 50%]\n'.repeat(3)}[-----END PRIVATE KEY-----] PASSED`)
+    expect(far.split('tests/a.py::t PASSED [ 50%]')).toHaveLength(4)
+  })
+
+  test('a key is masked however its lines are written around it: joined in code, quoted, prefixed in a log, cut short, past 12000 characters', () => {
+    const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    let seed = 7
+    const line = (n = 64): string => Array.from({ length: n }, () => B64[Math.floor(((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x80000000) * 64)]).join('')
+    const lines = Array.from({ length: 12 }, () => line())
+    const B = '-----BEGIN PRIVATE KEY-----'
+    const E = '-----END PRIVATE KEY-----'
+    // A key's last line is short: within an end line's block it is masked too, whatever comes before it on the line.
+    const TAIL = 'Zq3xQ9wK=='
+    const kept = (out: string, of: string[] = lines): string[] => [...of.filter(l => out.includes(l.slice(8, 32))), ...(out.includes(TAIL) ? [TAIL] : [])]
+    const shapes: Record<string, string> = {
+      js: [`const KEY = '${B}\\n' +`, ...lines.map(l => `  '${l}\\n' +`), `  '${TAIL}\\n' +`, `  '${E}\\n'`].join('\n'),
+      jsCut: [`const KEY = '${B}\\n' +`, ...lines.slice(0, 6).map(l => `  '${l}\\n' +`)].join('\n'),
+      python: ['KEY = (', `    "${B}\\n"`, ...lines.map(l => `    "${l}\\n"`), `    "${E}\\n"`, ')'].join('\n'),
+      quote: [`> ${B}`, ...lines.map(l => `> ${l}`), `> ${TAIL}`, `> ${E}`].join('\n'),
+      log: [`[2026-11-27 10:00:00] ${B}`, ...lines.map(l => `[2026-11-27 10:00:00] ${l}`), `[2026-11-27 10:00:00] ${TAIL}`, `[2026-11-27 10:00:00] ${E}`].join('\n'),
+      compose: [`api-1  | ${B}`, ...lines.map(l => `api-1  | ${l}`), `api-1  | ${E}`].join('\n'),
+      html: `<pre>${B}<br>${lines.join('<br>')}<br>${E}</pre>`,
+      cutStamped: [`2026-11-27T10:00:00Z ${B}`, ...lines.slice(0, 6).map(l => `2026-11-27T10:00:00Z ${l}`)].join('\n'),
+      cutPytest: [`E       AssertionError: '${B}\\n'`, ...lines.slice(0, 6).map(l => `E         '${l}\\n'`)].join('\n'),
+      cutCr: [B, ...lines.slice(0, 6)].join('\r'),
+      cutBlanks: [B, '', '', ...lines.slice(0, 6)].join('\n'),
+      cutComment: [B.replace('PRIVATE', 'ENCRYPTED PRIVATE'), 'Comment: "a test key"', '', ...lines.slice(0, 6)].join('\n'),
+    }
+    for (const [name, text] of Object.entries(shapes)) expect([name, kept(redact(text))]).toEqual([name, []])
+    // Past 12000 characters, its end line too far to look for: every line is masked still.
+    const long = Array.from({ length: 220 }, () => line())
+    expect(kept(redact([B, ...long, E].join('\n')), long)).toEqual([])
+    expect(kept(redact(JSON.stringify({ k: [B, ...long, E].join('\n') })), long)).toEqual([])
+    // Lines parted by a carriage return alone, its short last line too.
+    expect(redact([B, ...lines.slice(0, 3), 'Zq3x'].join('\r'))).toBe('[已遮罩]')
+    // A word after a lone begin line is no key's first line.
+    expect(redact(`${B}\nsomeverylongidentifiername\nmore`)).toBe(`[已遮罩]\nsomeverylongidentifiername\nmore`)
+    // What follows a key cut short stays, on a line of its own as it was (output is read line by line).
+    expect(redact(`${B}\n${lines.slice(0, 3).join('\n')}\n${lines[3]?.slice(0, 30)} (truncated)`)).toBe('[已遮罩]\n (truncated)')
+    expect(redact(`${B}\n${lines.slice(0, 3).join('\n')}\nthe output goes on`)).toBe('[已遮罩]\nthe output goes on')
+    // Its own end line past 12000 characters goes with it.
+    expect(redact([B, ...long, E].join('\n'))).toBe('[已遮罩]')
+    expect(redact(JSON.stringify({ k: [B, ...long, E].join('\n') }))).toBe('{"k":"[已遮罩]"}')
+  })
+
+  test('a key with no end line is masked though a prefix starts each line, or other lines come between its own', () => {
+    const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    let seed = 11
+    const line = (n = 64): string => Array.from({ length: n }, () => B64[Math.floor(((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x80000000) * 64)]).join('')
+    const lines = Array.from({ length: 12 }, () => line())
+    const last = line(20)
+    const B = '-----BEGIN RSA PRIVATE KEY-----'
+    const kept = (out: string): string[] => [...lines.filter(l => out.includes(l.slice(8, 32))), ...(out.includes(last.slice(4, 16)) ? [last] : [])]
+    // How each line is written: the begin line's prefix, and the prefix of the lines after it.
+    const prefixes: Record<string, [(s: string) => string, (s: string) => string]> = {
+      quote: [s => `> ${s}`, s => `> ${s}`],
+      iso: [s => `2026-11-27T10:00:00.123Z ${s}`, s => `2026-11-27T10:00:00.123Z ${s}`],
+      stamp: [s => `[2026-11-27 10:00:00] ${s}`, s => `[2026-11-27 10:00:00] ${s}`],
+      compose: [s => `api-1  | ${s}`, s => `api-1  | ${s}`],
+      pytest: [s => `E       ${s}`, s => `E       ${s}`],
+      js: [s => `const KEY = '${s}\\n' +`, s => `  '${s}\\n' +`],
+      python: [s => `KEY = ("${s}\\n"`, s => `       "${s}\\n"`],
+      java: [s => `String k = "${s}\\n"`, s => `    + "${s}\\n"`],
+      jest: [s => `  17 | const k = '${s}\\n' +`, s => `  18 |   '${s}\\n' +`],
+    }
+    for (const [name, [begin, rest]] of Object.entries(prefixes)) {
+      // An encrypted key's headers and blank line, then its lines; and a key whose last line is cut short.
+      const encrypted = [begin(B), rest('Proc-Type: 4,ENCRYPTED'), rest('DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF'), rest(''), ...lines.slice(0, 8).map(rest)].join('\n')
+      expect([name, kept(redact(encrypted))]).toEqual([name, []])
+      expect([name, kept(redact([begin(B), ...lines.slice(0, 4).map(rest), rest(last)].join('\n')))]).toEqual([name, []])
+      // A blank line right after the begin line, its prefix alone on it (a code frame's line number is no prefix of the begin line's shape).
+      if (name !== 'jest') expect([name, kept(redact([begin(B), rest(''), ...lines.slice(0, 4).map(rest)].join('\n')))]).toEqual([name, []])
+    }
+    // An encrypted key's headers parted by blank lines: each header starts the count of blank lines again.
+    expect(kept(redact([B, '', '', 'Proc-Type: 4,ENCRYPTED', '', 'DEK-Info: AES-128-CBC,0123456789ABCDEF', '', ...lines.slice(0, 4)].join('\n')))).toEqual([])
+    // Other output between its lines: a line of another program's log, a diff's hunk, a comment in code, a few blank lines.
+    for (const between of ['[2026-11-27 10:00:01] INFO worker 2 started', '@@ -10,4 +10,4 @@', '// the second half', '\n\n', '\n\n\n']) {
+      expect([between, kept(redact([B, ...lines.slice(0, 6), between, ...lines.slice(6)].join('\n')))]).toEqual([between, []])
+    }
+    // What is no key stays: output after a key cut short, and a line between two keys.
+    expect(redact([B, ...lines.slice(0, 3), 'INFO done', 'PASSED', 'all good here'].join('\n'))).toBe('[已遮罩]\nINFO done\nPASSED\nall good here')
+    expect(redact([B, ...lines.slice(0, 3), B, ...lines.slice(3, 6), '-----END RSA PRIVATE KEY-----', 'PASSED'].join('\n'))).toBe('[已遮罩]\nPASSED')
+    expect(redact([B, ...lines.slice(0, 3), 'a log line', B, ...lines.slice(3, 6), '-----END RSA PRIVATE KEY-----'].join('\n'))).toBe('[已遮罩]\na log line\n[已遮罩]')
+    // Several lines of other output between its lines, once a key is sure: two programs' logs, another service of compose.
+    expect(kept(redact([B, ...lines.slice(0, 4), '[w2] GET /health 200', '[w3] GET /health 200', '[w4] GET /health 200', ...lines.slice(4)].join('\n')))).toEqual([])
+    const compose = [`api-1  | ${B}`, ...lines.slice(0, 3).map(l => `api-1  | ${l}`), 'db-1   | LOG:  checkpoint starting', 'db-1   | LOG:  checkpoint complete', ...lines.slice(3).map(l => `api-1  | ${l}`)]
+    expect(kept(redact(compose.join('\n')))).toEqual([])
+    // A certificate after a key cut short is public: it stays.
+    const cert = [lines[10] ?? '', lines[11] ?? '']
+    expect(redact([B, ...lines.slice(0, 3), '-----BEGIN CERTIFICATE-----', ...cert, '-----END CERTIFICATE-----'].join('\n'))).toBe(`[已遮罩]\n-----BEGIN CERTIFICATE-----\n${cert.join('\n')}\n-----END CERTIFICATE-----`)
+  })
+
+  test('around a lone begin line, ordinary output stays and test results read the same: headers named in tests, lists, code, stack lines', () => {
+    const B = '-----BEGIN PRIVATE KEY-----'
+    const E = '-----END PRIVATE KEY-----'
+    const only = (text: string): string => text.replace(B, '[已遮罩]')
+    const ids = Array.from({ length: 20 }, (_, i) => `TC-${String(i + 1).padStart(3, '0')}`)
+    const same = (out: string): void => expect(Object.fromEntries(resultsOf(redact(out), ids, 'TC-'))).toEqual(Object.fromEntries(resultsOf(out, ids, 'TC-')))
+    // A project that tests its own PEM reader: ids and names hold an encrypted key's headers, a failure among them.
+    const pytest = [
+      `tests/test_pem.py::test_tc_011_begin[${B}] PASSED [ 20%]`,
+      'tests/test_pem.py::test_tc_012_header[Proc-Type: 4,ENCRYPTED] FAILED [ 40%]',
+      'tests/test_pem.py::test_tc_013_header[DEK-Info: AES-128-CBC,00FF] PASSED [ 60%]',
+      'tests/test_pem.py::test_tc_014_comment[Comment: none] FAILED [ 80%]',
+      `tests/test_pem.py::test_tc_015_end[${E}] PASSED [100%]`,
+    ].join('\n')
+    // An end line alone is no secret: it stays as it is.
+    expect(redact(pytest)).toBe(only(pytest))
+    same(pytest)
+    const gradle = [`PemTest > TC-011 reads ${B} PASSED`, 'PemTest > TC-012 reads the Proc-Type: header FAILED', 'PemTest > TC-013 keeps a Comment: line PASSED', 'PemTest > TC-014 reads a plain block PASSED'].join('\n')
+    expect(redact(gradle)).toBe(only(gradle))
+    same(gradle)
+    // Notes in Chinese, code, and a stack after blank lines: nothing past the begin line is a key's.
+    for (const text of [
+      [`1. \`${B}\` 那一行要先檢查`, '2. 加測試', '3. 改名', '4. src/main/java/com/Example/PemReader.java 也要改'].join('\n'),
+      [`${B} 後面沒有 END 時會吃掉後面整段。`, '建議改成一行一行看。', '也要補測試。', '相關檔案：', 'src/hooks/PemMask/maskKeys.ts'].join('\n'),
+      [`if (s.startsWith('${B}')) {`, '  return x', '}', 'parsePrivateKeyHeaderLine2', 'Done'].join('\n'),
+      [`PemTest > reads ${B} PASSED`, '', '', '', '    at com/Example/security/PemReader.read(PemReader.java:40)', 'BUILD SUCCESSFUL in 4s'].join('\n'),
+      [`${B} 後面那一行，`, '這裡的 Comment: 欄位要保留，不要當成金鑰。', '其他照舊。'].join('\n'),
+      [`${B} 註記`, '建議改成一行一行看。', 'src/hooks/PemMask/maskKeys.ts'].join('\n'),
+    ]) expect(redact(text)).toBe(only(text))
+  })
+
+  test('past a key with no end line, a test’s result stays on its own line and reads the same, and the output after the key stays', () => {
+    const B = '-----BEGIN PRIVATE KEY-----'
+    const E = '-----END PRIVATE KEY-----'
+    // Fake base64, as a test that prints a key fixture would.
+    const k = ['MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7fakeTESTonly', 'xYz0123456789+/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLfakeTEST01']
+    const ids = ['TC-016', 'TC-017', 'TC-021', 'TC-022', 'TC-023', 'TC-031', 'TC-032']
+    const results = (text: string): Record<string, string> => Object.fromEntries(resultsOf(text, ids, 'TC-'))
+    // pytest -v -s: a test prints a key and fails, the next one passes. The failure is never read as the next line's pass.
+    for (const run of [
+      [`tests/test_pem.py::test_tc_021_no_end ${B}`, ...k, 'FAILED', 'tests/test_pem.py::test_tc_022_plain PASSED', 'tests/test_pem.py::test_tc_023_other PASSED'],
+      [`test_pem.py::test_tc_021_no_end ${B}`, ...k, 'FAILED', 'test_pem.py::test_tc_022_plain PASSED'],
+      [`tests/test_pem.py::test_tc_021_no_end ${B}`, k[0] ?? '', `${k[1]?.slice(0, 30)}FAILED`, 'tests/test_pem.py::test_tc_022_plain PASSED'],
+      [`tests/test_pem.py::test_tc_021_no_end ${B}`, ...k, 'FAILED', 'tests/Sub2/test_x.py::test_tc_022_plain PASSED'],
+      [`tests/test_pem.py::test_tc_021_load ${B}`, ...k, 'loaded', 'PASSED', 'tests/test_pem.py::test_tc_022 PASSED', `tests/test_pem.py::test_tc_023[${k[1]}] FAILED`],
+      // A whole key, its begin line on one test's line and a result after its end line.
+      [`tests/test_pem.py::test_tc_031_block ${B}`, ...k, `${E} PASSED`, 'tests/test_pem.py::test_tc_032 FAILED'],
+    ]) {
+      const text = run.join('\n')
+      const out = redact(text)
+      expect(out).not.toContain(k[0]?.slice(0, 32))
+      expect([text, results(out)]).toEqual([text, results(text)])
+    }
+    // The status alone on its line after the key stays.
+    expect(redact([`tests/test_pem.py::test_tc_021_no_end ${B}`, ...k, 'FAILED', 'tests/test_pem.py::test_tc_022_plain PASSED'].join('\n'))).toBe(
+      ['tests/test_pem.py::test_tc_021_no_end [已遮罩]', 'FAILED', 'tests/test_pem.py::test_tc_022_plain PASSED'].join('\n'),
+    )
+    // Past the key, other output stays: a word alone, a path with capitals and `/` lines on (only a line surely a key's goes on with it).
+    for (const after of [
+      ['INFO handled', 'Done', 'INFO more', '    at load (src/lib/PemParser/loadKey.ts:3:1)', 'INFO end'],
+      // Past two lines of output, a request's id 32 long is no key's (only one 40 long with digits would be).
+      ['INFO handled', 'INFO more', 'INFO request id=Q7xY2mN4pL8vR3tK9wB6zC1dF5gH0jS2 ok', 'INFO end'],
+      ['PASSED', 'tests/test_tc_016.py::test_x PASSED'],
+      // A path or a test's id right after the key is no key's last line cut short.
+      ['tests/test_pem.py::test_tc_022_plain PASSED'],
+      ['src/lib/PemParser/loadKey.ts:3:1 failed'],
+      // A word a line of output starts with, a label or not.
+      ['Caused by: java.io.IOException: bad key'],
+      ['Traceback (most recent call last):'],
+      ['Received: "x"'],
+      // A name a `:` follows: what a library prints on a key it cannot read (Go's `x509:`, Python's `IOError:`).
+      ['x509: failed to parse private key'],
+      ['asn1: structure error: tags don\'t match'],
+      ['crypto/x509: unsupported key'],
+      ['IOError: bad key'],
+      ['JSONDecodeError: Expecting value'],
+      ['OpenSSL: error:0909006C'],
+      ['crypto/rsa: verification error'],
+      ['encoding/pem: no PEM data found'],
+      ['Ed25519: bad private key length'],
+      ['X509Error: bad certificate'],
+      ['--- FAIL: TestTC016Parse', '    pem_test.go:12: unexpected', '    pem_test.go:13: unexpected', '    github.com/Example/pemkit2/internal/PemReader_test.go:40', '--- PASS: TestTC017Plain'],
+    ]) expect(redact([B, ...k, ...after].join('\n'))).toBe(['[已遮罩]', ...after].join('\n'))
+    // A path or a name is no key's line, however long, nor a label after a key cut short (`Error:`).
+    const stack = ['    Error: key parse failed', '      at parseKey (src/lib/PemParser/parseKey.ts:12:5)', '      at readAll (src/lib/PemParser/readAll.ts:40:3)', '', 'Tests: 1 failed, 4 passed']
+    expect(redact([B, ...k, ...stack].join('\n'))).toBe(['[已遮罩]', ...stack].join('\n'))
+    for (const text of [
+      `${B}\nsrc/Services/PemReader/PemReaderTests.cs failed\nnext line text`,
+      `${B}\n PASS src/components/LoginForm/LoginForm.test.tsx\n PASS src/components/SignupForm/SignupForm.test.tsx\nTests: 2 passed`,
+      // Between a begin line and an end line in two tests' names, a long path is no key's block.
+      `test('parses ${B} lines') ok\n  at src/features/AccountSettings/components/ProfileFormHeader.tsx:12\ntest('stops at ${E}') ok`,
+    ]) expect(redact(text)).toBe(text.replace(B, '[已遮罩]'))
+  })
+
+  test('a key’s lines parted by other output, a lone \\r or a log’s separator are masked to its short last line, and results read the same', () => {
+    const B = '-----BEGIN PRIVATE KEY-----'
+    const E = '-----END PRIVATE KEY-----'
+    // Fake base64.
+    const body = Array.from({ length: 6 }, (_, i) => `MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7fakeTEST0${i}xx`)
+    const tails = ['Zq3xR8mT2vK9pL4wN7bC', 'Zq3xR8mT2vK9pL4wN7bC5dF1gH6jS0', 'Zq3xR8mT2vK9pL4wN7bC5dF1gH6jS0aE3uY8iO2']
+    const left = (out: string, tail: string): string[] => [...body.map(l => l.slice(8, 32)), tail].filter(s => out.includes(s))
+    // Workers writing to one log: two or three of their lines between the key's.
+    for (const gap of [1, 2, 3]) for (const tail of tails) {
+      const noise = (i: number): string[] => [`INFO worker-2 handled request ${i}`, `DEBUG worker-3 cache hit ${i}`, `INFO worker-2 done ${i}`].slice(0, gap)
+      const out = redact([B, ...body.flatMap((l, i) => [l, ...noise(i)]), tail, 'INFO worker-2 exiting'].join('\n'))
+      expect([gap, tail.length, left(out, tail)]).toEqual([gap, tail.length, []])
+      expect(out).toContain('INFO worker-2 exiting')
+    }
+    // The same with a time stamp before every line.
+    const ts = (i: number): string => `2026-11-27 10:00:0${i} `
+    for (const tail of tails) {
+      const out = redact([ts(0) + B, ...body.flatMap((l, i) => [ts(i) + l, `${ts(i)}INFO other worker line`, `${ts(i)}INFO and another`]), ts(7) + tail].join('\n'))
+      expect([tail.length, left(out, tail)]).toEqual([tail.length, []])
+    }
+    // A compose log's separator lines (its prefix and `====`) between the key's and its short last line.
+    const pre = 'api-1  | '
+    const compose = redact([pre + B, ...body.map(l => pre + l), `${pre}====`, `${pre}====`, pre + (tails[0] ?? ''), `${pre}INFO next`].join('\n'))
+    expect(left(compose, tails[0] ?? '')).toEqual([])
+    expect(compose).toContain(`${pre}INFO next`)
+    // The same lines between an encrypted key's headers and its body: blank ones, and the key is masked whole.
+    const headed = redact([`${pre}-----BEGIN RSA PRIVATE KEY-----`, `${pre}Proc-Type: 4,ENCRYPTED`, `${pre}DEK-Info: AES-128-CBC,0123456789ABCDEF`, `${pre}====`, `${pre}====`, ...body.map(l => pre + l), pre + (tails[0] ?? '')].join('\n'))
+    expect(left(headed, tails[0] ?? '')).toEqual([])
+    expect(headed).not.toContain('0123456789ABCDEF')
+    // A piece of the last line, shorter than a run of key, before a `:`.
+    const piece = body[1]?.slice(0, 12) ?? ''
+    expect(redact(`${B}\n${body.slice(0, 3).join('\n')}\n${piece}: truncated\nnext line`)).toBe('[已遮罩]\n: truncated\nnext line')
+    // A test's result after a lone \r (a progress line) reads as before: lines are read up to a \n.
+    const ids = ['TC-021', 'TC-022', 'TC-023']
+    const results = (text: string): Record<string, string> => Object.fromEntries(resultsOf(text, ids, 'TC-'))
+    for (const text of [
+      `${['tests/test_pem.py::test_tc_021_load ' + B, ...body.slice(0, 3)].join('\n')}\rtests/test_pem.py::test_tc_022 PASSED\ntests/test_pem.py::test_tc_023 FAILED`,
+      `${['tests/test_pem.py::test_tc_021 ' + B, ...body, E].join('\n')}\rtests/test_pem.py::test_tc_022 PASSED`,
+      // A lone \r inside the key, before its end line: what follows still goes to a line of its own.
+      `${['tests/test_pem.py::test_tc_021 ' + B, ...body].join('\n')}\r${E} PASSED\ntests/test_pem.py::test_tc_022 FAILED`,
+      ['tests/test_pem.py::test_tc_021_load ' + B, ...body.slice(0, 3), 'tests/test_pem.py::test_tc_022 PASSED'].join('\r\n'),
+    ]) expect([text, results(redact(text))]).toEqual([text, results(text)])
+    // Code a mask ends in: the `\n'` written after the end line is no line of its own.
+    const js = [`const KEY = '${B}\\n' +`, ...body.map(l => `  '${l}\\n' +`), `  '${E}\\n'`, 'export default KEY'].join('\n')
+    expect(redact(js)).toBe(`const KEY = '[已遮罩]\\n'\nexport default KEY`)
+  })
+
+  test('an encrypted key with no end line in a log whose time stamp widens after its headers is masked whole', () => {
+    const RB = '-----BEGIN RSA PRIVATE KEY-----'
+    const body = Array.from({ length: 8 }, (_, i) => `MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7fakeTEST0${i}xx`)
+    const ts = (h: number): string => `[${h}:59:59] `
+    // Prefix-only lines between the headers and the body, the hour gone from one digit to two.
+    for (const n of [1, 2, 3]) {
+      const text = [`${ts(9)}${RB}`, `${ts(9)}Proc-Type: 4,ENCRYPTED`, `${ts(9)}DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF`, ...Array<string>(n).fill(ts(10)), ...body.map(l => `${ts(10)}${l}`)].join('\n')
+      const out = redact(text)
+      expect([n, body.filter(l => out.includes(l.slice(8, 40)))]).toEqual([n, []])
+      expect(out).not.toContain('0123456789ABCDEF0123456789ABCDEF')
+    }
+  })
+
+  test('Go’s test results stay: `--- PASS:` names a test, not a password', () => {
+    expect(redact('--- PASS: TestTC001Add (0.00s)')).toBe('--- PASS: TestTC001Add (0.00s)')
+    expect(redact('    --- PASS: TestLogin/TC-002_login (0.00s)')).toBe('    --- PASS: TestLogin/TC-002_login (0.00s)')
+    expect(redact('DB_PASS=hunter22')).toBe('DB_PASS=[已遮罩]')
+    expect(redact('PASS: s3cret99')).toBe('PASS: [已遮罩]')
+  })
+
+  test('a key is masked whole, its lines real or written as \\n, with headers, on one line, or cut short', () => {
+    const body = ['MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7', 'xYz0123456789+/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL', '8A==']
+    const KEY = 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASC'
+    // Lines as they are (what follows its end line stays on a line of its own), and as JSON writes them.
+    expect(redact(`前 -----BEGIN PRIVATE KEY-----\n${body.join('\n')}\n-----END PRIVATE KEY----- 後`)).toBe('前 [已遮罩]\n 後')
+    expect(redact(`{"pem": "-----BEGIN PRIVATE KEY-----\\n${body.join('\\n')}\\n-----END PRIVATE KEY-----\\n", "x": 1}`)).toBe('{"pem": "[已遮罩]\\n", "x": 1}')
+    expect(redact(JSON.stringify({ t: `-----BEGIN PRIVATE KEY-----\n${body.join('\n')}\n-----END PRIVATE KEY-----`, from: 'pm' }))).not.toContain(KEY)
+    // An encrypted key's headers, and a key on one line.
+    expect(redact(`-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n${body.join('\n')}\n-----END RSA PRIVATE KEY-----`)).toBe('[已遮罩]')
+    expect(redact(`k=-----BEGIN PRIVATE KEY----- ${body.join(' ')} -----END PRIVATE KEY----- ok`)).toBe('k=[已遮罩] ok')
+    // Cut short: at the end of the text, with crew's 「…」, before JSON's quote, or a line of words after it.
+    expect(redact(`-----BEGIN PRIVATE KEY-----\n${body[0]}\n${body[1]?.slice(0, 20)}`)).toBe('[已遮罩]')
+    expect(redact(`-----BEGIN PRIVATE KEY-----\n${body[0]}\n${body[1]?.slice(0, 20)}…`)).toBe('[已遮罩]…')
+    expect(redact(`{"o": "-----BEGIN PRIVATE KEY-----\\n${body[0]}\\n${body[1]?.slice(0, 20)}"}`)).toBe('{"o": "[已遮罩]"}')
+    expect(redact(`-----BEGIN PRIVATE KEY-----\n${body[0]}\n${body[1]}\nthe output goes on here`)).toBe('[已遮罩]\nthe output goes on here')
+    expect(redact(`-----BEGIN PRIVATE KEY----- ${body[0]} ${body[1]}`)).toBe('[已遮罩]')
+    // Cut short after the headers of an encrypted key, its blank line and lines real or ending in Windows' \r\n.
+    expect(redact(`-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n${body[0]}\n${body[1]?.slice(0, 20)}`)).toBe('[已遮罩]')
+    expect(redact(`-----BEGIN PRIVATE KEY-----\r\n${body[0]}\r\n${body[1]?.slice(0, 20)}\r\nnext line here`)).toBe('[已遮罩]\r\nnext line here')
+    // A key on one line inside brackets, cut short.
+    expect(redact(`[-----BEGIN PRIVATE KEY----- ${body[0]}] PASSED`)).toBe('[[已遮罩]] PASSED')
   })
 
   test('leaves ordinary text alone, including rules about passwords', () => {

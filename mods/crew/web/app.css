@@ -78,6 +78,8 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .count { font-size: .72rem; background: var(--warn); color: var(--surface); border-radius: 999px; padding: 0 7px; font-weight: 600; line-height: 1.6; }
 .main { grid-row: 3; padding: 16px max(18px, env(safe-area-inset-right, 0px)) 48px 18px; display: flex; flex-direction: column; gap: 12px; min-width: 0; max-width: 1180px; }
 .main:focus { outline: none; }
+/* The decide page fits its list and detail to the window down to this edge: no more room below it than above. */
+.main.deciding { padding-bottom: 16px; }
 .tree { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 /* The decide page is a part of this page: its frame is as tall as what it shows (it says so) and has no edge of its own; the window's height goes in for its own sizes. */
 .decide { min-width: 0; }

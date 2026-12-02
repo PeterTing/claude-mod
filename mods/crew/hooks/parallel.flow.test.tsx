@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 
 import { HEARTBEAT_MS } from './live'
@@ -34,6 +35,55 @@ const planned = async ($: Engine, plan: readonly unknown[] = APART) => {
 const settle = async () => {
   for (let i = 0; i < 5; i += 1) await tested()
 }
+
+/**
+ * The merge of `key` asked of the load of crew before this one (crew reloaded,
+ * or stopped as a runaway plugin) and lost with it: the flow's record says it
+ * was asked, and no merge of this load holds it. Once armed with the key,
+ * put in the record as crew reads it, till crew writes it there itself.
+ */
+const lostAsk = (on: On) => {
+  const lost: { on: boolean; key: string } = { on: false, key: '' }
+  on('state.get', async (_$, e, next) => {
+    const x = e as unknown as { plugin: string; key: string }
+    const r = (await next(e)) as unknown as Record<string, any>
+    if (!lost.on || x.plugin !== 'crew' || x.key !== 'live') return r as never
+    const read = typeof r.version === 'number' ? r : r.value
+    const l = read?.value
+    if (l?.flow === undefined || (l.flow.merging ?? []).includes(lost.key)) return r as never
+    const had = { ...read, value: { ...l, flow: { ...l.flow, merging: [...(l.flow.merging ?? []), lost.key] } } }
+    return (typeof r.version === 'number' ? had : { ...r, value: had }) as never
+  })
+  on('state.set', (_$, e, next) => {
+    const x = e as unknown as { plugin: string; key: string; value: { flow?: { merging?: string[] } } }
+    if (lost.on && x.plugin === 'crew' && x.key === 'live' && (x.value?.flow?.merging ?? []).includes(lost.key)) lost.on = false
+    return next(e)
+  })
+  return lost
+}
+
+/** A lane as crew last wrote its record: the one whose agent is `agentId`, or the lane of that name; and what crew's looks found, each once. */
+type SeenLane = { state: string; doing: string; agentId?: string; engine?: string; task?: string }
+const lanesSeen = (on: On) => {
+  const last: { l?: { roles?: Record<string, SeenLane>; slots?: Record<string, SeenLane> } } = {}
+  const found: string[] = []
+  on('state.set', (_$, e, next) => {
+    const x = e as unknown as { plugin: string; key: string; value: any }
+    if (x.plugin === 'crew' && x.key === 'live') {
+      let v = x.value
+      while (v !== null && typeof v === 'object' && v.roles === undefined && v.value !== undefined) v = v.value
+      if (v?.roles !== undefined) last.l = v
+      const f = v?.resident?.found
+      if (typeof f === 'string' && found.at(-1) !== f) found.push(f)
+    }
+    return next(e)
+  })
+  const all = (): [string, SeenLane][] => [...Object.entries(last.l?.roles ?? {}), ...Object.entries(last.l?.slots ?? {})]
+  return { found, laneOf: (agentId: string) => all().find(([, r]) => r.agentId === agentId)?.[0], lane: (name: string) => all().find(([n]) => n === name)?.[1] }
+}
+
+/** How many times crew's branch took the merge of `task`. */
+const mergesOf = (w: ReturnType<typeof world>, task: string): number => (w.git.branches.get('crew/prd') ?? []).filter(c => c.subject === `crew: 合回 ${task}`).length
 
 describe('builds side by side', () => {
   test('two tasks on files of their own build at once, each in its own worktree, and merge back one at a time', async ($, on) => {
@@ -153,7 +203,9 @@ describe('builds side by side', () => {
     // The tech lead is asked once to say the files of both, the one under way included.
     const asked = w.sent.at(-1)
     expect(asked).toMatchObject({ to: 'a-techlead-4' })
-    expect(asked?.text).toMatch(/最多可以讓 4 個 agent 同時做[\s\S]*沒寫會改哪些檔案[\s\S]*TASK-001、TASK-002[\s\S]*set_task/)
+    expect(asked?.text).toMatch(/最多可以讓 4 個 agent 同時做[\s\S]*沒寫會改哪些檔案[\s\S]*一件一件做：PRD-001 的 TASK-001；PRD-002 的 TASK-002。[\s\S]*set_task/)
+    // The tasks are read whole, by their feature: read by one task's id, the others there are in short.
+    expect(asked?.text).toContain('1. 用 board_read 看這些任務（feature 填上面每組前面的功能編號，讀整個功能：用任務編號讀，同功能的其他任務只列簡短版）')
     expect(String((await $.command.run(command('status'))).text)).toMatch(/TASK-002[^\n]*沒寫會改哪些檔案/)
     await write($, 'a-techlead-4', [
       { op: 'set_task', id: 'TASK-001', touches: ['src/plan.ts'], layer: 'ui' },
@@ -271,6 +323,77 @@ describe('builds side by side', () => {
     expect(w.spawned.filter(s => s.subagentType === 'crew:fullstack').map(s => s.cwd)).toEqual([`${ROOT}/.crew/work/prd-t001`, `${ROOT}/.crew/work/prd-t002`])
   })
 
+  test('past the usage warn line a builder whose worktree cannot be made is asked about alone, and the next task starts in its place', async ($, on) => {
+    const w = world($, on)
+    w.store.set(`settings:${ROOT}`, { agents: 4 })
+    w.limits.push({ kind: 'five_hour', percentUsed: 85, resetsAt: new Date(NOW + 3 * 3_600_000).toISOString() })
+    w.git.addFails.set(`${ROOT}/.crew/work/prd-t001`, 'fatal: could not lock config file .git/config')
+    await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as never)
+    await planned($)
+    await settle()
+    // The flow heard it in a turn of its own: a timer's start of a Claude agent waits for Claude Code's next frame.
+    const ui = await paneUi($)
+    await ui.press({ key: 'tab-overview' })
+    await ui.unmount()
+    // Before, the flow counted TASK-001's builder at work, and one agent at a time started nothing more till a 接續.
+    expect(w.spawned.filter(s => s.subagentType === 'crew:fullstack').map(s => s.cwd)).toEqual([`${ROOT}/.crew/work/prd-t002`])
+    const kept = w.store.get(`state:${ROOT}`) as { questions: { id: string; status: string; item?: string; question: string }[]; flow: { jobs?: Record<string, { slot?: number; wait?: { by: string; id?: string } }> } }
+    const q = kept.questions.find(x => x.status === 'open' && x.item === 'TASK-001')
+    expect(q?.question).toContain('TASK-001')
+    expect(q?.question).toContain('crew 沒能讓全端開始做這件')
+    expect(q?.question).toContain('could not lock config file')
+    expect(kept.flow.jobs?.['TASK-001']?.slot).toBeUndefined()
+    expect(kept.flow.jobs?.['TASK-001']?.wait).toMatchObject({ by: 'crew', id: q?.id })
+  })
+
+  test('git’s words on a worktree it could not make, past what crew keeps for a repo of a long path: the cause at their end is still in the question', async ($, on) => {
+    const w = world($, on)
+    w.store.set(`settings:${ROOT}`, { agents: 4 })
+    w.limits.push({ kind: 'five_hour', percentUsed: 85, resetsAt: new Date(NOW + 3 * 3_600_000).toISOString() })
+    const long = `fatal: could not create directory of '${ROOT}/${'a-long-folder-name/'.repeat(8)}.git/worktrees/prd-t001': Permission denied`
+    expect(long.length).toBeGreaterThan(200)
+    w.git.addFails.set(`${ROOT}/.crew/work/prd-t001`, long)
+    await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as never)
+    await planned($)
+    await settle()
+    const ui = await paneUi($)
+    await ui.press({ key: 'tab-overview' })
+    await ui.unmount()
+    const kept = w.store.get(`state:${ROOT}`) as { questions: { id: string; status: string; item?: string; question: string }[]; flow: { jobs?: Record<string, { wait?: { by: string; id?: string; why?: string } }> } }
+    const q = kept.questions.find(x => x.status === 'open' && x.item === 'TASK-001')
+    expect(q?.question).toContain('crew 沒能讓全端開始做這件')
+    expect(q?.question).toContain("prd-t001': Permission denied")
+    expect(q?.question).toContain('fatal: could not create directory of')
+    expect(kept.flow.jobs?.['TASK-001']?.wait).toMatchObject({ by: 'crew', id: q?.id })
+    expect(kept.flow.jobs?.['TASK-001']?.wait?.why).toContain('…')
+  })
+
+  test('past the usage warn line a builder whose agent does not start is asked about alone, and the next task is tried in its place', async ($, on) => {
+    const w = world($, on, { denySpawn: '不允許開 agent', denySpawnOf: 'crew:fullstack' })
+    w.store.set(`settings:${ROOT}`, { agents: 4 })
+    w.limits.push({ kind: 'five_hour', percentUsed: 85, resetsAt: new Date(NOW + 3 * 3_600_000).toISOString() })
+    await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as never)
+    await planned($)
+    await settle()
+    const ui = await paneUi($)
+    await ui.press({ key: 'tab-overview' })
+    await ui.unmount()
+    await settle()
+    type Kept = { questions: { id: string; status: string; item?: string; question: string }[]; flow: { jobs?: Record<string, { slot?: number; untold?: { text: string }; wait?: { by: string; id?: string } }> } }
+    const kept = w.store.get(`state:${ROOT}`) as Kept
+    const q = kept.questions.find(x => x.status === 'open' && x.item === 'TASK-001')
+    expect(q?.question).toContain('crew 沒能讓全端開始做這件')
+    expect(q?.question).toContain('agent 沒有啟動：不允許開 agent')
+    expect(kept.flow.jobs?.['TASK-001']?.slot).toBeUndefined()
+    expect(kept.flow.jobs?.['TASK-001']?.wait).toMatchObject({ by: 'crew', id: q?.id })
+    expect(kept.flow.jobs?.['TASK-001']?.untold?.text).toContain('TASK-001')
+    // Before, the flow counted TASK-001's builder at work; now TASK-002 was given the room, did not start either, and
+    // waits on the same question: crew does not ask once per task.
+    expect(kept.questions.filter(x => x.status === 'open' && x.question.includes('crew 沒能讓全端開始做這件'))).toHaveLength(1)
+    expect(kept.flow.jobs?.['TASK-002']?.wait).toMatchObject({ by: 'crew', id: q?.id })
+    expect(kept.flow.jobs?.['TASK-002']?.slot).toBeUndefined()
+  })
+
   test('a merge cut short by a restart leaves crew’s worktree off its branch: the next merge puts it back first', async ($, on) => {
     const w = world($, on)
     w.store.set(`settings:${ROOT}`, { agents: 4 })
@@ -383,6 +506,197 @@ describe('builds side by side', () => {
     expect((w.git.branches.get('crew/prd') ?? [])[0]?.subject).toBe('crew: 合回 TASK-002')
   })
 
+  test('接續 frees a builder its last run left stuck once the flow goes on without it: it does not read 卡住 for good', async ($, on) => {
+    const w = world($, on)
+    const seen = lanesSeen(on)
+    w.store.set(`settings:${ROOT}`, { agents: 4 })
+    await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as never)
+    await planned($)
+    // TASK-002's builder committed, then its run ended unfinished (as when a reload of crew cuts it): the flow waits for 接續.
+    w.commit('TASK-002: 取消流程', 'crew/prd-task-002')
+    const lane = seen.laneOf('a-fullstack-6') ?? ''
+    expect(lane).not.toBe('')
+    await $.turn.complete({ answer: '', durationMs: 5, isAborted: false, turnId: 'turn-cut', reason: 'error', agentId: 'a-fullstack-6' } as never)
+    await settle()
+    expect(seen.lane(lane)).toMatchObject({ state: 'blocked', doing: '這一輪沒有完成（error）' })
+    // TASK-001 goes on meanwhile, and is merged.
+    w.commit('TASK-001: 方案頁', 'crew/prd-task-001')
+    await done($, 'a-fullstack-5')
+    await approve($, 'TASK-001')
+    await settle()
+    expect((w.git.branches.get('crew/prd') ?? [])[0]?.subject).toBe('crew: 合回 TASK-001')
+    const spawned = w.spawned.length
+    const sent = w.sent.length
+    const said = (await $.command.run(command('resume'))).text
+    expect(said).toMatch(/^接續/)
+    await settle()
+    // The flow takes TASK-002 on from the board: its commit goes to the tech lead, and no builder is given work.
+    const told = [...w.spawned.slice(spawned).map(s => s.prompt), ...w.sent.slice(sent).map(m => m.text)].join('\n')
+    expect(told).toMatch(/請 review TASK-002/)
+    expect(w.spawned.slice(spawned).some(s => s.subagentType === 'crew:fullstack')).toBe(false)
+    expect(w.sent.slice(sent).some(m => m.to.startsWith('a-fullstack'))).toBe(false)
+    // The builder its run left stuck holds nothing now: it does not read 卡住 on the pane and to the brain for good.
+    expect(seen.lane(lane)).toMatchObject({ state: 'idle', doing: '—' })
+    // The tech lead 接續 started afresh approves it, and it merges as any other.
+    const reviewer = `a-techlead-${w.spawned.map(s => s.subagentType).lastIndexOf('crew:techlead') + 1}`
+    await approve($, 'TASK-002', reviewer)
+    await settle()
+    expect((w.git.branches.get('crew/prd') ?? [])[0]?.subject).toBe('crew: 合回 TASK-002')
+    expect(seen.lane(lane)?.state).not.toBe('blocked')
+  })
+
+  test('a builder fixed on Codex held on a slot of its own while Codex is logged out waits for Codex, and goes on by itself once it is back', async ($, on) => {
+    const w = world($, on)
+    const seen = lanesSeen(on)
+    w.store.set(`settings:${ROOT}`, { agents: 4 })
+    // Codex is not logged in on this machine; the builders start on Claude.
+    Object.assign(w.codexCli, { version: '0.172.0', loggedIn: false })
+    await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as never)
+    await planned($)
+    const lane = seen.laneOf('a-fullstack-6') ?? ''
+    expect(lane).toMatch(/^fullstack-\d/)
+    // The person fixes the full-stack on Codex.
+    w.store.set(`settings:${ROOT}`, { agents: 4, engines: { fullstack: { mode: 'fixed', fixed: { engine: 'codex', model: 'gpt-6.1-sol', effort: 'xhigh' } } } })
+    // TASK-002's builder's run ends unfinished; TASK-001's is merged meanwhile, and its builder's lane is free.
+    await $.turn.complete({ answer: '', durationMs: 5, isAborted: false, turnId: 'turn-cut', reason: 'error', agentId: 'a-fullstack-6' } as never)
+    w.commit('TASK-001: 方案頁', 'crew/prd-task-001')
+    await done($, 'a-fullstack-5')
+    await approve($, 'TASK-001')
+    await settle()
+    // The person's 接續 gives TASK-002 to its slot again: Codex cannot take it.
+    expect((await $.command.run(command('resume'))).text).toMatch(/^接續/)
+    await settle()
+    expect(seen.lane(lane)?.state).toBe('blocked')
+    expect(seen.lane(lane)?.doing).toMatch(/^Codex 還沒登入/)
+    expect(seen.lane('fullstack')?.state).not.toBe('blocked')
+    // The heartbeat holds the flow for Codex rather than give up on it, and once Codex is back the builder goes on by itself:
+    // TASK-002 goes to its slot on Codex. (This world's git cannot run Codex's own checks, so that run ends at once.)
+    await w.clock.advance(HEARTBEAT_MS)
+    expect(seen.lane(lane)?.doing).toMatch(/^Codex 還沒登入/)
+    w.codexCli.loggedIn = true
+    await w.clock.advance(HEARTBEAT_MS)
+    await settle()
+    expect(seen.lane(lane)).toMatchObject({ engine: 'codex' })
+    expect(seen.lane(lane)?.agentId).toMatch(/^codex:/)
+    expect(seen.lane(lane)?.task).toContain('請實作 TASK-002')
+  })
+
+  test('a builder on Codex by the person’s pick, told to wait for Codex on a slot of its own, waits there alone and goes on once Codex is back', async ($, on) => {
+    const w = world($, on)
+    const seen = lanesSeen(on)
+    w.store.set(`settings:${ROOT}`, { agents: 4 })
+    Object.assign(w.codexCli, { version: '0.172.0', loggedIn: false })
+    await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as never)
+    await planned($)
+    const lane = seen.laneOf('a-fullstack-6') ?? ''
+    expect(lane).toMatch(/^fullstack-\d/)
+    // The person picks Codex for the full-stack, on auto.
+    w.store.set(`settings:${ROOT}`, { agents: 4, engines: { fullstack: { engine: 'codex' } } })
+    await $.turn.complete({ answer: '', durationMs: 5, isAborted: false, turnId: 'turn-cut', reason: 'error', agentId: 'a-fullstack-6' } as never)
+    w.commit('TASK-001: 方案頁', 'crew/prd-task-001')
+    await done($, 'a-fullstack-5')
+    await approve($, 'TASK-001')
+    await settle()
+    // The person's 接續 gives TASK-002 to its slot again: Codex cannot take it, and crew asks.
+    expect((await $.command.run(command('resume'))).text).toMatch(/^接續/)
+    await settle()
+    expect(seen.lane(lane)?.doing).toMatch(/^等你在「模型的事」決定（M-\d+）/)
+    const id = /M-\d+/.exec(seen.lane(lane)?.doing ?? '')?.[0] ?? ''
+    const first = { ...seen.lane('fullstack') }
+    const ui = await paneUi($)
+    await ui.press({ key: `model-no-${id}` })
+    await ui.unmount()
+    await settle()
+    // The slot the question held waits for Codex, and says so; the first builder's lane is as it was.
+    expect(seen.lane(lane)).toMatchObject({ state: 'blocked', doing: expect.stringMatching(/^停著：等 Codex/) })
+    expect(seen.lane('fullstack')).toMatchObject({ state: first.state, doing: first.doing })
+    // Codex back: the slot goes on by itself, on Codex.
+    w.codexCli.loggedIn = true
+    await w.clock.advance(HEARTBEAT_MS)
+    await settle()
+    expect(seen.lane(lane)).toMatchObject({ engine: 'codex' })
+    expect(seen.lane(lane)?.task).toContain('請實作 TASK-002')
+  })
+
+  test('a builder fixed on Codex at work is not held for Codex while another slot is stopped: what waits for its run’s end waits on, unsaid', async ($, on) => {
+    const w = world($, on)
+    const seen = lanesSeen(on)
+    // A message for TASK-001's builder waits in its inbox for its Codex run to end, as one that came during the run does.
+    const inbox = { on: false }
+    on('state.get', async (_$, e, next) => {
+      const x = e as unknown as { plugin: string; key: string }
+      const r = (await next(e)) as unknown as Record<string, any>
+      if (!inbox.on || x.plugin !== 'crew' || x.key !== 'live') return r as never
+      const read = typeof r.version === 'number' ? r : r.value
+      const l = read?.value
+      if (l?.pending === undefined || (l.pending.fullstack ?? []).length > 0) return r as never
+      const work = { kind: 'message', route: { tier: 'S', model: 'sonnet', label: 'Sonnet 5.5', effort: 'high', limit: 60000 }, text: '方案頁要記得加年繳', run: 'flow', item: 'TASK-001' }
+      const had = { ...read, value: { ...l, pending: { ...l.pending, fullstack: [work] } } }
+      return (typeof r.version === 'number' ? had : { ...r, value: had }) as never
+    })
+    // Codex is ready; git can run its checks in TASK-001's worktree only, so TASK-002's run stops at once.
+    w.git.common = `${ROOT}/.git`
+    w.disk.set(`${ROOT}/.git/HEAD`, 'ref: refs/heads/main\n')
+    w.disk.set(`${ROOT}/.git/worktrees/x/gitdir`, `${ROOT}/.crew/work/prd-t001/.git\n`)
+    Object.assign(w.codexCli, { version: '0.172.0', loggedIn: true })
+    w.store.set(`settings:${ROOT}`, { agents: 4, engines: { fullstack: { mode: 'fixed', fixed: { engine: 'codex', model: 'gpt-6.1-sol', effort: 'xhigh' } } } })
+    await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as never)
+    await planned($)
+    await settle()
+    expect(seen.lane('fullstack')).toMatchObject({ state: 'working', engine: 'codex' })
+    expect(seen.lane('fullstack-2')?.state).toBe('blocked')
+    inbox.on = true
+    // The heartbeats find Codex ready and the builder at work on it: nothing is handed again, and nothing is said of it.
+    await w.clock.advance(HEARTBEAT_MS)
+    await settle()
+    await w.clock.advance(HEARTBEAT_MS)
+    await settle()
+    expect(seen.found.join('\n')).not.toMatch(/接著做等著的工作/)
+    expect(seen.lane('fullstack')).toMatchObject({ state: 'working', engine: 'codex' })
+  })
+
+  test('a merge asked of the load before, lost with it, is asked again on the heartbeat while a builder is still at work', async ($, on) => {
+    const w = world($, on)
+    const lost = lostAsk(on)
+    w.store.set(`settings:${ROOT}`, { agents: 4 })
+    await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as never)
+    await planned($)
+    const one = w.commit('TASK-001: 方案頁', 'crew/prd-task-001')
+    await done($, 'a-fullstack-5')
+    Object.assign(lost, { on: true, key: `TASK-001:${one}` })
+    await approve($, 'TASK-001')
+    await settle()
+    expect(lost.on).toBe(false)
+    // The flow waits on a merge no merge of this load holds: nothing merges it till crew looks.
+    expect(mergesOf(w, 'TASK-001')).toBe(0)
+    await w.clock.advance(HEARTBEAT_MS)
+    await settle()
+    expect((w.git.branches.get('crew/prd') ?? [])[0]?.subject).toBe('crew: 合回 TASK-001')
+    // Asked once: the flow heard it merged, and the next look asks nothing.
+    await w.clock.advance(HEARTBEAT_MS)
+    await settle()
+    expect(mergesOf(w, 'TASK-001')).toBe(1)
+  })
+
+  test('接續 with a builder at work asks again the merges the load before lost, and says so', async ($, on) => {
+    const w = world($, on)
+    const lost = lostAsk(on)
+    w.store.set(`settings:${ROOT}`, { agents: 4 })
+    await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as never)
+    await planned($)
+    const one = w.commit('TASK-001: 方案頁', 'crew/prd-task-001')
+    await done($, 'a-fullstack-5')
+    Object.assign(lost, { on: true, key: `TASK-001:${one}` })
+    await approve($, 'TASK-001')
+    await settle()
+    expect(mergesOf(w, 'TASK-001')).toBe(0)
+    const said = (await $.command.run(command('resume'))).text
+    expect(said).toMatch(/還在工作/)
+    expect(said).toMatch(/crew 重新合回 TASK-001/)
+    await settle()
+    expect((w.git.branches.get('crew/prd') ?? [])[0]?.subject).toBe('crew: 合回 TASK-001')
+  })
+
   test('接續 waits while crew merges a task back', async ($, on) => {
     const w = world($, on)
     w.store.set(`settings:${ROOT}`, { agents: 4 })
@@ -393,10 +707,57 @@ describe('builds side by side', () => {
     w.tests.ms = 1_000
     await approve($, 'TASK-001')
     await done($, 'a-fullstack-6')
-    expect((await $.command.run(command('resume'))).text).toMatch(/正在合回任務/)
+    const said = (await $.command.run(command('resume'))).text
+    expect(said).toMatch(/正在合回任務/)
+    // The merge under way is this load's own: it is not asked again beside itself.
+    expect(said).not.toMatch(/重新合回/)
     await w.clock.advance(1_000)
     await settle()
     expect((w.git.branches.get('crew/prd') ?? [])[0]?.subject).toBe('crew: 合回 TASK-001')
+    expect(w.tests.runs).toHaveLength(1)
+  })
+
+  test('a heartbeat while crew merges asks nothing again: the merge under way is this load’s', async ($, on) => {
+    const w = world($, on)
+    w.store.set(`settings:${ROOT}`, { agents: 4 })
+    await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as never)
+    await planned($)
+    w.commit('TASK-001: 方案頁', 'crew/prd-task-001')
+    await done($, 'a-fullstack-5')
+    w.tests.ms = 2 * HEARTBEAT_MS
+    await approve($, 'TASK-001')
+    await w.clock.advance(HEARTBEAT_MS)
+    await w.clock.advance(HEARTBEAT_MS)
+    await settle()
+    expect(mergesOf(w, 'TASK-001')).toBe(1)
+    expect(w.tests.runs).toHaveLength(1)
+    expect(await paneText($, 'log')).not.toMatch(/重新合回/)
+  })
+
+  test('a merge that did not go in for crew’s own trouble is not tried again on the heartbeat, and is on 接續 with a builder at work', async ($, on) => {
+    const w = world($, on)
+    w.store.set(`settings:${ROOT}`, { agents: 4 })
+    await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as never)
+    await planned($)
+    w.commit('TASK-001: 方案頁', 'crew/prd-task-001')
+    await done($, 'a-fullstack-5')
+    const dir = `${ROOT}/.crew/work/prd`
+    w.git.dirtyIn.set(dir, ' M src/stray.ts')
+    await approve($, 'TASK-001')
+    await settle()
+    const failed = () => w.toasts.filter(t => /TASK-001 沒有合回：crew 的工作目錄/.test(t)).length
+    expect(failed()).toBe(1)
+    await w.clock.advance(HEARTBEAT_MS)
+    await settle()
+    // crew's own trouble is the person's to see to: the heartbeat does not try it again on its own.
+    expect(failed()).toBe(1)
+    expect(mergesOf(w, 'TASK-001')).toBe(0)
+    w.git.dirtyIn.delete(dir)
+    const said = (await $.command.run(command('resume'))).text
+    expect(said).toMatch(/還在工作/)
+    expect(said).toMatch(/crew 重新合回 TASK-001/)
+    await settle()
+    expect(mergesOf(w, 'TASK-001')).toBe(1)
   })
 
   test('two builders that end at the same moment both reach the flow: one review at a time, and none lost', async ($, on) => {

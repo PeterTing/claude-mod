@@ -237,8 +237,10 @@ export function buildHead(b: { id: string; at: number; redo: string }, late: boo
 export type WebEvent =
   | { t: 'ready'; port: number; tailnet: boolean; push: string; key: string; secret?: string; cap?: string }
   | { t: 'key'; key: string }
-  /** `go`: where a press on the pane sent the new tab (a word of go.ts), carried on its address. */
-  | { t: 'hello'; client: string; tab: string; via: 'local' | 'tailnet'; go?: string }
+  /** `go`: where a press on the pane sent the new tab (a word of go.ts), carried on its address; `visible`, false for a tab opened in the background. */
+  | { t: 'hello'; client: string; tab: string; via: 'local' | 'tailnet'; go?: string; visible?: boolean }
+  /** A page shown, or its tab gone to the background. */
+  | { t: 'vis'; client: string; visible: boolean }
   | { t: 'bye'; client: string }
   | { t: 'press'; client: string; key: string; kind: 'press' | 'submit' | 'select' | 'nav'; id: string; via: 'local' | 'tailnet'; value?: string; frame?: string }
   /** A decision from the decide page, in the words the page writes it (as a comment on claude.ai would hold it). */
@@ -270,7 +272,10 @@ export function webLines(held: string, text: string): { events: WebEvent[]; rest
       events.push({ t: 'error', what: 'ready' })
       continue
     }
-    if ((e.t === 'hello' || e.t === 'bye' || e.t === 'press' || e.t === 'decide') && (typeof e.client !== 'string' || !CLIENT_ID.test(e.client))) continue
+    if ((e.t === 'hello' || e.t === 'vis' || e.t === 'bye' || e.t === 'press' || e.t === 'decide') && (typeof e.client !== 'string' || !CLIENT_ID.test(e.client))) continue
+    if (e.t === 'vis' && typeof e.visible !== 'boolean') continue
+    // Shown unless the server says otherwise.
+    if (e.t === 'hello' && e.visible !== undefined && typeof e.visible !== 'boolean') delete e.visible
     if (e.t === 'decide' && (typeof e.id !== 'string' || !/^[A-Za-z0-9-]{1,40}$/.test(e.id) || typeof e.text !== 'string' || e.text.length > 12_000)) continue
     if (e.t === 'press' && (typeof e.key !== 'string' || typeof e.id !== 'string' || !['press', 'submit', 'select', 'nav'].includes(String(e.kind)))) continue
     // A place on a new tab's address the server let through, checked again: one that is not a word is dropped, the tab still comes.

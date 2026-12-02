@@ -295,7 +295,7 @@ describe('gateG0', () => {
 
   test('calls out a feature whose requirements left the PRD', () => {
     const b = boardOf([{ op: 'add_feature', title: '舊功能', summary: '', sources: ['R-000000'] }])
-    expect(gateG0(b, []).gaps).toEqual([{ id: 'PRD-001', title: '功能對應的 PRD 需求已經不在 PRD 裡：舊功能' }])
+    expect(gateG0(b, []).gaps).toEqual([{ id: 'PRD-001', title: '功能對應的 PRD 需求已經不在 PRD 裡：舊功能', stale: ['R-000000'] }])
   })
 
   test('counts a requirement the PM moved out of scope as settled', () => {

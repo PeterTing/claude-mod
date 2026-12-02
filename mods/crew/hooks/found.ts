@@ -10,6 +10,7 @@
  */
 
 import type { NoneCause } from './board'
+import { pytestDeclared, type PytestDecl } from './pydeps'
 import { composable, idPattern, MAX_TEST_COMMANDS, reachOf, rootOf, runnerOf, TEST_FILES, testScriptIn, type RowHint, type TestRoot } from './runs'
 
 /** The manifests and lock files crew reads a folder's runner from. */
@@ -55,7 +56,16 @@ export type FoundScanRow = {
   norule?: true
   /** A folder whose name crew puts in no command (composable). */
   bad?: true
+  /**
+   * Pytest settings, and pytest declared nowhere uv or poetry installs it
+   * from: the pyproject.toml crew read it from, the runner, and the files
+   * that run pytest in the project's CI and the like (named, never run).
+   */
+  nodep?: NoDep
 }
+
+/** A python folder crew does not run for pytest declared in none of the project's dependencies. */
+export type NoDep = { file: string; tool: 'uv' | 'poetry'; ci: string[] }
 
 /** A scan: the commit it read, when, the folders found, and whether there were more manifests than crew reads. */
 export type FoundScan = { sha: string; at: number; rows: FoundScanRow[]; cut?: true }
@@ -64,16 +74,22 @@ export type FoundScan = { sha: string; at: number; rows: FoundScanRow[]; cut?: t
  * Where a found folder stands this time: its command runs (`run`), the
  * person turned it off (`off`), one of the person's commands runs its whole
  * tests (`replaced`), the root's test script runs it (`covered`), crew makes
- * no command for it (`norule`, `bad`), or it is past the most crew runs at
- * once (`over`).
+ * no command for it (`norule`, `bad`), pytest is in none of the project's
+ * dependencies, so the command would not find it (`nodep`), or it is past the
+ * most crew runs at once (`over`).
  */
-export type FoundStatus = 'run' | 'off' | 'replaced' | 'covered' | 'norule' | 'bad' | 'over'
+export type FoundStatus = 'run' | 'off' | 'replaced' | 'covered' | 'norule' | 'nodep' | 'bad' | 'over'
 
 /** A found folder planned: its place among those that run (`n`, 1 the first), its place in the queue past the most crew runs (`rank`), the person's command that runs it instead (`by`, 1 the first of theirs), and whether it was added back because the root's run showed none of its tests (`back`). */
 export type FoundRow = FoundScanRow & { status: FoundStatus; n?: number; rank?: number; by?: number; back?: true }
 
-/** The plan of a run: each found folder in order, those whose commands run in order, and how many commands run in all. */
-export type FoundPlan = { rows: FoundRow[]; run: FoundRow[]; user: number; total: number }
+/**
+ * The plan of a run: each found folder in order, those whose commands run in
+ * order, how many commands are given besides crew's (`user`: the person's,
+ * then the brain's), how many of those are the person's (`mine`), and how
+ * many commands run in all.
+ */
+export type FoundPlan = { rows: FoundRow[]; run: FoundRow[]; user: number; mine: number; total: number }
 
 /** How a command crew runs from its own folder reads: one that runs another (uv, poetry) is a word of its own. */
 const shownArgv = (argv: readonly string[]): string => argv.map(a => (a === '' || /[\s"']/.test(a) ? (a.includes('"') ? `'${a}'` : `"${a}"`) : a)).join(' ')
@@ -126,6 +142,18 @@ const lockOf = (dir: string, locks: ReadonlyMap<string, readonly string[]>, orde
   return undefined
 }
 
+/** The files a project runs its tests from besides a manifest: CI settings, tox, nox, make, just. Named to the person, never run. */
+const PYTEST_RUNNERS: readonly string[] = ['.github/workflows/*.yml', '.github/workflows/*.yaml', '.gitlab-ci.yml', '.circleci/config.yml', 'azure-pipelines.yml', 'Jenkinsfile', 'tox.ini', 'noxfile.py', 'Makefile', 'justfile']
+
+/** The most of them crew names. */
+const CI_SHOWN = 3
+
+/** A path crew names as it is: no space, control character or other mark a person would misread. */
+const SHOWN_PATH = /^[A-Za-z0-9._/@+-]{1,200}$/
+
+/** One of PYTEST_RUNNERS by its path, as git grep lists it: what crew names is only ever one of those. */
+const RUNNER_PATH = /^(?:\.github\/workflows\/[^\0]+\.ya?ml|\.gitlab-ci\.yml|\.circleci\/config\.yml|azure-pipelines\.yml|Jenkinsfile|tox\.ini|noxfile\.py|Makefile|justfile)$/
+
 const JS_LOCKS: readonly [string, FoundTool][] = [['pnpm-lock.yaml', 'pnpm'], ['yarn.lock', 'yarn'], ['package-lock.json', 'npm']]
 const PY_LOCKS: readonly [string, FoundTool][] = [['uv.lock', 'uv'], ['poetry.lock', 'poetry']]
 
@@ -134,16 +162,17 @@ const PY_LOCKS: readonly [string, FoundTool][] = [['uv.lock', 'uv'], ['poetry.lo
  * from the repo's root: the test script with npm --prefix, pnpm --dir or
  * yarn --cwd; go test -v ./... in the module's folder; pytest -v on the
  * folder, in uv's or poetry's environment when the project has their lock
- * (from the lock's folder when it is not the root's). Pure.
+ * (from the lock's folder when it is not the root's), uv asked for the
+ * dependency group or extra that declares pytest (`uvAsk`). Pure.
  */
-export const commandFor = (tool: FoundTool, dir: string, lockAt = ''): string[] => {
+export const commandFor = (tool: FoundTool, dir: string, lockAt = '', uvAsk: readonly string[] = []): string[] => {
   if (tool === 'npm') return dir === '' ? ['npm', 'test'] : ['npm', '--prefix', dir, 'test']
   if (tool === 'pnpm') return dir === '' ? ['pnpm', 'test'] : ['pnpm', '--dir', dir, 'test']
   if (tool === 'yarn') return dir === '' ? ['yarn', 'test'] : ['yarn', '--cwd', dir, 'test']
   if (tool === 'go') return dir === '' ? ['go', 'test', '-v', './...'] : ['go', '-C', dir, 'test', '-v', './...']
   const rel = lockAt === '' ? dir : dir === lockAt ? '' : dir.slice(lockAt.length + 1)
   const pytest = ['python', '-m', 'pytest', '-v', ...(rel === '' ? [] : [rel])]
-  if (tool === 'uv') return lockAt === '' ? ['uv', 'run', ...pytest] : ['uv', '--directory', lockAt, 'run', ...pytest]
+  if (tool === 'uv') return lockAt === '' ? ['uv', 'run', ...uvAsk, ...pytest] : ['uv', '--directory', lockAt, 'run', ...uvAsk, ...pytest]
   if (tool === 'poetry') return lockAt === '' ? ['poetry', 'run', ...pytest] : ['poetry', '-C', lockAt, 'run', ...pytest]
   return ['python3', '-m', 'pytest', '-v', ...(dir === '' ? [] : [dir])]
 }
@@ -174,7 +203,10 @@ const pathsOf = (stdout: string): string[] => [...new Set(stdout.split('\0').fil
  * folder that holds tests are read, at most FOUND_READ, the nearest the root
  * first. Undefined when git could not list the files.
  */
-export async function scanFound(git: GitRun, prefix: string): Promise<{ rows: FoundScanRow[]; cut?: true } | undefined> {
+/** A uv.lock's or poetry.lock's line naming the package pytest, as git grep -E reads it: a plugin's own name is not it. */
+export const LOCK_PYTEST = '^name = "pytest"[[:space:]]*$'
+
+export async function scanFound(git: GitRun, prefix: string, prepped = false): Promise<{ rows: FoundScanRow[]; cut?: true } | undefined> {
   const listed = await git(['ls-files', '-z', '--', ...MANIFEST_SPECS])
   if (listed.exitCode !== 0) return undefined
   const manifests = pathsOf(listed.stdout).filter(p => MANIFESTS.includes(base(p)))
@@ -271,7 +303,32 @@ export async function scanFound(git: GitRun, prefix: string): Promise<{ rows: Fo
   if (top !== undefined && !groups.has('npm:') && below.length > 0) groups.set('npm:', { kind: 'npm', dir: '', files: [], tc: below.some(g => g.tc) })
   const locks = new Map<string, string[]>()
   for (const [d, files] of at) locks.set(d, files.filter(f => [...JS_LOCKS, ...PY_LOCKS].some(([l]) => l === f)))
+  const pyproject = (d: string): string => (d === '' ? 'pyproject.toml' : `${d}/pyproject.toml`)
+  // Where the pyproject.toml files from a python folder up to its lock's folder declare pytest: one that puts it in
+  // what the runner installs by default settles it; else a group or extra of the lock's own project, asked for; one
+  // crew could not read, or another's group or extra, is not known; none at all is none.
+  const declaredFor = (dir: string, top: string, tool: 'uv' | 'poetry'): { decl: PytestDecl; file?: string } => {
+    let atTop: PytestDecl | undefined
+    let first: string | undefined
+    let other = false
+    for (let d: string | undefined = dir; d !== undefined; d = d === top || d === '' ? undefined : dirOf(d)) {
+      if (!has(d, 'pyproject.toml')) continue
+      const text = texts.get(pyproject(d))
+      if (text === undefined) return { decl: { at: 'unknown' } }
+      const decl = pytestDeclared(text, tool)
+      if (decl.at === 'default') return { decl }
+      first ??= pyproject(d)
+      if (d === top) atTop = decl
+      else if (decl.at !== 'none') other = true
+    }
+    if (atTop !== undefined && (atTop.at === 'group' || atTop.at === 'extra')) return { decl: atTop }
+    if (other || first === undefined || atTop?.at === 'unknown') return { decl: { at: 'unknown' } }
+    return { decl: { at: 'none' }, file: has(top, 'pyproject.toml') ? pyproject(top) : first }
+  }
   const rows: FoundScanRow[] = []
+  // Python folders whose pytest is in none of the dependencies, till their lock is looked in.
+  const maybe: { row: FoundScanRow; argv: string[]; lock: string }[] = []
+  const lockName = (tool: FoundTool): string => PY_LOCKS.find(([, t]) => t === tool)?.[0] ?? ''
   for (const [key, g] of groups) {
     const common = { key, kind: g.kind, dir: g.dir, ...(g.tc ? { tc: true as const } : {}), files: g.files }
     if (g.norule !== undefined) {
@@ -282,7 +339,11 @@ export async function scanFound(git: GitRun, prefix: string): Promise<{ rows: Fo
     const tool: FoundTool = g.kind === 'go' ? 'go' : g.kind === 'npm' ? (lock?.tool ?? 'npm') : (lock?.tool ?? 'python')
     const file = g.kind === 'npm' ? (g.dir === '' ? 'package.json' : `${g.dir}/package.json`) : g.kind === 'go' ? (g.dir === '' ? 'go.mod' : `${g.dir}/go.mod`) : (pytestAt.get(g.dir) ?? '')
     const script = scripts.get(g.dir)
-    const lockSaid = lock === undefined || lock.tool === 'npm' ? '' : `（有 ${lock.at === '' ? '' : `${lock.at}/`}${[...JS_LOCKS, ...PY_LOCKS].find(([, t]) => t === lock.tool)?.[0] ?? ''}，用 ${lock.tool} 跑）`
+    const py = g.kind === 'py' && lock !== undefined && (lock.tool === 'uv' || lock.tool === 'poetry') ? declaredFor(g.dir, lock.at, lock.tool) : undefined
+    const decl = py?.decl
+    const uvAsk = decl?.at === 'group' ? ['--group', decl.name] : decl?.at === 'extra' ? ['--extra', decl.name] : []
+    const declSaid = decl?.at === 'group' ? `；pytest 在 [dependency-groups] 的 ${decl.name}` : decl?.at === 'extra' ? `；pytest 在 [project.optional-dependencies] 的 ${decl.name}` : decl?.at === 'none' ? '；pytest 沒有列在相依套件裡' : ''
+    const lockSaid = lock === undefined || lock.tool === 'npm' ? '' : `（有 ${lock.at === '' ? '' : `${lock.at}/`}${[...JS_LOCKS, ...PY_LOCKS].find(([, t]) => t === lock.tool)?.[0] ?? ''}，用 ${lock.tool} 跑${declSaid}）`
     const said =
       g.kind === 'npm'
         ? `scripts.test：${script ?? ''}${lockSaid}`
@@ -296,7 +357,36 @@ export async function scanFound(git: GitRun, prefix: string): Promise<{ rows: Fo
       rows.push({ ...common, tool, file, said, ...extra, bad: true })
       continue
     }
-    rows.push({ ...common, tool, argv: commandFor(tool, g.dir, g.kind === 'py' ? (lock?.at ?? '') : ''), file, said, ...extra })
+    const argv = commandFor(tool, g.dir, g.kind === 'py' ? (lock?.at ?? '') : '', uvAsk)
+    // pytest in none of the project's dependencies: uv run or poetry run would not find it, and crew installs nothing for
+    // the project. Not with a worktree prep command, which may install it: crew cannot tell then, and runs it as before.
+    if (decl?.at === 'none' && lock !== undefined && (tool === 'uv' || tool === 'poetry') && !prepped) {
+      maybe.push({ row: { ...common, tool, file, said, ...extra, nodep: { file: py?.file ?? file, tool, ci: [] } }, argv, lock: lock.at === '' ? lockName(tool) : `${lock.at}/${lockName(tool)}` })
+      continue
+    }
+    rows.push({ ...common, tool, argv, file, said, ...extra })
+  }
+  if (maybe.length > 0) {
+    // A plugin (pytest-cov, pytest-xdist…) brings pytest with it: a lock with pytest in it may well install it, so the
+    // command runs as before. Read by git grep for its package line alone (a [[package]]'s `name = "pytest"`, a line
+    // end of \r too), never as a command; each lock's path taken literally, whatever its folder's name holds.
+    const inLock = await git(['grep', '-l', '-z', '-I', '-E', LOCK_PYTEST, '--', ...[...new Set(maybe.map(m => m.lock))].map(l => `:(literal)${l}`)])
+    // Exit 1: no lock lists it. Past that git could not look: crew cannot tell, and runs the command as before.
+    const unsure = inLock.exitCode > 1
+    const locked = new Set(inLock.exitCode === 0 ? pathsOf(inLock.stdout) : [])
+    for (const m of maybe) {
+      if (!unsure && !locked.has(m.lock)) rows.push(m.row)
+      else {
+        const { nodep: _nodep, ...row } = m.row
+        rows.push({ ...row, argv: m.argv, said: row.said.replace('；pytest 沒有列在相依套件裡', unsure ? '' : `；pytest 沒有直接列在相依套件裡，${m.lock} 裡有`) })
+      }
+    }
+    // Where the project itself runs pytest (its CI, tox, a Makefile): named to the person, never read as a command.
+    if (rows.some(r => r.nodep !== undefined)) {
+      const ran = await git(['grep', '-l', '-z', '-I', '-w', '-F', 'pytest', '--', ...PYTEST_RUNNERS])
+      const ci = ran.exitCode === 0 ? pathsOf(ran.stdout).filter(p => SHOWN_PATH.test(p) && RUNNER_PATH.test(p)).sort().slice(0, CI_SHOWN) : []
+      for (const r of rows) if (r.nodep !== undefined) r.nodep.ci = ci
+    }
   }
   return { rows: sortRows(rows), ...(cut || listed.isStdoutTruncated === true || all.isStdoutTruncated === true ? { cut: true as const } : {}) }
 }
@@ -316,14 +406,21 @@ export const sortRows = <T extends Pick<FoundScanRow, 'dir' | 'kind' | 'tc'>>(ro
  * a root package.json with a test script runs the JavaScript of each folder
  * below it. Pure.
  */
-export const planFound = (scan: readonly FoundScanRow[], o: { user: readonly (readonly string[])[]; off: ReadonlySet<string>; back?: ReadonlySet<string> }): FoundPlan => {
+export const planFound = (scan: readonly FoundScanRow[], o: { user: readonly (readonly string[])[]; off: ReadonlySet<string>; back?: ReadonlySet<string>; mine?: number; instead?: ReadonlyMap<string, number> }): FoundPlan => {
   const back = o.back ?? new Set<string>()
+  const mine = Math.min(o.mine ?? o.user.length, o.user.length)
   const rows: FoundRow[] = sortRows(scan).map(r => {
     if (r.bad === true) return { ...r, status: 'bad' }
     if (r.norule === true) return { ...r, status: 'norule' }
-    const by = o.user.findIndex(argv => reachOf(argv, { dir: r.dir, kind: r.kind, ...(r.kind === 'npm' ? { test: true } : {}) }) === 'all')
+    // The brain's commands (past the person's) never take the place of one the person turned off: it stays theirs to put back.
+    const by = o.user.findIndex((argv, i) => (i < mine || !o.off.has(r.key)) && reachOf(argv, { dir: r.dir, kind: r.kind, ...(r.kind === 'npm' ? { test: true } : {}) }) === 'all')
     if (by >= 0) return { ...r, status: 'replaced', by: by + 1 }
     if (o.off.has(r.key)) return { ...r, status: 'off' }
+    // One that could not run when the brain set its commands in its place: the brain's that may run its folder runs instead.
+    const instead = o.instead?.get(r.key)
+    if (instead !== undefined && instead > mine && instead <= o.user.length) return { ...r, status: 'replaced', by: instead }
+    // Sure not to find pytest: not run, unless a command of the person's or the brain's runs its folder in its place.
+    if (r.nodep !== undefined) return { ...r, status: 'nodep' }
     return { ...r, status: 'run' }
   })
   const root = rows.find(r => r.kind === 'npm' && r.dir === '')
@@ -357,23 +454,27 @@ export const planFound = (scan: readonly FoundScanRow[], o: { user: readonly (re
   if (covering && root?.status === 'over') fill(false)
   let n = 0
   for (const r of rows) if (r.status === 'run') r.n = ++n
-  return { rows, run: rows.filter(r => r.status === 'run'), user: o.user.length, total: n + o.user.length }
+  return { rows, run: rows.filter(r => r.status === 'run'), user: o.user.length, mine, total: n + o.user.length }
 }
 
-/** The cause a found folder's test cases with no result have, from where it stands: none for one whose command ran; the root's script or the person's command for one another was to run. */
-export const causeOf = (r: FoundRow, broken?: string): NoneCause | undefined =>
+/** The cause a found folder's test cases with no result have, from where it stands: none for one whose command ran; the root's script, the person's command or the brain's (`brain`) for one another was to run. */
+export const causeOf = (r: FoundRow, broken?: string, brain = false): NoneCause | undefined =>
   r.status === 'off'
     ? 'off'
     : r.status === 'over'
       ? 'over'
       : r.status === 'norule'
         ? 'norule'
-        : r.status === 'bad'
+        : r.status === 'nodep'
+          ? 'nodep'
+          : r.status === 'bad'
           ? 'bad'
           : r.status === 'covered'
             ? 'covered'
             : r.status === 'replaced'
-              ? 'replaced'
+              ? brain
+                ? 'brain'
+                : 'replaced'
               : r.status === 'run' && broken !== undefined
                 ? 'broken'
                 : undefined
@@ -381,7 +482,7 @@ export const causeOf = (r: FoundRow, broken?: string): NoneCause | undefined =>
 /** What a run's reasons read of each found folder. Pure. */
 export const hintsOf = (plan: FoundPlan, broken: Readonly<Record<string, string>> = {}): RowHint[] =>
   plan.rows.map(r => {
-    const cause = causeOf(r, broken[r.key])
+    const cause = causeOf(r, broken[r.key], r.status === 'replaced' && (r.by ?? 1) > plan.mine)
     return {
       dir: r.dir,
       kind: r.kind,
@@ -389,6 +490,7 @@ export const hintsOf = (plan: FoundPlan, broken: Readonly<Record<string, string>
       ...(r.argv === undefined ? {} : { cmd: foundCmd(r) }),
       ...(r.rank === undefined ? {} : { rank: r.rank }),
       ...(cause === 'broken' ? { error: broken[r.key] } : {}),
+      ...(cause === 'nodep' && r.nodep !== undefined ? { error: nodepWhy(r.nodep), file: r.nodep.file } : {}),
       ...(r.norule === true ? { file: r.file } : {}),
     }
   })
@@ -419,25 +521,125 @@ export const FOUND_CHIPS: Record<FoundStatus, { text: string; tone: 'run' | 'tod
   replaced: { text: '由你的指令取代', tone: 'kind' },
   covered: { text: '根目錄那條會跑', tone: 'kind' },
   norule: { text: '不自動跑', tone: 'todo' },
+  nodep: { text: '不自動跑', tone: 'todo' },
   bad: { text: '不自動跑', tone: 'todo' },
   over: { text: `這次不跑：超過 ${MAX_TEST_COMMANDS} 條`, tone: 'wait' },
 }
 
-/** Why a found row stands where it does, for the person; none for one that runs as found. */
-export const foundWhy = (r: FoundRow, plan: FoundPlan, broken?: string): string | undefined => {
+/** Why a found row stands where it does, for the person; none for one that runs as found. `brain`: the brain sets a command in place of one that cannot run. */
+export const foundWhy = (r: FoundRow, plan: FoundPlan, broken?: string, brain = false): string | undefined => {
   // The root's name ends in a bracket: no space before 的 there.
   const where = `${dirShown(r.dir)}${r.dir === '' ? '' : ' '}`
   if (r.status === 'off') return `你關掉了這條，記在這台電腦，之後再找到也不跑。${where}的 test case 在測試那一關算缺口，不算通過。`
-  if (r.status === 'replaced') return `你的第 ${plan.run.length + (r.by ?? 1)} 條會跑整個 ${dirShown(r.dir)}，這條就不跑，免得重複。`
+  if (r.status === 'replaced' && (r.by ?? 1) > plan.mine) return `大腦換上的第 ${plan.run.length + (r.by ?? 1)} 條（從專案找到、試跑過的）會跑 ${where}的測試，這條就不跑。`
+  if (r.status === 'replaced') return `你的第 ${plan.run.length + (r.by ?? 1)} 條會跑 ${where}的全部測試，這條就不跑，免得重複。`
   if (r.status === 'covered') {
     const root = plan.rows.find(x => x.kind === 'npm' && x.dir === '')
-    const cmd = root === undefined ? 'npm test' : root.status === 'replaced' ? `你的第 ${plan.run.length + (root.by ?? 1)} 條` : foundCmd(root)
-    return `根目錄的 ${cmd}${root?.script === undefined ? ' ' : `（${root.script}）`}會跑每個子專案，這裡再跑一次會重複。跑完輸出裡看不到 ${where}的測試檔的話，下次把這條加回來跑。`
+    const whose = (root?.by ?? 1) > plan.mine ? '大腦換上的' : '你的'
+    // The root's command in its place is the person's or the brain's own: the root's script is not what it runs.
+    const lead =
+      root === undefined ? '根目錄的 npm test ' : root.status === 'replaced' ? `${whose}第 ${plan.run.length + (root.by ?? 1)} 條` : `根目錄的 ${foundCmd(root)}${root.script === undefined ? ' ' : `（${root.script}）`}`
+    return `${lead}會跑每個子專案，這裡再跑一次會重複。跑完輸出裡看不到 ${where}的測試檔的話，下次把這條加回來跑。`
   }
   if (r.status === 'norule') return `${r.file} 沒有 pytest 設定，看不出這裡用什麼跑測試。要跑的話，在下面自己加一條。`
+  if (r.status === 'nodep' && r.nodep !== undefined && brain) return `${nodepSaid(r.nodep)}。大腦會從專案找出能跑的指令${ciOf(r.nodep).length === 0 ? '' : `（例如照 ${ciOf(r.nodep).join('、')}）`}、試跑過再換上，crew 換上後自己重跑，不用你做什麼。`
+  if (r.status === 'nodep' && r.nodep !== undefined) return `${nodepSaid(r.nodep)}。要跑的話，把 pytest 加進專案的相依套件，或在下面自己加一條${ciOf(r.nodep).length === 0 ? '' : '（可以照專案跑 pytest 的寫法）'}。${where}的 test case 在測試那一關算缺口，不算通過。`
   if (r.status === 'bad') return `資料夾名稱有 crew 不放進指令的字元（例如 ; | & $、換行或開頭的 -），crew 不幫它組指令。要跑的話，在下面自己加一條。`
   if (r.status === 'over') return `排第 ${r.rank ?? ''}，一次最多跑 ${MAX_TEST_COMMANDS} 條。${where}的 test case 這次在測試那一關算缺口。`
+  if (broken !== undefined && brain) return `上次跑不起來（${broken}）。大腦會從專案找出能跑的指令、試跑過再換上，crew 換上後自己重跑，不用你做什麼；換上之前這條照樣再試。`
   if (broken !== undefined) return `上次跑不起來（${broken}）。這次照樣再試；其他條照跑、照算。${where}的 test case 跑不起來時沒有結果，在測試那一關算缺口。`
   if (r.back === true) return `上次根目錄那條跑完，輸出裡看不到 ${where}的測試檔，所以這次把這條加回來跑。`
   return undefined
+}
+
+/** The files a kept record names as running pytest: only names, as crew wrote them. */
+const ciOf = (n: NoDep): string[] => (Array.isArray(n.ci) ? n.ci.filter((x): x is string => typeof x === 'string').slice(0, 3) : [])
+
+/** Why the command would not find pytest in a python folder crew does not run, and where the project runs pytest itself. Pure. */
+export const nodepWhy = (n: NoDep): string =>
+  `pytest 沒有列在 ${String(n.file)} 的相依套件裡（${n.tool === 'poetry' ? '[tool.poetry] 的 dependencies、group、dev-dependencies，以及 [project] 的 dependencies' : '[project] 的 dependencies、[dependency-groups]、[tool.uv] dev-dependencies'} 都沒有），${n.tool === 'poetry' ? 'poetry run' : 'uv run'} 找不到 pytest${ciOf(n).length === 0 ? '' : `；專案的 ${ciOf(n).join('、')} 有跑 pytest`}`
+
+/** The found folders crew does not run as their pytest is in none of the dependencies, with why: the brain's to set a command for, as one that could not run. Pure. */
+export const nodepBroken = (plan: Pick<FoundPlan, 'rows'>): Record<string, string> =>
+  Object.fromEntries(plan.rows.flatMap(r => (r.status === 'nodep' && r.nodep !== undefined ? [[r.key, nodepSaid(r.nodep)]] : [])))
+
+/** The keys of the found folders a kept look marks as having pytest in none of the dependencies. */
+export const nodepKeys = (rows: readonly FoundScanRow[] = []): string[] => rows.filter(r => r.nodep !== undefined).map(r => r.key)
+
+/** A found folder's command as crew shows it; for one crew builds none, the folder's tests. */
+export const foundShown = (r: Pick<FoundScanRow, 'argv' | 'dir' | 'kind'>): string =>
+  r.argv === undefined ? `${dirShown(r.dir)}${r.dir === '' ? '' : ' '}的${r.kind === 'py' ? ' python ' : ''}測試` : foundCmd(r)
+
+/** Where a found command came from, as the brain is told of one that cannot run: none of crew's for python it does not run for pytest missing. Pure. */
+export const foundWhere = (r: Pick<FoundScanRow, 'file' | 'dir' | 'nodep'>): string =>
+  r.nodep !== undefined ? `crew 照 ${r.file} 找到，pytest 沒有列在相依套件裡，crew 沒有替它組指令、不自動跑` : `crew 照 ${r.file} 組的，跑${dirShown(r.dir)}`
+
+/** Why crew does not run a python folder whose pytest is in none of the project's dependencies, as the settings say it. Pure. */
+export const nodepSaid = (n: NoDep): string => `${nodepWhy(n)}。crew 不替專案裝套件，所以不自動跑這條`
+
+/**
+ * A found command's runner missing, in plain words before the line that says
+ * so: pytest missing from the environment uv, poetry or python3 runs in, and
+ * what sets it up. The line alone for any other, and for a command crew did
+ * not build (`tool` undefined): crew cannot tell why there. Pure.
+ */
+export const missingSaid = (tool: string | undefined, line: string): string => {
+  if (!/No module named pytest\s*$/.test(line)) return line
+  const plain =
+    tool === 'uv'
+      ? 'uv 的環境裡沒有 pytest（專案的相依套件裡沒有它，或它在 uv run 預設不裝的 group、extra）'
+      : tool === 'poetry'
+        ? 'poetry 的環境裡沒有 pytest（還沒跑 poetry install，例如在「設定」分頁的 worktree 準備指令跑）'
+        : tool === 'python'
+          ? '這台電腦的 python3 沒有裝 pytest（例如在「設定」分頁的 worktree 準備指令裝好）'
+          : undefined
+  return plain === undefined ? line : `${plain}：${line}`
+}
+
+/**
+ * The test commands of a run as the person and the brain are told of them:
+ * how many crew found and how many of those ran, each found one that did not
+ * (what it is, how it stands, why), and how many the person set. Kept with
+ * the flow, so the finish says it.
+ */
+export type Tested = { found: number; ran: number; user: number; brain?: number; instead?: number; out: { what: string; how: string; why: string }[] }
+
+/** The most found commands that did not run told one by one. */
+const OUT_TOLD = 5
+
+/**
+ * A run's test commands told from its plan, the commands that could not
+ * start (by key), and the brain's that run (`brain`, each by its key and as
+ * shown). Pure.
+ */
+export const testedOf = (plan: FoundPlan, broken: Readonly<Record<string, string>> = {}, brain: readonly { key: string; cmd: string }[] = []): Tested => {
+  const out: Tested['out'] = []
+  let ran = 0
+  let instead = 0
+  for (const r of plan.rows) {
+    const what = foundShown(r)
+    const why = broken[r.key]
+    if (r.status === 'replaced' || r.status === 'covered') instead++
+    else if (r.status === 'run' && why === undefined) ran++
+    else if (r.status === 'run' && why !== undefined) out.push({ what, how: '跑不起來', why })
+    else if (r.status === 'nodep' && r.nodep !== undefined) out.push({ what, how: '不自動跑', why: nodepWhy(r.nodep) })
+    else if (r.status === 'norule') out.push({ what, how: '不自動跑', why: `${r.file} 沒有 pytest 設定` })
+    else if (r.status === 'bad') out.push({ what, how: '不自動跑', why: '資料夾名稱有 crew 不放進指令的字元' })
+    else if (r.status === 'over') out.push({ what, how: '這次沒排進去', why: `一次最多跑 ${MAX_TEST_COMMANDS} 條` })
+    else if (r.status === 'off') out.push({ what, how: '沒跑', why: '你關掉了這條' })
+  }
+  for (const b of brain) if (broken[b.key] !== undefined) out.push({ what: `大腦換上的 ${b.cmd}`, how: '跑不起來', why: broken[b.key] ?? '' })
+  return { found: plan.rows.length, ran, user: plan.mine, ...(brain.length === 0 ? {} : { brain: brain.length }), ...(instead === 0 ? {} : { instead }), out }
+}
+
+/** A run's test commands in one sentence: how many crew found and ran, each that did not and why, and the person's. Pure. */
+export const testedSaid = (t: Tested): string => {
+  const out = (Array.isArray(t.out) ? t.out : []).filter(o => typeof o?.what === 'string' && typeof o.how === 'string' && typeof o.why === 'string')
+  const count = (n: unknown): number => (typeof n === 'number' && Number.isFinite(n) ? n : 0)
+  // A command ends in a word of its own; a folder's tests end in Chinese, which takes no space.
+  const told = out.slice(0, OUT_TOLD).map(o => `${o.what}${/[\x21-\x7e]$/.test(o.what) ? ' ' : ''}${o.how}：${o.why}`)
+  const more = out.length > OUT_TOLD ? `，還有 ${out.length - OUT_TOLD} 條沒跑` : ''
+  const instead = typeof t.instead === 'number' && t.instead > 0 ? `、${t.instead} 條由別條指令代跑` : ''
+  const brain = typeof t.brain === 'number' && t.brain > 0 ? `，大腦換上的 ${t.brain} 條` : ''
+  return `crew 從專案找到 ${count(t.found)} 條${count(t.found) === 0 ? '' : `，跑了 ${count(t.ran)} 條${instead}`}${told.length === 0 ? '' : `；${told.join('；')}${more}`}；你自己設定的 ${count(t.user)} 條${brain}`
 }

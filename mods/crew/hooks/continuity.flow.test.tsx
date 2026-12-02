@@ -241,6 +241,20 @@ describe('the person’s repair', () => {
     expect(w.git.worktrees.has(`${ROOT}/.crew/work/prd`)).toBe(true)
   })
 
+  test('a worktree crew removes and makes again leaves the folders crew looks at again for Codex’s marking', async ($, on) => {
+    const w = world($, on)
+    w.disk.set(`${ROOT}/.crew/prd-tracker.json`, plannedBoard('docs/PRD.md'))
+    w.store.set(`state:${ROOT}`, BUILDING)
+    w.git.branches.set('crew/prd', [{ sha: 'c0ffee'.padEnd(40, '0'), subject: 'init' }])
+    w.git.worktrees.set(`${ROOT}/.crew/work/prd`, 'crew/prd')
+    w.store.set(`work:${ROOT}:docs/PRD.md`, { branch: 'crew/prd', dir: `${ROOT}/.crew/work/prd`, base: 'c0ffee'.padEnd(40, '0'), seen: {} })
+    // crew could not mark it after a Codex run of an earlier crew, and was to look at it again.
+    w.store.set(`codexRecheck:${ROOT}`, { dirs: [`${ROOT}/.crew/work/prd`, `${ROOT}/.crew/work/other`] })
+    await start($)
+    expect((await $.command.run(command('repair'))).text).toMatch(/✓ 重新開了 worktree/)
+    expect(w.store.get(`codexRecheck:${ROOT}`)).toEqual({ dirs: [`${ROOT}/.crew/work/other`] })
+  })
+
   test('the tech lead’s run saying the files of tasks, lost to a restart, is asked again on 接續', async ($, on) => {
     const w = world($, on)
     w.store.set(`settings:${ROOT}`, { agents: 4 })
@@ -254,7 +268,7 @@ describe('the person’s repair', () => {
     await ui.unmount()
     await w.clock.advance(1_000)
     const asked = [...w.sent.map(m => m.text), ...w.spawned.filter(s => s.subagentType === 'crew:techlead').map(s => s.prompt)].join('\n')
-    expect(asked).toMatch(/沒寫會改哪些檔案[\s\S]*TASK-001、TASK-002/)
+    expect(asked).toMatch(/沒寫會改哪些檔案[\s\S]*PRD-001 的 TASK-001；PRD-002 的 TASK-002/)
   })
 
   test('rebuilds from the board a PRD neither copy of crew holds', async ($, on) => {
@@ -267,5 +281,82 @@ describe('the person’s repair', () => {
     const said = (await $.command.run(command('repair'))).text
     expect(said).toMatch(/✓ 從看板重建 docs\/PRD\.md/)
     expect(w.store.get(`state:${ROOT}`)).toMatchObject({ prdPath: 'docs/PRD.md' })
+  })
+
+  test('rebuilding from the board takes back each feature’s branch crew made beside its own, with what is on it', async ($, on) => {
+    const w = world($, on)
+    w.disk.set(`${ROOT}/.crew/prd-tracker.json`, plannedBoard('docs/PRD.md'))
+    // In git, as crew left it: its branch and worktree, and PRD-001's branch with its task merged back; nothing on the PRD's own.
+    const init = w.git.branches.get('HEAD')?.[0] ?? { sha: '', subject: '' }
+    const one = { sha: 'a1'.padEnd(40, '1'), subject: 'crew: 合回 TASK-001', parents: [init.sha, 'b2'.padEnd(40, '2')] }
+    w.git.branches.set('crew/prd', [init])
+    w.git.branches.set('crew/prd-prd-001', [one, init])
+    w.git.worktrees.set(`${ROOT}/.crew/work/prd`, 'crew/prd')
+    w.disk.set(`${ROOT}/.crew/work/prd/.git`, `gitdir: ${ROOT}/.git/worktrees/prd`)
+    await start($)
+    expect((await $.command.run(command('repair'))).text).toMatch(/✓ 從看板重建 docs\/PRD\.md，接回 crew 的分支 crew\/prd/)
+    const work = w.store.get(`work:${ROOT}:docs/PRD.md`) as { features?: Record<string, { branch: string; legacy?: string }>; split?: unknown }
+    expect(work.features).toEqual({ 'PRD-001': { branch: 'crew/prd-prd-001' } })
+    expect(work.split).toBeUndefined()
+  })
+
+  /** In git, as crew left it: PRD-002's work on the PRD's branch, PRD-001's on a branch of its own, and TASK-001's worktree cut from `cut`. */
+  const leftInGit = (w: ReturnType<typeof world>, cut: 'prd-older' | 'feature') => {
+    const init = w.git.branches.get('HEAD')?.[0] ?? { sha: '', subject: '' }
+    const p1 = { sha: 'c1'.padEnd(40, '1'), subject: 'TASK-002: 完成 TASK-002' }
+    const p2 = { sha: 'c2'.padEnd(40, '2'), subject: 'TASK-002: 修 TASK-002' }
+    const one = { sha: 'a1'.padEnd(40, '1'), subject: 'crew: 合回 TASK-001', parents: [init.sha, 'b2'.padEnd(40, '2')] }
+    w.git.branches.set('crew/prd', [p2, p1, init])
+    w.git.branches.set('crew/prd-prd-001', [one, init])
+    const t1 = { sha: 'd1'.padEnd(40, '1'), subject: 'TASK-001: 進行中' }
+    w.git.branches.set('crew/prd-task-001', cut === 'prd-older' ? [t1, p1, init] : [t1, one, init])
+    w.git.worktrees.set(`${ROOT}/.crew/work/prd`, 'crew/prd')
+    w.git.worktrees.set(`${ROOT}/.crew/work/prd-t001`, 'crew/prd-task-001')
+    w.disk.set(`${ROOT}/.crew/work/prd/.git`, `gitdir: ${ROOT}/.git/worktrees/prd`)
+  }
+
+  test('a task taken back from git, cut from the PRD’s branch before its last commit, merges back into the PRD’s branch, not its feature’s', async ($, on) => {
+    const w = world($, on)
+    w.disk.set(`${ROOT}/.crew/prd-tracker.json`, plannedBoard('docs/PRD.md'))
+    leftInGit(w, 'prd-older')
+    await start($)
+    expect((await $.command.run(command('repair'))).text).toMatch(/✓ 從看板重建 docs\/PRD\.md，接回 crew 的分支 crew\/prd/)
+    const work = w.store.get(`work:${ROOT}:docs/PRD.md`) as { features?: Record<string, { branch: string; legacy?: string }>; tasks?: Record<string, { branch: string; into?: string }> }
+    expect(work.features?.['PRD-001']).toEqual({ branch: 'crew/prd-prd-001' })
+    expect(work.features?.['PRD-002']?.legacy).toMatch(/它的工作在 crew\/prd 上，照舊留在那裡/)
+    // It holds PRD-002's work: in PRD-001's branch it would bring that work along.
+    expect(work.tasks?.['TASK-001']).toEqual({ branch: 'crew/prd-task-001', dir: `${ROOT}/.crew/work/prd-t001` })
+  })
+
+  test('a task taken back from git, cut from its feature’s branch, merges back into that branch', async ($, on) => {
+    const w = world($, on)
+    w.disk.set(`${ROOT}/.crew/prd-tracker.json`, plannedBoard('docs/PRD.md'))
+    leftInGit(w, 'feature')
+    await start($)
+    expect((await $.command.run(command('repair'))).text).toMatch(/✓ 從看板重建 docs\/PRD\.md，接回 crew 的分支 crew\/prd/)
+    const work = w.store.get(`work:${ROOT}:docs/PRD.md`) as { tasks?: Record<string, { branch: string; into?: string }> }
+    expect(work.tasks?.['TASK-001']).toEqual({ branch: 'crew/prd-task-001', dir: `${ROOT}/.crew/work/prd-t001`, into: 'crew/prd-prd-001' })
+  })
+
+  test('a task taken back from git, cut from its feature’s branch, merges back there though crew took the shared work into the PRD’s branch too', async ($, on) => {
+    const w = world($, on)
+    w.disk.set(`${ROOT}/.crew/prd-tracker.json`, plannedBoard('docs/PRD.md'))
+    leftInGit(w, 'feature')
+    const init = w.git.branches.get('HEAD')?.[0] ?? { sha: '', subject: '' }
+    const [p1, p2] = (w.git.branches.get('crew/prd') ?? []).slice(-3, -1).reverse()
+    // The shared tasks' work, on their branch: PRD-001's branch was made from it, and crew took it into the PRD's branch too.
+    const b1 = { sha: 'e1'.padEnd(40, '1'), subject: 'crew: 合回 TASK-003' }
+    const one = { sha: 'a1'.padEnd(40, '1'), subject: 'crew: 合回 TASK-001', parents: [b1.sha, 'b2'.padEnd(40, '2')] }
+    const bi = { sha: 'f1'.padEnd(40, '1'), subject: 'crew: 帶進共用基礎', parents: [p2?.sha ?? '', b1.sha] }
+    w.git.branches.set('crew/prd-base', [b1, init])
+    w.git.branches.set('crew/prd', [bi, b1, p2 ?? init, p1 ?? init, init])
+    w.git.branches.set('crew/prd-prd-001', [one, b1, init])
+    w.git.branches.set('crew/prd-task-001', [{ sha: 'd1'.padEnd(40, '1'), subject: 'TASK-001: 進行中' }, one, b1, init])
+    await start($)
+    expect((await $.command.run(command('repair'))).text).toMatch(/✓ 從看板重建 docs\/PRD\.md，接回 crew 的分支 crew\/prd/)
+    const work = w.store.get(`work:${ROOT}:docs/PRD.md`) as { features?: Record<string, { branch: string; legacy?: string }>; tasks?: Record<string, { branch: string; into?: string }> }
+    expect(work.features?.['PRD-002']?.legacy).toMatch(/它的工作在 crew\/prd 上，照舊留在那裡/)
+    // Where it meets the PRD's branch is the shared work, not PRD-002's: it holds nothing of the PRD's own.
+    expect(work.tasks?.['TASK-001']).toEqual({ branch: 'crew/prd-task-001', dir: `${ROOT}/.crew/work/prd-t001`, into: 'crew/prd-prd-001' })
   })
 })

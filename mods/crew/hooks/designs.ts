@@ -5,9 +5,9 @@
  * brings no decision of its own. Pure.
  */
 
-import { designsOf, mockupOfDesign } from './board'
+import { designsOf, EARLIER_WAITS, mockupOfDesign } from './board'
 import type { Design, DesignDecision, Tracker } from './board'
-import { fingerprint } from './prd'
+import { designFeatures, fingerprint } from './prd'
 
 /** crew's record of the person's decisions: design id → the decision, with the design it was made on. */
 export type Decided = Record<string, DesignDecision & { mark: string }>
@@ -47,4 +47,41 @@ export const withDecisions = (board: Tracker, decisions: ReadonlyMap<string, Des
     return { ...item, crew_designs: designs }
   })
   return changed ? { ...board, prd_items: items } : null
+}
+
+/**
+ * The person's decisions from the records kept per PRD, the PRD under way's
+ * first: a design drawn under an earlier PRD keeps the decision taken on it
+ * there. A record of the very design wins over one of another version.
+ */
+export const mergeDecided = (board: Tracker, records: readonly Decided[]): Decided => {
+  const marks = new Map(board.prd_items.flatMap(i => designsOf(i)).map(d => [d.id, designMark(d)] as const))
+  const out: Decided = {}
+  for (const r of records) {
+    for (const [id, d] of Object.entries(r)) {
+      const have = out[id]
+      if (have === undefined || (have.mark !== marks.get(id) && d.mark === marks.get(id))) out[id] = d
+    }
+  }
+  return out
+}
+
+/** The designs in play of features an earlier PRD holds: decided under it, not asked about under this one. */
+export const earlierDesigns = (board: Tracker): Set<string> => {
+  const scope = new Set(designFeatures(board).map(i => i.id))
+  return new Set(board.prd_items.filter(i => i.crew_dropped === undefined && !scope.has(i.id)).flatMap(i => designsOf(i).filter(d => d.crew_dropped === undefined).map(d => d.id)))
+}
+
+/** What crew answers for a question on one of those designs. */
+export const EARLIER_SAID = `這是${EARLIER_WAITS}。`
+
+/** Whether a mockup file's text is the one the board names: its version and its mark (`loose`: its version). */
+export const mockupFits = (text: string | undefined, mockup: { version: number; mark: string }, loose = false): boolean => {
+  if (text === undefined) return false
+  try {
+    const v = JSON.parse(text) as { version?: unknown; html?: unknown }
+    return typeof v.html === 'string' && v.version === mockup.version && (loose || fingerprint(v.html) === mockup.mark)
+  } catch {
+    return false
+  }
 }

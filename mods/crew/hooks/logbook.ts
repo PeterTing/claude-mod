@@ -10,6 +10,7 @@ import type { LogEntry, RoleId, RunStep } from './model'
 import { cut } from './prd'
 import { exitWords, prepWhere, tookWords } from './prep'
 import type { PrepExit } from './prep'
+import { untestedSaid } from './untested'
 
 const isRole = (who: unknown): who is RoleId => typeof who === 'string' && Object.hasOwn(ROLE_NAMES, who)
 
@@ -79,7 +80,8 @@ const wordsOf = (e: Line): Words | undefined => {
     }
     case 'tests': {
       const sha = stringOf(e.sha).slice(0, 7)
-      return { word: '跑測試', who: 'crew', text: `${String(e.passed ?? 0)}/${String(e.total ?? 0)} 個測試案例通過${sha === '' ? '' : `（commit ${sha}）`}`, ...(e.exit === 0 ? {} : { failed: true as const }) }
+      const feature = stringOf(e.feature)
+      return { word: '跑測試', who: 'crew', text: `${feature === '' ? '' : `${feature}：`}${String(e.passed ?? 0)}/${String(e.total ?? 0)} 個測試案例通過${sha === '' ? '' : `（commit ${sha}）`}`, ...(e.exit === 0 ? {} : { failed: true as const }) }
     }
     case 'review': {
       const notes = stringOf(e.notes)
@@ -116,8 +118,34 @@ const wordsOf = (e: Line): Words | undefined => {
       // crew's own merge: one stopped (by the prep, or crew's own trouble), one sent back to the builder, one that went in.
       if (failed !== '') return { word: '沒有合回', who: 'crew', ...said(`${task}：${failed}${e.prep === true ? '。等你回覆 crew 的問題' : ''}`), ...itemField(task), failed: true }
       if (refused !== '') return { word: '沒有合回', who: 'crew', ...said(`${task}：${refused}，退回給全端修`), ...itemField(task), failed: true }
+      // The shared tasks' work taken into a feature's branch: no task's merge.
+      if (typeof e.commit === 'string' && task === '' && stringOf(e.from) !== '') {
+        // A feature's work taken into the branch of one that needs it (needs.ts).
+        const need = stringOf(e.need)
+        return { word: '合回', who: 'crew', text: `${need === '' ? '共用基礎' : `${need} 的程式`}（${stringOf(e.from)}）併進 ${stringOf(e.into)}（commit ${e.commit.slice(0, 7)}）` }
+      }
+      // One whose tests gave no result went in all the same (untested.ts): marked, with why and who fixes the commands.
+      const untested = stringOf(e.untested)
+      // A command swapped in since that fails test cases the one before passed: named, the merge not taken back for it.
+      const swapped = stringOf(e.swapped)
+      if (typeof e.commit === 'string' && untested !== '') {
+        const u = { whole: e.partly !== true, why: untested }
+        return { word: u.whole ? '合回（沒測到）' : '合回（部分沒測到）', who: 'crew', ...said(`${task} 併進 ${stringOf(e.into)}（commit ${e.commit.slice(0, 7)}）。${untestedSaid(u, e.brain === true)}${swapped === '' ? '' : `。${swapped}`}`), ...itemField(task) }
+      }
+      if (typeof e.commit === 'string' && swapped !== '') return { word: '合回', who: 'crew', ...said(`${task} 併進 ${stringOf(e.into)}（commit ${e.commit.slice(0, 7)}）。${swapped}`), ...itemField(task) }
       if (typeof e.commit === 'string') return { word: '合回', who: 'crew', text: `${task} 併進 ${stringOf(e.into)}（commit ${e.commit.slice(0, 7)}）`, ...itemField(task) }
+      // Merges a load before asked for and lost with it (a reload, crew stopped), asked again.
+      const lost = Array.isArray(e.lost) ? e.lost.filter((x): x is string => typeof x === 'string') : []
+      if (lost.length > 0) return { word: '重新合回', who: 'crew', text: `${lost.join('、')}：流程還在等它們合回，crew 這邊沒有在合` }
       return undefined
+    }
+    case 'split': {
+      // A PRD begun on its branch alone, moved to a branch per feature: what moved, what stays and why, what waits for its tasks.
+      const list = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [])
+      const whole = stringOf(e.whole)
+      if (whole !== '') return { word: '分支', who: 'crew', ...said(`這份 PRD 照舊全部在 ${stringOf(e.branch)}：${whole}`) }
+      const parts = [list(e.moved).length === 0 ? '' : `搬到自己的分支：${list(e.moved).join('、')}`, list(e.kept).length === 0 ? '' : `留在 ${stringOf(e.branch)}：${list(e.kept).join('、')}`, list(e.pending).length === 0 ? '' : `任務做完再搬：${list(e.pending).join('、')}`].filter(x => x !== '')
+      return { word: '分支', who: 'crew', text: `每個功能一條分支（${parts.join('；')}）` }
     }
     case 'prd':
       return { word: '開始 PRD', who: nameOf(e.by), text: stringOf(e.path) }
@@ -138,6 +166,10 @@ const wordsOf = (e: Line): Words | undefined => {
     case 'check_start':
       if (e.kept === true) return { word: 'QA 開 app', who: 'crew', text: `用留給你驗收、還開著的 app（crew 分支 ${stringOf(e.sha)}）給 QA 實際操作 ${stringOf(e.feature)}（第 ${String(e.round ?? 1)} 輪）：${stringOf(e.url)}` }
       return { word: 'QA 開 app', who: 'crew', text: `在 QA 的工作目錄（crew 分支 ${stringOf(e.sha)}）開 app 給 QA 實際操作 ${stringOf(e.feature)}（第 ${String(e.round ?? 1)} 輪）：${stringOf(e.url)}` }
+    case 'check_wait': {
+      const lack = Array.isArray(e.for) ? e.for.filter((x): x is string => typeof x === 'string') : []
+      return { word: 'QA 等 app', who: 'crew', text: `QA 要檢查 ${stringOf(e.feature)}，但驗收用的 app 開著 ${lack.join('、')} 的版本，裡面沒有它：等你驗收完 ${lack.join('、')}，或關掉 app` }
+    }
     case 'accept_app':
       if (e.open === true) return { word: '驗收用的 app', who: '你', text: `你按了［開 app］（${stringOf(e.feature)}）` }
       if (e.up === true) return { word: '驗收用的 app', who: 'crew', text: `開好了（crew 分支 ${stringOf(e.sha)}${e.from === 'check' ? '，沿用 QA 檢查時開著的 app' : ''}）` }

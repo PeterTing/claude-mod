@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
+import { HEARTBEAT_MS } from './live'
+
 import { agentOf, approve, APP_CMD, APP_URL, build, checked, command, designed, done, NOW, paneText, paneUi, PLAN, reportShots, ROOT, SPLIT, start, textOf, world, write } from './world'
 
 /**
@@ -361,11 +363,18 @@ describe('the app kept for acceptance, closed or decided while QA’s check runs
     const starts = w.app.starts.length
     const checkers = checkersOf(w)
     markRead(w, 'PRD-002')
+    // crew's look at the commit the check needs takes a while: the person presses meanwhile. Only the check’s (checkOnKept): the
+    // check reads the stop command just before it, and nothing else reads it meanwhile (crew's page reads it with each frame it
+    // draws, so the page is closed till the person presses). The command's own look and the wait for the app's features read the
+    // same ref before it and go on: the one held is the third (`at`), so a hold on another one fails here.
+    w.web.say({ t: 'bye', client: 'c-local-0001' })
+    w.slow.git = { has: 'refs/heads/crew/prd^{commit}', ms: 20_000, held: 0, after: `stop:${ROOT}` }
     await $.command.run(command(`app-url ${APP_URL}`))
-    // crew's look at the commit the check needs (its first, past the command's own) takes a while: the person presses meanwhile.
-    w.slow.git = { has: 'refs/heads/crew/prd^{commit}', ms: 20_000, held: 0 }
     await until(w, () => w.slow.git.held > 0, 30)
+    // What a hold that came early leaves to do is done before the checks below (the 20 s hold is a timer: it stays).
+    await w.clock.settle()
     expect(w.slow.git.held).toBe(1)
+    expect(w.slow.git.at).toBe(3)
     expect(keptOf(w)?.checking).toBeUndefined()
     expect((await press(w, 'crew 驗收 app：關'))?.text).toBe('QA 正在用它檢查 PRD-002，檢查完 crew 就關掉。')
     expect(keptOf(w)).toMatchObject({ state: 'closing', checking: 'PRD-002' })
@@ -742,5 +751,164 @@ describe('the app kept for acceptance, with crew’s web page off', () => {
     await w.clock.advance(5_000)
     expect(w.app.starts).toHaveLength(checks)
     expect(keptOf(w)).toBeUndefined()
+  })
+
+})
+
+/** The builder crew started on a task: agents are named in the order they were started. */
+const builderOf = (w: W, task: string): string => {
+  const i = w.spawned.findIndex(x => x.subagentType === 'crew:fullstack' && x.prompt.includes(`請實作 ${task}`))
+  return i === -1 ? (w.sent.filter(x => x.text.includes(`請實作 ${task}`)).at(-1)?.to ?? '') : `a-fullstack-${i + 1}`
+}
+
+/** As handed, each feature on a branch of its own: each task built on its own branch and merged back into its feature's. */
+const handedSplit = async ($: Engine, w: W) => {
+  await start($)
+  await planned($)
+  for (const id of ['TASK-001', 'TASK-002']) {
+    w.commit(`${id}: 完成 ${id}`, `crew/prd-task-${id.slice(-3)}`)
+    await done($, builderOf(w, id))
+    await approve($, id)
+    await until(w, () => false, 3)
+    await paneText($)
+    await until(w, () => false, 3)
+  }
+  await checked($)
+  await until(w, () => w.web.started > 0, 5)
+}
+
+describe('the app kept for acceptance, each feature on a branch of its own', () => {
+  test('QA’s check of the feature at the same commit of its branch uses it as it runs', async ($, on) => {
+    const w = world($, on, { web: true, split: true })
+    await handedSplit($, w)
+    await press(w, 'crew 驗收 app：開 PRD-001')
+    await until(w, () => keptOf(w)?.state === 'up')
+    // Up at the feature's own branch, as QA checked it.
+    expect(keptOf(w)?.sha).toBe(w.git.branches.get('crew/prd-prd-001')?.[0]?.sha)
+    const starts = w.app.starts.length
+    const checkers = checkersOf(w)
+    markRead(w, 'PRD-001')
+    await $.command.run(command(`app-url ${APP_URL}`))
+    await checked($)
+    // Checked again on the app as it runs: its branch has not moved, so nothing is started or stopped.
+    expect(checkersOf(w)).toBe(checkers + 1)
+    expect(w.app.starts).toHaveLength(starts)
+    expect(keptOf(w)).toMatchObject({ state: 'up', sha: w.git.branches.get('crew/prd-prd-001')?.[0]?.sha })
+  })
+  test('another feature’s ［開 app］ while it runs one feature’s version: crew says to close it first and serves only that feature', async ($, on) => {
+    const w = world($, on, { web: true, split: true })
+    await handedSplit($, w)
+    await press(w, 'crew 驗收 app：開 PRD-001')
+    await until(w, () => keptOf(w)?.state === 'up')
+    const starts = w.app.starts.length
+    // PRD-002's work is on its own branch, not in the version the app runs.
+    expect((await press(w, 'crew 驗收 app：開 PRD-002'))?.text).toMatch(/驗收用的 app 開著 PRD-001 的版本（[0-9a-f]{7}），裡面沒有 QA 檢查 PRD-002 的版本（[0-9a-f]{7}）.*先按［關掉 app］，再按 PRD-002 的［開 app］/)
+    expect(keptOf(w)).toMatchObject({ state: 'up', features: ['PRD-001'] })
+    expect(w.app.starts).toHaveLength(starts)
+    // Closed: PRD-002's press starts it at PRD-002's own version.
+    await press(w, 'crew 驗收 app：關')
+    expect((await press(w, 'crew 驗收 app：開 PRD-002'))?.text).toMatch(/crew 開始開 app 了/)
+    await until(w, () => keptOf(w)?.state === 'up')
+    expect(keptOf(w)).toMatchObject({ state: 'up', features: ['PRD-002'], sha: w.git.branches.get('crew/prd-prd-002')?.[0]?.sha })
+  })
+
+  test('QA’s check of another feature waits while it runs one feature’s version, tells the person once, and starts once it is closed', async ($, on) => {
+    const w = world($, on, { web: true, split: true })
+    await handedSplit($, w)
+    await press(w, 'crew 驗收 app：開 PRD-001')
+    await until(w, () => keptOf(w)?.state === 'up')
+    const sha = keptOf(w)?.sha
+    const starts = w.app.starts.length
+    const checkers = checkersOf(w)
+    markRead(w, 'PRD-002')
+    await $.command.run(command(`app-url ${APP_URL}`))
+    const told = () => w.toasts.filter(t => /QA 要檢查 PRD-002，但驗收用的 app 開著 PRD-001 的版本，裡面沒有 PRD-002/.test(t)).length
+    await until(w, () => told() > 0, 60)
+    // The brain's turns end meanwhile (QA would start at the next frame): no QA starts on the app as it is.
+    await checked($)
+    await until(w, () => false, 30)
+    // The app is left to the person as it is: not moved to PRD-002's version, no QA started, said once.
+    expect(told()).toBe(1)
+    expect(checkersOf(w)).toBe(checkers)
+    expect(w.app.starts).toHaveLength(starts)
+    expect(keptOf(w)).toMatchObject({ state: 'up', sha, features: ['PRD-001'] })
+    // Closed: the check goes on, on PRD-002's version.
+    await press(w, 'crew 驗收 app：關')
+    await checked($)
+    expect(checkersOf(w)).toBe(checkers + 1)
+    expect(w.app.starts.length).toBeGreaterThan(starts)
+    expect(w.app.starts.at(-1)).toMatchObject({ cwd: QA_DIR })
+    expect(told()).toBe(1)
+  })
+
+  test('a question to the full-stack goes in while a test run waits for the app kept for acceptance: crew’s worktree is not moved till the app is closed', async ($, on) => {
+    const w = world($, on, { web: true, split: true })
+    await handedSplit($, w)
+    await press(w, 'crew 驗收 app：開 PRD-001')
+    await until(w, () => keptOf(w)?.state === 'up')
+    const ran = w.tests.runs.length
+    await $.command.run(command('test'))
+    await w.clock.advance(5_000)
+    expect(w.tests.runs.length).toBe(ran)
+    const spawned = w.spawned.length
+    const sent = w.sent.length
+    await $.command.run(command('ask fullstack 用了什麼框架？'))
+    const asked = () => w.spawned.slice(spawned).some(x => x.prompt.includes('用了什麼框架')) || w.sent.slice(sent).some(x => x.text.includes('用了什麼框架'))
+    await until(w, () => asked(), 30)
+    expect(asked()).toBe(true)
+    // The run still waits for the app; once it is closed, for the full-stack's run in crew's worktree; then it starts.
+    expect(w.tests.runs.length).toBe(ran)
+    await press(w, 'crew 驗收 app：關')
+    await until(w, () => false, 10)
+    expect(w.tests.runs.length).toBe(ran)
+    const i = w.spawned.findIndex(x => x.subagentType === 'crew:fullstack' && x.prompt.includes('用了什麼框架'))
+    await done($, i === -1 ? (w.sent.filter(x => x.text.includes('用了什麼框架')).at(-1)?.to ?? '') : `a-fullstack-${i + 1}`)
+    await until(w, () => w.tests.runs.length > ran, 60)
+    expect(w.tests.runs.length).toBeGreaterThan(ran)
+  })
+})
+
+describe('the app kept for acceptance, as crew moves the PRD to a branch per feature', () => {
+  test('the move waits for the app to go down; a feature QA checked before says the app runs that version', async ($, on) => {
+    const w = world($, on, { web: true })
+    await handed($, w)
+    await press(w, 'crew 驗收 app：開 PRD-001')
+    await until(w, () => keptOf(w)?.state === 'up')
+    // The person's crew takes the new way while the app is up: crew moves nothing yet, and makes no feature's branch meanwhile.
+    w.env.delete('CREW_SPLIT')
+    const runs = w.tests.runs.length
+    await w.clock.advance(HEARTBEAT_MS)
+    await until(w, () => false, 5)
+    expect([...w.git.branches.keys()].some(b => b.startsWith('crew/prd-prd-'))).toBe(false)
+    expect(w.tests.runs.length).toBe(runs)
+    expect(keptOf(w)?.state).toBe('up')
+    // Down: the next look moves each feature.
+    await press(w, 'crew 驗收 app：關')
+    await w.clock.advance(HEARTBEAT_MS)
+    await until(w, () => w.git.branches.has('crew/prd-prd-001'), 30)
+    expect(w.git.branches.has('crew/prd-prd-001')).toBe(true)
+    // QA checked it on the PRD's branch, before it moved: its card says that version is what the app opens, not its new branch.
+    await until(w, () => (cardOf(w, 'PRD-001') as { branch?: { own: boolean } } | undefined)?.branch !== undefined, 10)
+    expect((cardOf(w, 'PRD-001') as { branch?: unknown } | undefined)?.branch).toMatchObject({ name: 'crew/prd', own: false, why: expect.stringMatching(/QA 檢查的是它搬到自己的分支（crew\/prd-prd-001）之前、在 crew\/prd 上的版本/) })
+  })
+
+  test('the move’s tests hold it: pressed while they run, it starts once they are done', async ($, on) => {
+    const w = world($, on, { web: true })
+    await handed($, w)
+    w.tests.ms = 60_000
+    w.env.delete('CREW_SPLIT')
+    const runs = w.tests.runs.length
+    await w.clock.advance(HEARTBEAT_MS)
+    await until(w, () => w.tests.runs.length > runs, 30)
+    expect(w.tests.runs.length).toBeGreaterThan(runs)
+    // The person's tests may start a server on the app's port: the app waits for the move's run, as for any test run.
+    const starts = w.app.starts.length
+    await press(w, 'crew 驗收 app：開 PRD-001')
+    await until(w, () => false, 20)
+    expect(w.app.starts).toHaveLength(starts)
+    expect(w.app.up).toBe(false)
+    await until(w, () => keptOf(w)?.state === 'up', 600)
+    expect(keptOf(w)?.state).toBe('up')
+    expect(w.app.starts.length).toBeGreaterThan(starts)
   })
 })

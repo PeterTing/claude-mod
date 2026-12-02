@@ -493,6 +493,27 @@ describe('the full-stack’s commits', () => {
       expect(snapshotOf({ board: both, live: under, now: NOW }).items.find(i => i.id === 'TASK-002')).toMatchObject({ owner: 'techlead', status: 'review', note: expect.stringMatching(/Tech lead 正在 review/) })
     })
 
+    test('show long notes on one line on the board tab, and whole on the task’s page', () => {
+      const notes = Array.from({ length: 20 }, (_, i) => `${i + 1}. 第 ${i + 1} 點：方案卡片要處理載入失敗，顯示重試按鈕`).join('\n')
+      const b = review(both, [['TASK-002', { sha: 'def5678abc', verdict: 'changes', notes }]])
+      const fixing: CrewLive = { ...emptyLive(), prdPath: 'docs/PRD.md', flow: { stage: 'building', round: 0, retries: 0, jobs: { 'TASK-002': { slot: 1, home: 1, retries: 0, reviews: 1, fixing: 'def5678abc' } } } }
+      const snap = snapshotOf({ board: b, live: fixing, now: NOW })
+      const note = snap.items.find(i => i.id === 'TASK-002')?.note ?? ''
+      expect(note).toMatch(/review 要修改：1\. 第 1 點：方案卡片要處理載入失敗，顯示重試按鈕 2\. 第 2 點[^\n]*… · 全端正在改/)
+      expect(note).not.toContain('20. 第 20 點')
+      const page = itemPageOf({ board: b, live: fixing, snap, requirements: [], now: NOW }, 'TASK-002')
+      const lines = page.sections.flatMap(x => ('lines' in x ? (x.lines ?? []) : []))
+      expect(lines).toContain(`Tech lead 的意見：${notes}`)
+      // Short notes on two lines: once on the task's page, as written.
+      const short = '1. 缺錯誤處理\n2. 缺載入狀態'
+      const b2 = review(both, [['TASK-002', { sha: 'def5678abc', verdict: 'changes', notes: short }]])
+      const snap2 = snapshotOf({ board: b2, live: fixing, now: NOW })
+      expect(snap2.items.find(i => i.id === 'TASK-002')?.note).toMatch(/review 要修改：1\. 缺錯誤處理 2\. 缺載入狀態/)
+      const lines2 = itemPageOf({ board: b2, live: fixing, snap: snap2, requirements: [], now: NOW }, 'TASK-002').sections.flatMap(x => ('lines' in x ? (x.lines ?? []) : []))
+      expect(lines2.filter(x => x.includes('缺錯誤處理'))).toEqual([`Tech lead 的意見：${short}`])
+      expect(lines2).toContain('review 要修改')
+    })
+
     test('call a review out of date once a newer commit lands, and only an approval stale', () => {
       const building: CrewLive = { ...emptyLive(), prdPath: 'docs/PRD.md', flow: { stage: 'building', round: 0, retries: 0, jobs: { 'TASK-001': { slot: 1, home: 1, retries: 0, reviews: 0 } } } }
       const at = (verdict: 'approve' | 'changes'): Tracker => review(both, [['TASK-001', { sha: 'abc1234def', verdict: 'approve' }], ['TASK-002', { sha: 'fed0000aaa', verdict }]])
@@ -766,6 +787,11 @@ describe('where a running flow stopped', () => {
     // The brain's proposal on usage is no question about the flow.
     expect(stopKey(at(flow, { questions: [{ id: 'Q-02', question: 'q', from: 'brain', item: 'tune', status: 'open', t: 0 }] }), RUN)).toBeDefined()
     expect(stopKey(at({ stage: 'done', round: 0, retries: 0 }), RUN)).toBeUndefined()
+  })
+
+  test('is no stop while it waits at its tests for the commands the brain sets', () => {
+    expect(stopKey(at({ stage: 'testing', round: 0, retries: 0, brainFix: true }), RUN)).toBeUndefined()
+    expect(stopKey(at({ stage: 'testing', round: 0, retries: 0 }), RUN)).toBeDefined()
   })
 })
 

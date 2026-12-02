@@ -23,3 +23,25 @@ describe('the log tab with builders side by side', () => {
     expect(log.find(e => e.word === '壓縮 context')?.who).toBe('全端 2')
   })
 })
+
+describe('the log tab on merges', () => {
+  test('the merges crew asks again, lost with a load before, are said by task; a record of no merge says nothing', () => {
+    const log = logOf([line(1, { kind: 'merge', lost: ['TASK-215', 'TASK-219', 7] }), line(2, { kind: 'merge', lost: [] })], 10)
+    expect(log.map(e => [e.word, e.text])).toEqual([['重新合回', 'TASK-215、TASK-219：流程還在等它們合回，crew 這邊沒有在合']])
+  })
+
+  test('crew’s merge of the shared work, and of the work of a feature another needs, into a feature’s branch: said by what it took in', () => {
+    const sha = 'abc1234'.padEnd(40, '0')
+    const log = logOf(
+      [
+        line(1, { kind: 'merge', into: 'crew/prd-prd-002', from: 'crew/prd-base', commit: sha }),
+        line(2, { kind: 'merge', into: 'crew/prd-prd-002', from: 'crew/prd-prd-001', commit: sha, need: 'PRD-001' }),
+      ],
+      10,
+    )
+    expect(log.map(e => [e.word, e.who, e.text]).reverse()).toEqual([
+      ['合回', 'crew', '共用基礎（crew/prd-base）併進 crew/prd-prd-002（commit abc1234）'],
+      ['合回', 'crew', 'PRD-001 的程式（crew/prd-prd-001）併進 crew/prd-prd-002（commit abc1234）'],
+    ])
+  })
+})

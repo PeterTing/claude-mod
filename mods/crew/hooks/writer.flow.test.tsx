@@ -6,7 +6,7 @@ import { approve, build, command, designed, done, PLAN, ROOT, SPLIT, start, worl
 /**
  * One board, one writer. Two Claude Codes on a repo write over each other's
  * board: one with a record of the PRD puts the marks of commits, reviews and
- * decisions on, the other one takes them off again (ai-awesome 2026-11-13, a
+ * decisions on, the other one takes them off again (a user's project on 2026-11-13, a
  * background session left open since 11-06 on another PRD and another copy of
  * crew). crew leaves the marks of a board aligned to another PRD alone, keeps
  * what it does not know through a write, and writes the board only while no

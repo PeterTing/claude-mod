@@ -45,7 +45,7 @@ describe('the full-stack', () => {
     const w = world($, on)
     await start($)
     await planned($)
-    expect(w.git.commands.some(c => c.join(' ') === `${GIT} -C ${ROOT} worktree add -b crew/prd ${ROOT}/.crew/work/prd ${BASE}`)).toBe(true)
+    expect(w.git.commands.some(c => c.join(' ') === `${GIT} -C ${ROOT} worktree add --quiet -b crew/prd ${ROOT}/.crew/work/prd ${BASE}`)).toBe(true)
     // crew runs git itself, outside the session's permission prompts: never with the repo's hooks or file monitor.
     expect(w.git.commands.length).toBeGreaterThan(0)
     expect(w.git.commands.every(c => c.slice(0, 5).join(' ') === GIT)).toBe(true)

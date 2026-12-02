@@ -5,7 +5,7 @@
  * does not know.
  */
 
-import { droppedRequirements, fingerprint, refsOf, REQUIREMENT_ID } from './prd'
+import { designFeatures, droppedRequirements, fingerprint, refsOf, REQUIREMENT_ID } from './prd'
 
 export type TestCase = {
   id: string
@@ -75,21 +75,22 @@ export type NoneWhy = 'unreached' | 'skipped' | 'unnamed' | 'unclear' | 'missing
  * Why no command ran an unreached test case's folder, when crew can say: the
  * person turned off the command crew found for it (`off`), crew found more
  * commands than it runs at once (`over`), a python folder has no pytest
- * settings (`norule`), crew's command for it could not start (`broken`), its
+ * settings (`norule`), its pytest is in none of the project's dependencies, so
+ * crew does not run it (`nodep`), crew's command for it could not start (`broken`), its
  * folder's name is one crew puts in no command (`bad`), the root's test
  * script was to run it (`covered`), one of the person's commands was to run
  * it whole (`replaced`), crew found no test command in the project and the
  * person set none (`nocmd`), or the person turned off every command crew
  * found and set none (`alloff`).
  */
-export type NoneCause = 'off' | 'over' | 'norule' | 'broken' | 'bad' | 'covered' | 'replaced' | 'nocmd' | 'alloff'
+export type NoneCause = 'off' | 'over' | 'norule' | 'nodep' | 'broken' | 'bad' | 'covered' | 'replaced' | 'brain' | 'nocmd' | 'alloff'
 
 /** Why a test case had no result in a run (its log), and for one unreached or unclear the folder its tests are in ('' the repo's root). */
 export type NoneMark = { why: NoneWhy; dir?: string; run: string; cause?: NoneCause }
 
 const NONE_WHYS: readonly NoneWhy[] = ['unreached', 'skipped', 'unnamed', 'unclear', 'missing']
 
-export const NONE_CAUSES: readonly NoneCause[] = ['off', 'over', 'norule', 'broken', 'bad', 'covered', 'replaced', 'nocmd', 'alloff']
+export const NONE_CAUSES: readonly NoneCause[] = ['off', 'over', 'norule', 'nodep', 'broken', 'bad', 'covered', 'replaced', 'brain', 'nocmd', 'alloff']
 
 /** The causes the person is not asked about: they turned the command off themselves, or there is no command to run. */
 export const QUIET_CAUSES: readonly NoneCause[] = ['off', 'nocmd', 'alloff']
@@ -173,6 +174,12 @@ export type PrdItem = {
   crew_designs?: unknown[]
   /** What the person can do once the feature is done, as the PM wrote it. */
   crew_gain?: string
+  /** The features that must go live before this one, as the PM set them (`set_feature`). */
+  crew_ships_after?: string[]
+  /** 'prod' when only production has the feature (the PM's word): it goes live first and is accepted there. */
+  crew_accept_in?: 'prod'
+  /** Why only production has the feature, in the PM's words, shown on its card. */
+  crew_accept_why?: string
   [key: string]: unknown
 }
 
@@ -194,6 +201,12 @@ export type Op =
   /** `sources`: the ids of the PRD requirements the feature answers (R-xxxxxx). */
   | { op: 'add_feature'; title: string; summary: string; priority?: 'P0' | 'P1' | 'P2'; sources?: string[]; gain?: string }
   | { op: 'link_requirements'; feature: string; requirements: string[] }
+  /**
+   * The PM says how a feature goes live: the features that must go live before it (`ships_after`), and that only
+   * production has it (`accept_in: 'prod'`, why in `accept_why`), so it goes live first and is accepted there. Only the
+   * fields given change; an empty list, or `accept_in` 'staging' or '', clears.
+   */
+  | { op: 'set_feature'; id: string; ships_after?: string[]; accept_in?: 'prod' | 'staging' | ''; accept_why?: string }
   | { op: 'drop_requirement'; id: string; reason: string }
   | { op: 'add_criterion'; feature: string; text: string }
   | { op: 'drop_criterion'; id: string; reason: string }
@@ -233,7 +246,7 @@ export type ApplyResult = { ok: true; tracker: Tracker; results: OpResult[] } | 
 
 /** Which ops each role may make. */
 const ALLOWED: Record<string, readonly Op['op'][]> = {
-  pm: ['add_feature', 'add_criterion', 'drop_criterion', 'drop_feature', 'link_requirements', 'drop_requirement'],
+  pm: ['add_feature', 'add_criterion', 'drop_criterion', 'drop_feature', 'link_requirements', 'drop_requirement', 'set_feature'],
   qa: ['add_test_case', 'propose_check'],
   techlead: ['add_task', 'set_task', 'drop_task'],
   uiux: ['add_design', 'add_mockup', 'mark_mockup', 'drop_design'],
@@ -350,6 +363,22 @@ export const placeOf = (task: Task): Place => {
 export const gainOf = (item: PrdItem): string | undefined =>
   typeof item.crew_gain === 'string' && item.crew_gain.trim() !== '' ? item.crew_gain.trim().slice(0, GAIN_MAX) : undefined
 
+/** The longest a reason that only production has a feature may be: the person reads it on the feature's card. */
+const ACCEPT_WHY_MAX = 300
+
+/**
+ * How a feature goes live, read from what the board holds: the features it ships after (text ids, not itself), and
+ * why only production has it when the PM said so. A board edited by hand that says 'prod' with no reason still ships
+ * that way, with a plain reason.
+ */
+export const shipPlanOf = (item: PrdItem): { after: string[]; prod?: string } => {
+  const raw: unknown = item.crew_ships_after
+  const after = Array.isArray(raw) ? [...new Set(raw.filter((a): a is string => typeof a === 'string' && a.trim() !== '' && a !== item.id))] : []
+  if (item.crew_accept_in !== 'prod') return { after }
+  const why = typeof item.crew_accept_why === 'string' ? item.crew_accept_why.trim().slice(0, ACCEPT_WHY_MAX) : ''
+  return { after, prod: why === '' ? 'PM 標了這個功能只有正式環境才有' : why }
+}
+
 /** A feature's tasks, read from what the board holds: entries without an id and a title are not crew's to count. */
 export const tasksOf = (item: PrdItem): Task[] =>
   (Array.isArray(item.tasks) ? item.tasks : []).flatMap((entry): Task[] => {
@@ -385,6 +414,17 @@ export const liveTasksOf = (board: Tracker): Task[] =>
     .flatMap(tasksOf)
     .filter(t => t.crew_dropped === undefined)
     .sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }))
+
+/**
+ * The tasks crew builds under the PRD under way: those in the plan of its own
+ * features (designFeatures; every feature in scope on a board that keeps no
+ * PRD). An earlier PRD's tasks were built, reviewed and merged under it: they
+ * are not built, reviewed or merged again on this PRD's branch.
+ */
+export const prdTasksOf = (board: Tracker): Task[] => {
+  const ours = new Set(inScope(board).map(i => i.id))
+  return liveTasksOf({ ...board, prd_items: board.prd_items.filter(i => ours.has(i.id)) })
+}
 
 /** The task's newest commit on crew's branch, as crew saw it. */
 export const tipOf = (task: Task): string | undefined => (Array.isArray(task.crew_commits) && typeof task.crew_commits[0] === 'string' ? task.crew_commits[0] : undefined)
@@ -520,7 +560,13 @@ export const criteriaOf = (item: PrdItem): Criterion[] =>
 
 const allCriteria = (t: Tracker): Criterion[] => t.prd_items.flatMap(criteriaOf)
 
-const inScope = (t: Tracker): PrdItem[] => t.prd_items.filter(i => i.crew_dropped === undefined)
+/**
+ * The features the flow works on: this PRD's (designFeatures), every one not
+ * dropped on a board that keeps no PRD. An earlier PRD's were specified,
+ * tested and built under it: their criteria, test cases and tasks are not
+ * asked for, run or built again under this one.
+ */
+const inScope = (t: Tracker): PrdItem[] => designFeatures(t)
 
 const next = (ids: readonly string[], prefix: string): string => {
   const re = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\d+)$`)
@@ -593,6 +639,20 @@ const placeFrom = (t: Tracker, p: TaskPlace, self?: string): Partial<Task> | str
   return out
 }
 
+/** Whether `from` already waits, through the features it ships after, for `to` to go live first. */
+const shipsLoop = (t: Tracker, from: string, to: string): boolean => {
+  const after = new Map(t.prd_items.map(i => [i.id, shipPlanOf(i).after] as const))
+  const seen = new Set<string>()
+  const stack = [from]
+  for (let id = stack.pop(); id !== undefined; id = stack.pop()) {
+    if (id === to) return true
+    if (seen.has(id)) continue
+    seen.add(id)
+    stack.push(...(after.get(id) ?? []))
+  }
+  return false
+}
+
 /** The task waits for itself through the tasks it waits for. */
 const waitsLoop = (t: Tracker, from: string): boolean => {
   const after = new Map(t.prd_items.flatMap(tasksOf).map(x => [x.id, placeOf(x).after] as const))
@@ -646,6 +706,42 @@ const apply = (t: Tracker, op: Op, ctx: OpContext): string | OpResult => {
       }
       return { op: op.op, id: op.feature }
     }
+    case 'set_feature': {
+      const item = feature(op.id)
+      if (item === undefined) return `set_feature：找不到功能 ${op.id}`
+      if (op.ships_after === undefined && op.accept_in === undefined && op.accept_why === undefined) return `set_feature：${op.id} 沒有要改的（ships_after、accept_in 或 accept_why）`
+      const ids = op.ships_after === undefined ? undefined : [...new Set(op.ships_after.map(a => a.trim()).filter(a => a !== ''))]
+      if (ids !== undefined) {
+        if (ids.includes(op.id)) return `set_feature：${op.id} 不能等自己上線`
+        const unknown = ids.filter(a => feature(a) === undefined)
+        if (unknown.length > 0) return `set_feature：ships_after 的 ${unknown.join('、')} 不是看板上的功能`
+        const gone = ids.filter(a => feature(a)?.crew_dropped !== undefined)
+        if (gone.length > 0) return `set_feature：ships_after 的 ${gone.join('、')} 已經移出範圍`
+        const mine = new Set(inScope(t).map(i => i.id))
+        const earlier = ids.filter(a => !mine.has(a))
+        if (earlier.length > 0) return `set_feature：ships_after 的 ${earlier.join('、')} 不是這份 PRD 的功能：crew 只等這份 PRD 的功能先上線`
+        const loop = ids.find(a => shipsLoop(t, a, op.id))
+        if (loop !== undefined) return `set_feature：${loop} 已經要等 ${op.id} 先上線，${op.id} 不能再等 ${loop}`
+      }
+      const why = op.accept_why === undefined ? undefined : op.accept_why.trim()
+      if (why !== undefined && why.length > ACCEPT_WHY_MAX) return `set_feature：accept_why 最多 ${ACCEPT_WHY_MAX} 字`
+      const prod = op.accept_in === undefined ? item.crew_accept_in === 'prod' : op.accept_in === 'prod'
+      if (why !== undefined && why !== '' && !prod) return `set_feature：${op.id} 不是只有正式環境才有的功能，accept_why 不會用到：要的話一起給 accept_in: "prod"`
+      const said = why ?? (typeof item.crew_accept_why === 'string' ? item.crew_accept_why : '')
+      if (prod && said === '') return `set_feature：${op.id} 只有正式環境才有時，要在 accept_why 寫為什麼（使用者會在驗收卡片上看到）`
+      if (ids !== undefined) {
+        if (ids.length === 0) delete item.crew_ships_after
+        else item.crew_ships_after = ids
+      }
+      if (prod) {
+        item.crew_accept_in = 'prod'
+        item.crew_accept_why = said
+      } else {
+        delete item.crew_accept_in
+        delete item.crew_accept_why
+      }
+      return { op: op.op, id: op.id }
+    }
     case 'drop_requirement': {
       if (op.id.trim() === '') return 'drop_requirement：沒有指定 PRD 需求編號'
       if (!REQUIREMENT_ID.test(op.id)) return `drop_requirement：${op.id} 不是 PRD 需求編號（R-…）`
@@ -689,7 +785,11 @@ const apply = (t: Tracker, op: Op, ctx: OpContext): string | OpResult => {
       if (op.criteria.length === 0) return `add_task：沒有指定這個任務對應的驗收條件`
       const own = new Set(criteriaOf(item).map(c => c.id))
       const foreign = op.criteria.filter(c => !own.has(c))
-      if (foreign.length > 0) return `add_task：${foreign.join('、')} 不是 ${op.feature} 的驗收條件`
+      if (foreign.length > 0) {
+        // Where each one is, so the next try names the right feature.
+        const home = new Map(allCriteria(t).map(c => [c.id, c.feature]))
+        return `add_task：${foreign.map(c => (home.has(c) ? `${c}（在 ${home.get(c)}）` : c)).join('、')} 不是 ${op.feature} 的驗收條件`
+      }
       if (op.size !== undefined && !SIZES.includes(op.size as TaskSize)) return 'add_task：size 要是 S、M、L 或 XL'
       const place = placeFrom(t, op)
       if (typeof place === 'string') return `add_task：${place}`
@@ -838,7 +938,11 @@ export const applyOps = (tracker: Tracker, ops: readonly Op[], ctx: OpContext): 
 }
 
 /** `shown`: a PRD requirement's own number, which the person reads in place of crew's id. */
-export type GateGap = { id: string; title: string; feature?: string; shown?: string }
+/**
+ * A gap a gate found. `stale`/`older` (G0, a feature whose requirements left the PRD): the requirements it holds that no
+ * PRD has and the PM did not move out of scope, and whether it also answers an earlier PRD's (then it may be that PRD's).
+ */
+export type GateGap = { id: string; title: string; feature?: string; shown?: string; stale?: string[]; older?: true }
 
 export type GateResult = { covered: number; total: number; gaps: GateGap[] }
 
@@ -863,6 +967,40 @@ export const gateG3 = (t: Tracker): GateResult => {
   const criteria = inScope(t).flatMap(criteriaOf)
   const gaps = criteria.filter(c => !planned.has(c.id)).map(c => ({ id: c.id, title: c.text, feature: c.feature }))
   return { covered: criteria.length - gaps.length, total: criteria.length, gaps }
+}
+
+/** The criteria of every feature not dropped, this PRD's or an earlier one's. */
+const everyCriterion = (t: Tracker): Criterion[] => t.prd_items.filter(i => i.crew_dropped === undefined).flatMap(criteriaOf)
+
+/**
+ * QA wrote test cases on this board before, under this PRD or an earlier one:
+ * then it is asked for the new criteria alone, not the whole board afresh.
+ */
+export const testedBefore = (t: Tracker): boolean => {
+  const linked = new Set(t.prd_items.flatMap(i => i.test_cases.flatMap(c => c.acceptance_criteria ?? [])))
+  return everyCriterion(t).some(c => linked.has(c.id))
+}
+
+/**
+ * The tech lead planned on this board before, under this PRD or an earlier
+ * one: then it is asked for the criteria without tasks alone, not the whole
+ * board afresh.
+ */
+export const plannedBefore = (t: Tracker): boolean => {
+  const planned = new Set(t.prd_items.flatMap(i => tasksOf(i).filter(x => x.crew_dropped === undefined).flatMap(x => x.acceptance_criteria)))
+  return everyCriterion(t).some(c => planned.has(c.id))
+}
+
+/**
+ * The test cases crew runs and keeps results for: of every feature not
+ * dropped, this PRD's or an earlier one's, covering a criterion still there.
+ * A merge that breaks an earlier PRD's case is taken back as one that breaks
+ * this PRD's; the gate (G6) and the questions on cases with no result are this
+ * PRD's alone (liveCasesOf).
+ */
+export const trackedCasesOf = (t: Tracker): TestCase[] => {
+  const criteria = new Set(everyCriterion(t).map(c => c.id))
+  return t.prd_items.filter(i => i.crew_dropped === undefined).flatMap(i => i.test_cases.filter(c => (c.acceptance_criteria ?? []).some(a => criteria.has(a))))
 }
 
 /** The test cases that count: of a feature in scope, covering a criterion that is still there. */
@@ -953,6 +1091,16 @@ export const g6PassedNow = (tc: TestCase): boolean => {
   return c?.result === 'passed' && c.stale !== true
 }
 
+/**
+ * The test case has its evidence in by the way it is verified, maybe for commits crew's branch has moved past since (out
+ * of date: another feature's commit puts every result so): a pass in a run of the test commands, or QA's with its
+ * screenshot. A failure in crew's latest run fails it whatever the way.
+ */
+export const g6PassedOnce = (tc: TestCase): boolean => {
+  if (failedNow(tc)) return false
+  return methodOf(tc) === 'command' ? resultOf(tc)?.result === 'passed' : checkOf(tc)?.result === 'passed'
+}
+
 /** The test case failed by any way crew has for it: crew's run of the test commands, or the other way's evidence (QA's failure). */
 export const g6FailedNow = (tc: TestCase): boolean => {
   if (failedNow(tc)) return true
@@ -1012,15 +1160,14 @@ export const planTasksOf = (t: Tracker, feature: string): Task[] => {
 }
 
 /** G2: every feature in scope has a design the person approved: a screen, or no screen with why. */
-export const gateG2 = (t: Tracker): GateResult => {
-  const items = inScope(t)
+export const gateG2 = (t: Tracker, items: readonly PrdItem[] = inScope(t)): GateResult => {
   const gaps = items.filter(i => !liveDesignsOf(i).some(d => decisionOf(d)?.verdict === 'approved')).map(i => ({ id: i.id, title: i.title }))
   return { covered: items.length - gaps.length, total: items.length, gaps }
 }
 
-/** G5: every task in the plan has its newest commit approved by the tech lead. */
+/** G5: every task this PRD builds (prdTasksOf) has its newest commit approved by the tech lead. */
 export const gateG5 = (t: Tracker): GateResult => {
-  const tasks = liveTasksOf(t)
+  const tasks = prdTasksOf(t)
   const feature = new Map(t.prd_items.flatMap(i => tasksOf(i).map(x => [x.id, i.id] as const)))
   const gaps = tasks.filter(x => !approvedNow(x)).map(x => ({ id: x.id, title: x.title, feature: feature.get(x.id) ?? '' }))
   return { covered: tasks.length - gaps.length, total: tasks.length, gaps }
@@ -1042,12 +1189,12 @@ const caseMark = (tc: TestCase): string => {
 }
 
 /** Where a task's code stands, for the roles: its newest commit and the review of it. */
-const workOf = (x: Task): string => {
+const workOf = (x: Task, brief = false): string => {
   const tip = tipOf(x)
   if (tip === undefined) return ''
   const r = reviewOf(x)
   const review =
-    r === undefined ? '等 review' : r.sha !== tip ? 'review 過期（新的 commit 還沒 review）' : r.verdict === 'approve' ? 'review 通過' : `review 要修改${r.notes === undefined ? '' : `：${r.notes}`}`
+    r === undefined ? '等 review' : r.sha !== tip ? 'review 過期（新的 commit 還沒 review）' : r.verdict === 'approve' ? 'review 通過' : `review 要修改${r.notes === undefined || brief ? '' : `：${r.notes}`}`
   return ` · commit ${tip.slice(0, 7)} · ${review}`
 }
 
@@ -1063,9 +1210,26 @@ const placeText = (x: Task, full: boolean): string => {
   return ` [${bits.join(' · ')}]`
 }
 
-/** The board as compact text for a role to read: ids first, nothing it does not need. */
-export const renderBoard = (t: Tracker, scope: { feature?: string } = {}): string => {
+/** What a design of an earlier PRD's feature says where one undecided would wait for the person. */
+export const EARLIER_WAITS = '之前那份 PRD 的設計稿，這次不用核准'
+
+/** Where a design waits: for the person, or under an earlier PRD (`earlier`: the feature is that PRD's). */
+export const waitsSaid = (earlier: boolean): string => (earlier ? EARLIER_WAITS : '等你核准')
+
+/** A task's detail as a read about something else gives it: its lines run together, at most 60 characters. */
+const detailBrief = (detail: string): string => {
+  const chars = [...detail.split('\n').map(l => l.trim()).filter(l => l !== '').join(' ')]
+  return chars.length > 60 ? `${chars.slice(0, 60).join('')}…` : chars.join('')
+}
+
+/**
+ * The board as the roles read it: all of it, or one feature (`feature`).
+ * `focus`: the id of what in that feature the read was asked for (a task,
+ * criterion or design): tasks not about it show their detail's first 60 characters.
+ */
+export const renderBoard = (t: Tracker, scope: { feature?: string; focus?: string } = {}): string => {
   const items = t.prd_items.filter(i => scope.feature === undefined || i.id === scope.feature)
+  const ours = new Set(designFeatures(t).map(i => i.id))
   if (items.length === 0) return scope.feature === undefined ? '看板是空的。' : `找不到功能 ${scope.feature}。`
   const lines: string[] = []
   // Tasks show once the tech lead has planned any: before that they would only be noise.
@@ -1079,6 +1243,10 @@ export const renderBoard = (t: Tracker, scope: { feature?: string } = {}): strin
     lines.push(`${item.id} ${item.title} [${item.status}] ← ${refs.length === 0 ? '還沒有對應的 PRD 需求' : refs.join('、')}`)
     const gain = gainOf(item)
     if (scope.feature !== undefined && gain !== undefined) lines.push(`  做完使用者可以：${gain}`)
+    // How it goes live, as the PM set it (set_feature): what it waits for, and production-only.
+    const ship = shipPlanOf(item)
+    const shipSaid = [...(ship.after.length === 0 ? [] : [`等 ${ship.after.join('、')} 先上線`]), ...(ship.prod === undefined ? [] : [`只有正式環境才有（${ship.prod}）：先上線、再在正式環境驗收`])]
+    if (shipSaid.length > 0) lines.push(`  上線：${shipSaid.join('；')}`)
     const criteria = criteriaOf(item)
     if (criteria.length === 0) lines.push('  （還沒有驗收條件）')
     for (const c of criteria) {
@@ -1087,20 +1255,30 @@ export const renderBoard = (t: Tracker, scope: { feature?: string } = {}): strin
       const plan = planning ? ` · ${tasks.length === 0 ? '還沒有任務' : `任務 ${tasks.map(x => x.id).join(', ')}`}` : ''
       lines.push(`  ${c.id} ${c.text} ← ${cases.length === 0 ? '沒有 test case' : cases.map(tc => `${tc.id}${caseMark(tc)}`).join(', ')}${plan}`)
     }
+    // One feature's view says how to read its test cases, which the criteria name: by their ids, not here.
+    const named = scope.feature !== undefined && t.prd_items.flatMap(i => i.test_cases).some(tc => (tc.acceptance_criteria ?? []).some(a => criteria.some(c => c.id === a)))
+    if (named) lines.push('  test case 的標題、步驟和預期結果：board_read 的 feature 填 test case 編號（可以用逗號一次填好幾個）')
     for (const d of designsOf(item)) {
       const decision = decisionOf(d)
-      const where = decision === undefined ? '等你核准' : decision.verdict === 'approved' ? '你核准了' : `你退回了${decision.reason === undefined ? '' : `：${decision.reason}`}`
+      const where = decision === undefined ? waitsSaid(!ours.has(item.id)) : decision.verdict === 'approved' ? '你核准了' : `你退回了${decision.reason === undefined ? '' : `：${decision.reason}`}`
       const mockup = d.kind !== 'screen' ? '' : mockupOfDesign(d) !== undefined ? ` · mockup 第 ${mockupOfDesign(d)?.version} 版` : decision === undefined ? ' · 還沒有 mockup' : ''
       lines.push(d.crew_dropped !== undefined ? `  設計 ${d.id} ${d.title} — 移出：${d.crew_dropped}` : `  設計 ${d.id} ${d.title}（${d.kind === 'screen' ? '畫面' : '沒有畫面'}）· ${where}${mockup}`)
       // One feature's view carries the design itself; the whole board names it only.
       if (scope.feature !== undefined && d.crew_dropped === undefined) lines.push(d.body.split('\n').map(l => `    ${l}`).join('\n'))
     }
+    // A read about one task, criterion or design: the other tasks in short, the ones about it whole.
+    const focus = scope.feature === undefined ? undefined : scope.focus
+    const brief = (x: Task): boolean => focus !== undefined && x.id !== focus && !x.acceptance_criteria.includes(focus)
+    if (tasksOf(item).some(x => x.crew_dropped === undefined && brief(x)))
+      lines.push(`  （跟 ${focus} 無關的任務只列簡短版：說明只留前 60 字、要改的路徑只寫數量、不列 review 意見。要看全文，board_read 的 feature 填那個任務的編號，或填 ${item.id} 讀整個功能）`)
     for (const x of tasksOf(item)) {
       const size = x.size === undefined ? '' : `（${x.size}）`
+      const short = brief(x)
+      const detail = short ? detailBrief(x.detail) : x.detail
       lines.push(
         x.crew_dropped !== undefined
           ? `  任務 ${x.id} ${x.title} — 移出：${x.crew_dropped}`
-          : `  任務 ${x.id} ${x.title}${size}← ${x.acceptance_criteria.join('、')}${x.detail === '' ? '' : `：${x.detail}`}${workOf(x)}${placeText(x, scope.feature !== undefined)}`,
+          : `  任務 ${x.id} ${x.title}${size}← ${x.acceptance_criteria.join('、')}${detail === '' ? '' : `：${detail}`}${workOf(x, short)}${placeText(x, scope.feature !== undefined && !short)}`,
       )
     }
   }
@@ -1109,7 +1287,151 @@ export const renderBoard = (t: Tracker, scope: { feature?: string } = {}): strin
   return lines.join('\n')
 }
 
-const OP_NAMES = ['add_feature', 'add_criterion', 'drop_criterion', 'drop_feature', 'link_requirements', 'drop_requirement', 'add_test_case', 'propose_check', 'add_task', 'set_task', 'drop_task', 'add_design', 'add_mockup', 'mark_mockup', 'drop_design'] as const
+/** A dropped feature's reason as the board's one-line list says it: its first 40 characters, the whole read with the feature. */
+const shortReason = (reason: string): string => ([...reason].length > 40 ? `${[...reason].slice(0, 40).join('')}…` : reason)
+
+/**
+ * The board as one line a feature, for a board too big to read whole
+ * (`tokens`: about what the whole would cost): what each feature of this PRD
+ * holds and what is still open on it, an earlier PRD's features by name only,
+ * so a role reads only the features its work needs, one at a time with
+ * board_read's feature.
+ */
+export const boardIndex = (t: Tracker, tokens: number): string => {
+  const ours = new Set(designFeatures(t).map(i => i.id))
+  const planning = t.prd_items.some(i => tasksOf(i).length > 0)
+  const cases = t.prd_items.flatMap(i => i.test_cases)
+  const live = t.prd_items.filter(i => i.crew_dropped === undefined)
+  const lines = [
+    `看板整份約 ${Math.round(tokens / 1000)}K token，太大，這裡只列功能（${live.length} 個功能，這份 PRD 的 ${ours.size} 個）：這份 PRD 的一個功能一行，之前那份 PRD 的列在最後。要看驗收條件、test case、任務和設計稿，用 board_read 帶 feature 一次讀一個功能：填功能編號，或其中驗收條件、任務、設計稿的編號；test case 的步驟和預期結果，feature 填 test case 編號（可以用逗號一次填好幾個）。只讀這次工作要用的。`,
+  ]
+  for (const item of t.prd_items) {
+    if (item.crew_dropped !== undefined) {
+      lines.push(`${item.id} ${item.title} — 移出範圍：${shortReason(item.crew_dropped)}`)
+      continue
+    }
+    // An earlier PRD's features are named together at the end.
+    if (!ours.has(item.id)) continue
+    const refs = refsOf(item)
+    const criteria = criteriaOf(item)
+    const ids = new Set(criteria.map(c => c.id))
+    const own = cases.filter(tc => (tc.acceptance_criteria ?? []).some(a => ids.has(a)))
+    const failed = own.filter(g6FailedNow).length
+    const tasks = tasksOf(item).filter(x => x.crew_dropped === undefined)
+    const untasked = criteria.filter(c => !tasks.some(x => x.acceptance_criteria.includes(c.id))).length
+    const taskBits = [`review 通過 ${tasks.filter(approvedNow).length}`, ...(tasks.some(x => placeOf(x).layer === undefined) ? [`還沒分層 ${tasks.filter(x => placeOf(x).layer === undefined).length}`] : [])]
+    const designs = designsOf(item).filter(d => d.crew_dropped === undefined)
+    const waiting = designs.filter(d => decisionOf(d) === undefined).length
+    const bits = [
+      `驗收條件 ${criteria.length}`,
+      `test case ${own.length}${own.length === 0 ? '' : `（通過 ${own.filter(g6PassedNow).length}${failed === 0 ? '' : `、沒過 ${failed}`}）`}`,
+      ...(planning ? [`任務 ${tasks.length}${tasks.length === 0 ? '' : `（${taskBits.join('、')}）`}${untasked === 0 ? '' : `、還沒有任務的驗收條件 ${untasked}`}`] : []),
+      ...(designs.length === 0 ? [] : [`設計 ${designs.length}${waiting === 0 ? '' : `（等你核准 ${waiting}）`}`]),
+    ]
+    lines.push(`${item.id} ${item.title} [${item.status}] ← ${refs.length === 0 ? '還沒有對應的 PRD 需求' : refs.join('、')} · ${bits.join(' · ')}`)
+  }
+  const earlier = live.filter(i => !ours.has(i.id))
+  if (earlier.length > 0) lines.push(`之前那份 PRD 的功能 ${earlier.length} 個（要看再帶 feature 讀）：${earlier.map(i => `${i.id} ${i.title}`).join('、')}`)
+  const dropped = [...droppedRequirements(t)]
+  // Kept whole: no read of one feature says them.
+  if (dropped.length > 0) lines.push(`移出範圍的 PRD 需求：${dropped.map(([id, reason]) => `${id}（${reason}）`).join('、')}`)
+  return lines.join('\n')
+}
+
+/** A test case on the board, with the feature keeping it. */
+const caseAt = (t: Tracker, id: string): { tc: TestCase; keeper: string } | undefined => {
+  for (const i of t.prd_items) {
+    const tc = i.test_cases.find(c => c.id === id)
+    if (tc !== undefined) return { tc, keeper: i.id }
+  }
+  return undefined
+}
+
+/** The features a test case is for, in the order of the criteria it covers: those still on the board and in scope, else the one keeping it. */
+const caseFeatures = (t: Tracker, tc: TestCase, keeper: string): string[] => {
+  const found = (tc.acceptance_criteria ?? []).flatMap(a => t.prd_items.filter(i => i.crew_dropped === undefined && criteriaOf(i).some(c => c.id === a)).map(i => i.id))
+  return found.length > 0 ? [...new Set(found)] : [keeper]
+}
+
+/** The feature an id on the board belongs to: the feature itself, or the one with the criterion, task or design (a test case's id reads the test case). */
+export const featureHolding = (t: Tracker, id: string): string | undefined =>
+  t.prd_items.find(i => i.id === id || criteriaOf(i).some(c => c.id === id) || tasksOf(i).some(x => x.id === id) || designsOf(i).some(d => d.id === id))?.id
+
+/** The ids board_read's feature was given: by commas, spaces or the like, each once. */
+const idsAsked = (asked: string): string[] => [...new Set(asked.split(/[\s,，、;；]+/).filter(s => s !== ''))]
+
+/** What board_read's feature asks for: its one id without the commas or spaces around it, else as given. */
+export const askedOf = (feature: string): string => {
+  const ids = idsAsked(feature)
+  return ids.length === 1 ? (ids[0] ?? feature.trim()) : feature.trim()
+}
+
+/**
+ * Test cases by id, as board_read gives them: what each asks of whoever
+ * checks it, in full (a feature's read names them only), one text a test
+ * case. Undefined unless every id given, by commas or spaces, is a test case's.
+ */
+export const casesRead = (t: Tracker, asked: string): { id: string; text: string }[] | undefined => {
+  const ids = idsAsked(asked)
+  const found = ids.map(id => caseAt(t, id))
+  if (ids.length === 0 || found.some(f => f === undefined)) return undefined
+  return found
+    .flatMap(f => (f === undefined ? [] : [f]))
+    .map(({ tc, keeper }) => {
+      const steps = Array.isArray(tc.steps) ? tc.steps.filter(isText) : []
+      const covers = tc.acceptance_criteria ?? []
+      const features = caseFeatures(t, tc, keeper)
+      // Only the one keeping it can be out of scope: the others are those still in.
+      const out = features.length === 1 && t.prd_items.some(i => i.id === features[0] && i.crew_dropped !== undefined)
+      const text = [
+        `${tc.id}${tc.title === undefined ? '' : ` ${tc.title}`}${caseMark(tc)}（${features.join('、')} 的 test case${out ? `，${features[0]} 已移出範圍` : ''}${covers.length === 0 ? '' : `，覆蓋 ${covers.join('、')}`}）`,
+        ...(isText(tc.fixture) && tc.fixture.trim() !== '' ? [`  測試資料：${tc.fixture}`] : []),
+        ...(steps.length === 0 ? ['  步驟：（沒有寫）'] : ['  步驟：', ...steps.map((step, n) => `    ${n + 1}. ${step}`)]),
+        `  預期結果：${isText(tc.expected) && tc.expected.trim() !== '' ? tc.expected : '（沒有寫）'}`,
+      ].join('\n')
+      return { id: tc.id, text }
+    })
+}
+
+/**
+ * Test cases' texts in one tool output of about `budget` tokens (`cost`
+ * counts them), at least the first: those past it are named, to be read next.
+ */
+export const casesWithin = (cases: readonly { id: string; text: string }[], budget: number, cost: (text: string) => number): string => {
+  const rest = (from: number): string =>
+    from >= cases.length ? '' : `\n\n還有 ${cases.length - from} 個 test case 這次沒有列（一次讀太多）：${cases.slice(from).map(c => c.id).join('、')}。要看再用 board_read 讀，feature 填這些編號。`
+  const all = cases.map(c => c.text).join('\n')
+  if (cost(all) <= budget) return all
+  let used = 0
+  let shown = 0
+  for (const c of cases) {
+    const more = cost(`${c.text}\n`)
+    if (shown > 0 && used + more + cost(rest(shown + 1)) > budget) break
+    used += more
+    shown += 1
+  }
+  return `${cases.slice(0, shown).map(c => c.text).join('\n')}${rest(shown)}`
+}
+
+/**
+ * Why board_read's feature found nothing to read: the ids given that are not
+ * on the board, and, for several ids, those that are but are not test cases,
+ * the only ids read several at once.
+ */
+export const notFoundSaid = (t: Tracker, asked: string): string => {
+  const whole = `找不到 ${asked}：看板上沒有這個功能、驗收條件、test case、任務或設計稿（移出範圍的驗收條件不在看板上）。`
+  const ids = idsAsked(asked)
+  if (ids.length < 2) return whole
+  const missing = ids.filter(id => caseAt(t, id) === undefined && featureHolding(t, id) === undefined)
+  const others = ids.filter(id => caseAt(t, id) === undefined && featureHolding(t, id) !== undefined)
+  const said = [
+    ...(missing.length === 0 ? [] : [`找不到 ${missing.join('、')}：看板上沒有這${missing.length === 1 ? '個' : '些'}編號的功能、驗收條件、test case、任務或設計稿（移出範圍的驗收條件不在看板上）。`]),
+    ...(others.length === 0 ? [] : [`${others.join('、')} 不是 test case：一次填好幾個編號只能都是 test case，功能、驗收條件、任務、設計稿一次讀一個。`]),
+  ]
+  return said.length === 0 ? whole : said.join('')
+}
+
+const OP_NAMES = ['add_feature', 'add_criterion', 'drop_criterion', 'drop_feature', 'link_requirements', 'drop_requirement', 'set_feature', 'add_test_case', 'propose_check', 'add_task', 'set_task', 'drop_task', 'add_design', 'add_mockup', 'mark_mockup', 'drop_design'] as const
 
 const isText = (v: unknown): v is string => typeof v === 'string'
 const isTextList = (v: unknown): v is string[] => Array.isArray(v) && v.every(isText)
@@ -1180,6 +1502,21 @@ export const parseOps = (raw: unknown): { ok: true; ops: Op[] } | { ok: false; e
         if (!isText(o.feature)) errors.push(`${at} link_requirements 缺少 feature`)
         else if (!isTextList(o.requirements)) errors.push(`${at} link_requirements 的 requirements 要是 PRD 需求編號的陣列`)
         else ops.push({ op: 'link_requirements', feature: o.feature, requirements: o.requirements })
+        return
+      }
+      case 'set_feature': {
+        if (!isText(o.id)) errors.push(`${at} set_feature 缺少 id`)
+        else if (o.ships_after !== undefined && !isTextList(o.ships_after)) errors.push(`${at} set_feature 的 ships_after 要是功能編號的陣列`)
+        else if (o.accept_in !== undefined && o.accept_in !== 'prod' && o.accept_in !== 'staging' && o.accept_in !== '') errors.push(`${at} set_feature 的 accept_in 要是 prod、staging 或空字串`)
+        else if (o.accept_why !== undefined && !isText(o.accept_why)) errors.push(`${at} set_feature 的 accept_why 要是字串`)
+        else
+          ops.push({
+            op: 'set_feature',
+            id: o.id,
+            ...(isTextList(o.ships_after) ? { ships_after: o.ships_after } : {}),
+            ...(o.accept_in === 'prod' || o.accept_in === 'staging' || o.accept_in === '' ? { accept_in: o.accept_in } : {}),
+            ...(isText(o.accept_why) ? { accept_why: o.accept_why } : {}),
+          })
         return
       }
       case 'add_task': {

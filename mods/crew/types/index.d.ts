@@ -1,5 +1,5 @@
 /** The pane's tabs. */
-export type CrewTab = 'overview' | 'progress' | 'board' | 'threads' | 'log' | 'memory' | 'tokens' | 'models' | 'settings'
+export type CrewTab = 'overview' | 'progress' | 'board' | 'threads' | 'log' | 'brain' | 'memory' | 'tokens' | 'models' | 'settings'
 
 /** The sample situation the design preview shows. */
 export type CrewScenario = 'normal' | 'empty' | 'attention' | 'restart' | 'leading' | 'drafting' | 'confirm' | 'codex' | 'quota' | 'usage'
@@ -94,6 +94,32 @@ export type CrewQuestion = {
   app?: { proposal?: CrewAppProposal }
   /** crew's question on QA's proposals of how to verify test cases: each case, the way QA proposed, why, and the proposal as it stood. Set only by the person's own press. */
   verify?: { cases: CrewVerifyCase[] }
+  /** A system problem crew handed the brain first (`rec`, its record), since `at`: off the person's 待你決定 till the brain hands it on, or crew does. */
+  brain?: { rec: string; at: number }
+}
+
+/**
+ * The brain's hand on one of crew's own system problems: the questions it
+ * holds, what crew would have asked the person, and how it went. `working`
+ * the brain is on it; `fixed` it answered for crew; `you` the person's to
+ * handle; `bug` crew's own bug, waiting for a fix of crew's; `reopened` the
+ * person took it back; `moot` the flow went on without it.
+ */
+export type CrewFix = {
+  id: string
+  qs: string[]
+  from: string
+  what: string
+  asked: string
+  t: number
+  state: 'working' | 'fixed' | 'you' | 'bug' | 'reopened' | 'moot'
+  key?: string
+  cause?: string
+  did?: string[]
+  result?: string
+  bug?: { id: string; report: string }
+  why?: string
+  done?: number
 }
 
 /** A test case on crew's card of QA's proposals: the way proposed (`qa`, `accept`, or `command` back to the test commands), why, and the proposal's fingerprint. */
@@ -162,6 +188,12 @@ export type CrewFlow = {
   resumeAt?: 'splitting' | 'confirming' | 'designing' | 'planning' | 'building' | 'reviewing' | 'testing'
   /** The id of the question the flow asked the person last: one the flow leaves unanswered is closed by it. */
   askId?: string
+  /** What the flow's question on the board and the PRD asks about, while the flow waits on it. */
+  askItem?: string
+  /** The other gaps that question lists, in its order. */
+  askListed?: string[]
+  /** The gaps between the board and the PRD crew asked the person about, with their answers ('' till answered). */
+  alignAsked?: Record<string, string>
   /** The tasks in hand, from the first build until approved and merged back. */
   jobs?: Record<string, CrewJob>
   /** The task whose worktree each full-stack slot's builder sits in, by slot; none for crew's own worktree, `?` where crew cannot vouch for it. */
@@ -192,6 +224,8 @@ export type CrewFlow = {
    * when `ok` was last confirmed by a run: a commit since, and the tests run again before `ok` counts.
    */
   unrun?: { ok: string[]; fix?: string[]; mend?: string[]; asked?: string[]; only?: true; exit?: number; whys?: string; tips?: string }
+  /** The tests' commands could not run and the brain sets others: the flow waits at its tests for the run after. */
+  brainFix?: true
   /** Stored before `jobs`: the task the full-stack was building. */
   building?: string
   /** Stored before `jobs`: the commit a review asked changes on. */
@@ -204,6 +238,8 @@ export type CrewFlow = {
   redesigned?: string[]
   /** Designs the person sent back in a feature that keeps others, by id: the newest design number then, and whether the designer was asked. */
   redraws?: Record<string, { after: number; asked?: true }>
+  /** What UI/UX was last asked to draw: the features, the newest design number then, and those it missed once already. */
+  drawing?: { ids: string[]; after: number; missed?: string[] }
   /** Features the tech lead was asked to check against their new design, until its run ends. */
   rechecking?: string[]
   /** Tasks the tech lead was asked to say the files of, while builds could run side by side: each asked once. */
@@ -361,8 +397,8 @@ export type CrewLive = {
   review?: { url?: string; failed?: string; asked?: true; chose?: true; path?: string }
   /** The PRD whose decide page the brain was last asked to publish: its report is that page's, though another PRD is shown since. */
   pageAsked?: string
-  /** Codex on this machine as crew last checked: found, logged in, out of quota until when. */
-  codex?: { state: 'ready' | 'logged-out' | 'missing'; login?: 'chatgpt' | 'apikey'; version?: string; at: number; limited?: string; until?: number }
+  /** Codex on this machine as crew last checked: found, logged in, out of quota until when; or its module turned off. */
+  codex?: { state: 'ready' | 'logged-out' | 'missing' | 'off'; login?: 'chatgpt' | 'apikey'; version?: string; at: number; limited?: string; until?: number }
   /**
    * The brain's actions on usage: taken (a decision, `DEC-`), or waiting for
    * the person (a question, `Q-`); what they change, why, and the role's
@@ -397,6 +433,8 @@ export type CrewLive = {
   checking?: { feature: string; round: number; since: number; phase: 'starting' | 'waiting' | 'checking'; agentId?: string; prd: string; url?: string; pids?: string[]; dir?: string; find?: true }
   /** The app crew keeps up for the person's acceptance, started on their own press: see CrewAcceptApp. */
   acceptApp?: CrewAcceptApp
+  /** The brain's records of crew's system problems it was handed, newest last. */
+  fixes?: CrewFix[]
   /** Questions the heartbeat already brought up to the person. */
   reminded?: string[]
   /** A PRD the brain wrote with the person and has not started: who reviews it, and whether it waits for the person's yes. */
@@ -577,6 +615,8 @@ declare module 'claude-code' {
       loadedBuild: string
       /** The work a new version's load cut that crew said it would start again, while it waits for the flow to stop. */
       reloadRedo: CrewReloadRedo | null
+      /** Whether a surface has been on this session's roster in this Claude Code: a load of crew after is still a session someone sees. */
+      seen: boolean
       /** The running team. */
       live: CrewLive
     }

@@ -64,7 +64,10 @@ const KNOWN_CODEX: readonly CodexEntry[] = [
  * Code resolves its aliases, the full ids it resolved before, and Codex's own
  * list. Set by `useCatalog` from what crew stored; each session starts it over.
  */
-const catalog: { latest: Record<Model, string>; seen: readonly string[]; codex: readonly CodexEntry[] } = { latest: { ...KNOWN_LATEST }, seen: [], codex: KNOWN_CODEX }
+const catalog: { latest: Record<Model, string>; seen: readonly string[]; codex: readonly CodexEntry[]; update?: CodexNewer } = { latest: { ...KNOWN_LATEST }, seen: [], codex: KNOWN_CODEX }
+
+/** A newer Codex than the one crew read the list of, `version`, as Codex's own check reported it: its version and the command that updates it. */
+export type CodexNewer = { version: string; latest: string; action: string }
 
 const CLAUDE_ID = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?$/
 const CODEX_SLUG = /^gpt-(\d+(?:\.\d+)?)-([a-z]+)$/
@@ -79,13 +82,13 @@ const newer = (a: [number, number], b: [number, number]): number => a[0] - b[0] 
 
 /**
  * Takes the model lists crew stored: what this Claude Code's aliases resolved
- * to, the ids they resolved to before, and Codex's list. Each family's newest
- * is the newest of these and what crew knew, so a list never goes back: not
- * while a Claude Code just updated is still being asked, nor on an older one
- * whose alias runs an older generation. Anything not in the shape of a Claude
- * id or a Codex slug is left out.
+ * to, the ids they resolved to before, and Codex's list with the newer Codex it
+ * reported. Each family's newest is the newest of these and what crew knew, so
+ * a list never goes back: not while a Claude Code just updated is still being
+ * asked, nor on an older one whose alias runs an older generation. Anything not
+ * in the shape of a Claude id or a Codex slug is left out.
  */
-export const useCatalog = (given: { latest?: Readonly<Record<string, unknown>>; seen?: readonly unknown[]; codex?: readonly unknown[] } = {}): void => {
+export const useCatalog = (given: { latest?: Readonly<Record<string, unknown>>; seen?: readonly unknown[]; codex?: readonly unknown[]; codexUpdate?: unknown } = {}): void => {
   const seen = (given.seen ?? []).filter((id): id is string => typeof id === 'string' && claudeParts(id) !== undefined).slice(0, 40)
   const latest = { ...KNOWN_LATEST }
   for (const m of MODELS) {
@@ -103,7 +106,14 @@ export const useCatalog = (given: { latest?: Readonly<Record<string, unknown>>; 
   catalog.latest = latest
   catalog.seen = seen
   catalog.codex = codex.length > 0 ? codex : KNOWN_CODEX
+  const u = (typeof given.codexUpdate === 'object' && given.codexUpdate !== null ? given.codexUpdate : {}) as Record<string, unknown>
+  const plain = (x: unknown, max: number): x is string => typeof x === 'string' && x.length > 0 && x.length <= max && !/[\u0000-\u001f]/.test(x)
+  catalog.update = plain(u.version, 40) && plain(u.latest, 40) && plain(u.action, 80) ? { version: u.version, latest: u.latest, action: u.action } : undefined
 }
+
+/** The newer Codex its own check reported, while the Codex crew runs is still the one it checked: none once Codex was updated. */
+export const codexUpdateFor = (version: string | undefined): { latest: string; action: string } | undefined =>
+  version !== undefined && catalog.update?.version === version ? { latest: catalog.update.latest, action: catalog.update.action } : undefined
 
 /** A Claude model's name as the pane says it, from its full id: `Fable 5.2`. */
 const idLabel = (id: string): string | undefined => {
