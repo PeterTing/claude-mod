@@ -182,7 +182,8 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
   /**
    * The app crew starts for QA's check: whether it answers at its URL, the
    * starts and the commands crew ran around it (curl, lsof, kill, mkdir, rm,
-   * cp), and how to end the running one.
+   * cp; chmod, as crew makes its copies of the board's archives private), and
+   * how to end the running one.
    */
   const app = {
     up: false,
@@ -522,7 +523,7 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
       } else if (git.movedOut.has(from)) git.movedBack.push(to)
       return ok()
     }
-    if (['/usr/bin/curl', '/usr/sbin/lsof', '/bin/kill', '/bin/mkdir', '/bin/rm', '/bin/cp', '/bin/ps'].includes(argv[0] ?? '')) {
+    if (['/usr/bin/curl', '/usr/sbin/lsof', '/bin/kill', '/bin/mkdir', '/bin/rm', '/bin/cp', '/bin/ps', '/bin/chmod'].includes(argv[0] ?? '')) {
       app.calls.push([...argv])
       if (slow.run.ms > 0 && argv[0] === slow.run.argv0) {
         const ms = slow.run.ms

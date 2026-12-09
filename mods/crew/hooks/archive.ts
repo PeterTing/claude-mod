@@ -1,8 +1,10 @@
 /**
- * The board's archive: the big fields of features that went live (task
- * details; test case steps, expected results, use cases and fixtures; design
- * texts) moved off the board into .crew/archive/, one file per move, so the
- * board file, which Claude Code reads and writes 4 MiB at most, stays small.
+ * The board's archive: the big fields of features that went live, moved out of
+ * scope, or finished under an earlier PRD (task details; test case steps,
+ * expected results, use cases and fixtures; design texts) moved off the board
+ * into .crew/archive/, one file per move, so the board file, which Claude Code
+ * reads and writes 4 MiB at most, stays small. Each archive put in place is
+ * copied out of the project too (archivecopy.ts).
  *
  * Moved in the file, whole in memory: crew fills the fields back in whenever
  * it reads the board (filledNow, in register.tsx's boardState), and empties
@@ -27,12 +29,13 @@ import { atom, read } from 'claude-code'
 
 import type { PrdItem, Tracker } from './board'
 import { BOARD_REFUSE, boardTextOf, mib, sizeTold } from './boardsize'
+import { backupArchives, copyAll } from './archivecopy'
 import { mayAct } from './helmflag'
 import { emptyLive } from './live'
 import { liveFeatures, prdsOf } from './livefeat'
 import { redact } from './memory'
-import { fingerprint } from './prd'
-import { alignedElsewhere, BoardRefused, boardHeld, changeBoard, files, holdBoard, loadBoard, relativeOf, staysIn, tellBrain, toast, versionOf, writeCrew } from './register'
+import { designFeatures, droppedRequirements, fingerprint, refsOf } from './prd'
+import { alignedElsewhere, BoardRefused, boardHeld, changeBoard, files, holdBoard, loadBoard, note, relativeOf, staysIn, tellBrain, toast, versionOf, writeCrew } from './register'
 import { syslog } from './syslog'
 import { loadWork } from './workgit'
 
@@ -182,6 +185,21 @@ export function archiveFileOf(text: string): ArchiveFile | undefined {
 /** An archive's name: the feature's id and its text's fingerprint. None for an id that is not a plain name. */
 export function nameOf(feature: string, text: string): string | undefined {
   return FEATURE_ID.test(feature) ? `${feature}-${fingerprint(text)}.json` : undefined
+}
+
+/**
+ * Whether a feature is out of scope: the PM moved it out (drop_feature), or
+ * moved out every PRD requirement it answers (drop_requirement; a drop the PM
+ * took back by linking the requirement again no longer counts). Either may be
+ * undone (the board edited by hand, a requirement linked again): the fields
+ * are filled back whenever the board is read, so nothing is lost then.
+ */
+export function outOfScope(board: Tracker, item: PrdItem): boolean {
+  if (item.crew_dropped !== undefined) return true
+  const refs = refsOf(item)
+  if (refs.length === 0) return false
+  const dropped = droppedRequirements(board)
+  return refs.every(r => dropped.has(r))
 }
 
 /** Whether nothing is left to move. */
@@ -413,13 +431,36 @@ function fromTo(before: number, after: number): string {
   return a === b ? `${before} 位元組變成 ${after} 位元組` : `${a} 變成 ${b}`
 }
 
+/** How many features a move took, by why each was taken: live, moved out of scope, or finished under an earlier PRD with no record of going live. */
+export type Moves = { live: number; dropped: number; old: number }
+
+/** A count alone is that many live features. */
+function movesOf(n: number | Moves): Moves {
+  return typeof n === 'number' ? { live: n, dropped: 0, old: 0 } : n
+}
+
+/** The opening of what crew says of features whose fields it put in .crew/archive/ (`verb`: moved there, or written there), each kind counted. */
+function movedHead(n: number | Moves, verb: string): string {
+  const m = movesOf(n)
+  const total = m.live + m.dropped + m.old
+  if (m.dropped === 0 && m.old === 0) return `crew 把 ${total} 個已上線功能的設計稿、test case 步驟和任務細節${verb} .crew/archive/`
+  const kinds = [m.live > 0 ? `已上線的 ${m.live} 個` : '', m.dropped > 0 ? `移出範圍的 ${m.dropped} 個` : '', m.old > 0 ? `之前的 PRD 已經做完、但沒有上線紀錄的 ${m.old} 個` : ''].filter(k => k !== '')
+  return `crew 把 ${total} 個功能（${kinds.join('、')}）的設計稿、test case 步驟和任務細節${verb} .crew/archive/`
+}
+
+/** A move as the log tab lists it: how many of each kind. */
+export function movedLine(m: Moves): string {
+  return `${movedHead(m, '搬到了')}。`
+}
+
 /**
- * What crew says once it moved the big fields of features that went live. `held`, the board's writes were refused for its
- * size till now; `unsure`, the finished features crew could not confirm are live; `following`, this conversation follows
- * a PRD (a flow to go on with), else the write refused was one asked of crew (a start, a decision), to be made again.
+ * What crew says once it moved the big fields of features (`n`, how many of each kind; a count alone, live ones). `held`,
+ * the board's writes were refused for its size till now; `unsure`, the finished features of the PRD under way crew could
+ * not confirm are live, which it left; `following`, this conversation follows a PRD (a flow to go on with), else the write
+ * refused was one asked of crew (a start, a decision), to be made again.
  */
-export const archivedSaid = (n: number, before: number, after: number, held: boolean, unsure: number, following = true): string =>
-  `crew 把 ${n} 個已上線功能的設計稿、test case 步驟和任務細節搬到了 .crew/archive/（每個功能一個檔），看板檔從 ${fromTo(before, after)}。` +
+export const archivedSaid = (n: number | Moves, before: number, after: number, held: boolean, unsure: number, following = true): string =>
+  `${movedHead(n, '搬到了')}（每個功能一個檔），看板檔從 ${fromTo(before, after)}。` +
   (unsure > 0 ? `另外有 ${unsure} 個功能沒有上線紀錄，crew 也確認不了它們的程式已經在遠端主幹上（例如用 squash 合併之後，同幾行又被改過），這次沒有搬。` : '') +
   'crew 讀看板時會自動把它們讀回來，角色、面板和網頁看到的內容都不變。這些檔跟看板是一組的：看板有進 git 的專案，請把 .crew/archive/ 和看板一起 commit。看板沒有進 git 的專案，備份或搬移專案時要把 .crew/archive/ 一起帶走。crew 不會刪這些檔。' +
   (held ? (following ? '流程先前因為看板太大停住了：到面板的「設定」分頁按［接續］就會接著做。' : AGAIN) : '')
@@ -435,14 +476,14 @@ const yoursOf = (following: boolean): string =>
 const refusedHead = (now: number, following: boolean): string => `看板檔還是 ${mib(now)} MiB，crew 寫不進去${following ? '，流程停著' : ''}。`
 
 /** What crew says when the board stays refused for its size after a move: nothing to move, or (`moved`) what was moved still leaves it too large. `now`, the board file's size; `following`, as in archivedSaid. */
-export const stuckSaid = (now: number, unsure: number, moved?: { n: number; after: number }, following = true): string => {
+export const stuckSaid = (now: number, unsure: number, moved?: { n: number | Moves; after: number }, following = true): string => {
   const yours = yoursOf(following)
   if (moved === undefined) {
-    const why = unsure > 0 ? `有 ${unsure} 個功能沒有上線紀錄，crew 也確認不了它們的程式已經在遠端主幹上（例如用 squash 合併之後，同幾行又被改過），其他功能還沒上線` : '還沒有 crew 確認已上線、而且還有大欄位留在看板上的功能'
+    const why = unsure > 0 ? `有 ${unsure} 個功能沒有上線紀錄，crew 也確認不了它們的程式已經在遠端主幹上（例如用 squash 合併之後，同幾行又被改過），其他功能還沒上線` : '還沒有 crew 確認已上線、移出範圍或之前的 PRD 已經做完，而且還有大欄位留在看板上的功能'
     return `${refusedHead(now, following)}crew 剛才試著把已上線功能的設計稿、test case 步驟和任務細節搬到 .crew/archive/，但沒有可以搬的：${why}。${yours}`
   }
   return (
-    `crew 把 ${moved.n} 個已上線功能的設計稿、test case 步驟和任務細節寫進了 .crew/archive/，但看板拿掉它們之後還是 ${mib(moved.after)} MiB，超過 3.9 MiB，所以看板沒有改（現在 ${mib(now)} MiB）${following ? '，流程停著' : ''}。` +
+    `${movedHead(moved.n, '寫進了')}，但看板拿掉它們之後還是 ${mib(moved.after)} MiB，超過 3.9 MiB，所以看板沒有改（現在 ${mib(now)} MiB）${following ? '，流程停著' : ''}。` +
     (unsure > 0 ? `另外有 ${unsure} 個功能沒有上線紀錄，crew 也確認不了它們的程式已經在遠端主幹上，沒有搬。` : '') +
     yours
   )
@@ -486,8 +527,9 @@ export function archiveSoon(): void {
   pass.due = true
 }
 
-/** On the heartbeat: a pass, when one is due and none runs. */
+/** On the heartbeat: the archives copied out of the project once a load, and a pass, when one is due and none runs. */
 export function archiveTick($: any): void {
+  void copyAll($).catch((err: unknown) => syslog($, `crew: could not copy the archives out of the project: ${redact(String(err))}`, { to: 'debug' }))
   if (!pass.due || pass.running) return
   void archivePass($).catch((err: unknown) => syslog($, `crew: could not move what went live off the board: ${redact(String(err))}`, { to: 'debug' }))
 }
@@ -557,12 +599,15 @@ async function putArchive($: any, name: string, text: string): Promise<Put> {
 
 /**
  * One pass of moving: the features that went live and stand so (a record at
- * merged, or every task's commit on the mainline), not handed to the person
- * or being fixed, with something of size left on the board, have it put in
- * an archive each, and then, the archives in place and read back, the board
- * written with those fields empty. Told once; while the board is refused for
- * its size and this did not make it writable, that is told once for the file
- * as it stands.
+ * merged, or every task's commit on the mainline), those out of scope
+ * (outOfScope), and an earlier PRD's whose every task has a commit though
+ * crew cannot confirm they are live (liveFeatures' unsure: done, and no
+ * longer worked on under the PRD under way), not handed to the person or
+ * being fixed, with something of size left on the board, have it put in an
+ * archive each, and then, the archives in place and read back, the board
+ * written with those fields empty. Each archive put in place is copied out of
+ * the project. Told once; while the board is refused for its size and this
+ * did not make it writable, that is told once for the file as it stands.
  */
 export async function archivePass($: any): Promise<void> {
   if (pass.running || !pass.due) return
@@ -615,29 +660,49 @@ async function movePass($: any): Promise<void> {
   }
   const following = prd !== null
   const here = keptHere()
-  const candidates = new Set(board.prd_items.filter(i => i.crew_dropped === undefined && !noneIn(archivableOf(i, here))).map(i => i.id))
+  const candidates = new Set(board.prd_items.filter(i => !noneIn(archivableOf(i, here))).map(i => i.id))
   let unsure = 0
   let movable: string[] = []
+  // Why each feature to move is moved: it went live, it is out of scope, or an earlier PRD's finished one.
+  const why = new Map<string, keyof Moves>()
   // Why live features were there to move and none was: an archive not written, one there with other text, or being fixed or handed to the person.
   const blocked = { failed: false, differs: [] as string[], busy: [] as string[] }
   if (candidates.size > 0) {
     // Outside the board's queue: git may be slow, and others' writes of the board go on meanwhile.
     const found = await liveFeatures($, board, prdsOf(board, l.prdPath), candidates)
+    // The board's own PRD's features (every feature in scope on a board that keeps no PRD): an unsure one of them may still be
+    // worked on, so it stays; an earlier PRD's was finished under it.
+    const current = new Set(designFeatures(board).map(i => i.id))
+    const unsureIds = new Set(found.unsure)
+    for (const item of board.prd_items) {
+      if (!candidates.has(item.id)) continue
+      const how = found.live.get(item.id)
+      // Live, on its way live again (a new version shipping): left till it stands.
+      if (how !== undefined) {
+        if (how.steady) why.set(item.id, 'live')
+        continue
+      }
+      if (outOfScope(board, item)) why.set(item.id, 'dropped')
+      else if (unsureIds.has(item.id) && !current.has(item.id)) why.set(item.id, 'old')
+    }
     // A feature of the PRD under way with a branch of its own (not one on the old way) and no record of going live has not
     // gone live yet, the same as ship.ts's waitsOf reads it: only the others are ones crew could not confirm. Following no
-    // PRD, none is under way.
+    // PRD, none is under way. Those moved are not counted: only the board's own PRD's are left.
     const work = prd === null ? undefined : await loadWork($, prd)
     unsure = found.unsure.filter(id => {
+      if (why.has(id)) return false
       const f = work?.features?.[id]
       return f === undefined || f.legacy !== undefined
     }).length
     const accepts = l.flow.accepts ?? {}
-    const steady = [...found.live].filter(([, how]) => how.steady).map(([id]) => id)
-    movable = steady.filter(id => accepts[id]?.state !== 'waiting' && accepts[id]?.state !== 'fixing')
-    blocked.busy = steady.filter(id => !movable.includes(id))
+    const toMove = [...why.keys()]
+    movable = toMove.filter(id => accepts[id]?.state !== 'waiting' && accepts[id]?.state !== 'fixing')
+    blocked.busy = toMove.filter(id => !movable.includes(id))
   }
-  let moved: { n: number; board: Tracker } | undefined
+  let moved: { n: Moves; board: Tracker } | undefined
   let tooBig = false
+  // The archives put in place and read back in this pass: copied out of the project once the board's turn is over.
+  const placed: { name: string; text: string }[] = []
   if (movable.length > 0) {
     try {
       await changeBoard($, async now => {
@@ -653,10 +718,13 @@ async function movePass($: any): Promise<void> {
           return { value: undefined }
         }
         let next = now
-        let n = 0
+        const n: Moves = { live: 0, dropped: 0, old: 0 }
         for (const id of movable) {
           const item = next.prd_items.find(i => i.id === id)
-          if (item === undefined || item.crew_dropped !== undefined) continue
+          if (item === undefined) continue
+          const kind = why.get(id) ?? 'live'
+          // Taken back into scope meanwhile (a requirement linked again): it is worked on again, so it stays.
+          if (kind === 'dropped' && !outOfScope(next, item)) continue
           const what = archivableOf(item, keptHere())
           if (noneIn(what)) continue
           const file: ArchiveFile = { crew_archive: 1, feature: id, ...Object.fromEntries(KINDS.filter(k => Object.keys(what[k]).length > 0).map(k => [k, what[k]])) }
@@ -678,10 +746,11 @@ async function movePass($: any): Promise<void> {
           }
           if (put !== 'placed') continue
           kept.set(`${folder()}/${name}`, archiveFileOf(text) as ArchiveFile)
+          placed.push({ name, text })
           next = withMarks(next, id, name, what)
-          n += 1
+          n[kind] += 1
         }
-        if (n === 0) return { value: undefined }
+        if (n.live + n.dropped + n.old === 0) return { value: undefined }
         moved = { n, board: next }
         return { board: next, value: undefined }
       })
@@ -693,10 +762,14 @@ async function movePass($: any): Promise<void> {
         return
       }
       tooBig = true
+    } finally {
+      // Copied whether or not the board could be written: the archives are in place in .crew/archive/ either way.
+      await backupArchives($, placed)
     }
   }
-  const done = moved as { n: number; board: Tracker } | undefined
+  const done = moved as { n: Moves; board: Tracker } | undefined
   if (done !== undefined && !tooBig) {
+    await note($, { kind: 'archive', ...done.n, text: movedLine(done.n) })
     await tell($, archivedSaid(done.n, before, await sizeOf($, files.board), held !== undefined, unsure, following))
     return
   }

@@ -237,6 +237,10 @@ const wordsOf = (e: Line): Words | undefined => {
       return { word: 'PRD 草稿確認', who: '你', text: stringOf(e.path) }
     case 'draft_change':
       return { word: 'PRD 草稿要改', who: '你', text: stringOf(e.path) }
+    case 'archive':
+      // A move off the board, with how many of each kind; or why a copy out of the project failed (once a reason in a load).
+      if (typeof e.backup === 'string') return { word: '封存備份失敗', who: 'crew', failed: true, ...said(text) }
+      return text === '' ? undefined : { word: '搬到封存', who: 'crew', ...said(text) }
     case 'oldwork': {
       // One look's removals, whole (the toast is short and points here); each folder's own line is the record's, not a row.
       const swept = sweptOf(e.swept)

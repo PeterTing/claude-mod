@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import type { ArchiveFile, Moved } from './archive'
-import { archivableOf, archivedSaid, archiveFileOf, archiveTextOf, filledWith, missingSaid, nameOf, shrunkWith, stuckSaid, unmovedSaid, withMarks } from './archive'
+import { archivableOf, archivedSaid, archiveFileOf, archiveTextOf, filledWith, missingSaid, movedLine, nameOf, outOfScope, shrunkWith, stuckSaid, unmovedSaid, withMarks } from './archive'
+import { archiveCode } from './archivecopy'
 import type { Design, PrdItem, TestCase, Tracker } from './board'
 import { designMark } from './designs'
 import { testMark } from './runs'
@@ -224,7 +225,7 @@ describe('the board archive, its pure parts', () => {
       '看板檔還是 3.91 MiB，crew 寫不進去，流程停著。crew 剛才試著把已上線功能的設計稿、test case 步驟和任務細節搬到 .crew/archive/，但一個都沒有搬成。.crew/archive/ 裡已經有同名的檔（.crew/archive/PRD-001-3f2a9c.json），內容跟 crew 要寫的不同，可能被手動改過。crew 不會蓋掉它們，所以這些功能沒有搬。這些檔如果是 crew 先前寫的，請把它們還原成原本的內容（用 git 或備份）。如果不是，請把它們移到 .crew/archive/ 以外的地方。處理好之後 crew 會再試著搬。',
     )
     expect(stuckSaid(4_100_000, 0)).toBe(
-      '看板檔還是 3.91 MiB，crew 寫不進去，流程停著。crew 剛才試著把已上線功能的設計稿、test case 步驟和任務細節搬到 .crew/archive/，但沒有可以搬的：還沒有 crew 確認已上線、而且還有大欄位留在看板上的功能。crew 沒辦法自己再把看板變小，要由使用者決定怎麼處理（例如先讓做好的功能上線，或把 PRD 拆小）；看板變小之後在面板的「設定」分頁按［接續］。',
+      '看板檔還是 3.91 MiB，crew 寫不進去，流程停著。crew 剛才試著把已上線功能的設計稿、test case 步驟和任務細節搬到 .crew/archive/，但沒有可以搬的：還沒有 crew 確認已上線、移出範圍或之前的 PRD 已經做完，而且還有大欄位留在看板上的功能。crew 沒辦法自己再把看板變小，要由使用者決定怎麼處理（例如先讓做好的功能上線，或把 PRD 拆小）；看板變小之後在面板的「設定」分頁按［接續］。',
     )
     expect(stuckSaid(4_100_000, 2)).toBe(
       '看板檔還是 3.91 MiB，crew 寫不進去，流程停著。crew 剛才試著把已上線功能的設計稿、test case 步驟和任務細節搬到 .crew/archive/，但沒有可以搬的：有 2 個功能沒有上線紀錄，crew 也確認不了它們的程式已經在遠端主幹上（例如用 squash 合併之後，同幾行又被改過），其他功能還沒上線。crew 沒辦法自己再把看板變小，要由使用者決定怎麼處理（例如先讓做好的功能上線，或把 PRD 拆小）；看板變小之後在面板的「設定」分頁按［接續］。',
@@ -238,5 +239,42 @@ describe('the board archive, its pure parts', () => {
     expect(missingSaid(['.crew/archive/A-111111.json找不到', '.crew/archive/B-222222.json讀不懂', '.crew/archive/C-333333.json裡沒有 TC-009', '.crew/archive/D-444444.json找不到'], 9)).toBe(
       '封存檔讀不到（.crew/archive/A-111111.json找不到、.crew/archive/B-222222.json讀不懂、.crew/archive/C-333333.json裡沒有 TC-009等 4 個檔）：看板上有 9 個項目的步驟、任務細節或設計稿放在這些檔裡。請把這些檔放回 .crew/archive/（看板有進 git 的專案用 git 還原，沒有進 git 的從備份拿回來），再重新開啟 Claude Code',
     )
+  })
+
+  test('says how many of each kind it moved: live, out of scope, and finished under an earlier PRD', () => {
+    // Live ones alone read as they always did.
+    expect(archivedSaid({ live: 3, dropped: 0, old: 0 }, 3_489_565, 2_608_000, false, 0)).toBe(archivedSaid(3, 3_489_565, 2_608_000, false, 0))
+    expect(archivedSaid({ live: 2, dropped: 1, old: 4 }, 3_489_565, 2_608_000, false, 1)).toBe(
+      'crew 把 7 個功能（已上線的 2 個、移出範圍的 1 個、之前的 PRD 已經做完、但沒有上線紀錄的 4 個）的設計稿、test case 步驟和任務細節搬到了 .crew/archive/（每個功能一個檔），看板檔從 3.33 MiB 變成 2.49 MiB。另外有 1 個功能沒有上線紀錄，crew 也確認不了它們的程式已經在遠端主幹上（例如用 squash 合併之後，同幾行又被改過），這次沒有搬。crew 讀看板時會自動把它們讀回來，角色、面板和網頁看到的內容都不變。這些檔跟看板是一組的：看板有進 git 的專案，請把 .crew/archive/ 和看板一起 commit。看板沒有進 git 的專案，備份或搬移專案時要把 .crew/archive/ 一起帶走。crew 不會刪這些檔。',
+    )
+    expect(archivedSaid({ live: 0, dropped: 2, old: 0 }, 72_505, 68_429, false, 0)).toMatch(/^crew 把 2 個功能（移出範圍的 2 個）的設計稿、test case 步驟和任務細節搬到了 \.crew\/archive\/（每個功能一個檔），看板檔從 71 KB 變成 67 KB。crew 讀看板時/)
+    expect(stuckSaid(4_100_000, 0, { n: { live: 0, dropped: 1, old: 1 }, after: 4_095_000 })).toMatch(/^crew 把 2 個功能（移出範圍的 1 個、之前的 PRD 已經做完、但沒有上線紀錄的 1 個）的設計稿、test case 步驟和任務細節寫進了 \.crew\/archive\/，但看板拿掉它們之後還是 3\.91 MiB/)
+    expect(movedLine({ live: 1, dropped: 0, old: 2 })).toBe('crew 把 3 個功能（已上線的 1 個、之前的 PRD 已經做完、但沒有上線紀錄的 2 個）的設計稿、test case 步驟和任務細節搬到了 .crew/archive/。')
+  })
+
+  test('a feature is out of scope when the PM dropped it, or every requirement it answers, a drop taken back aside', () => {
+    const board = boardOf()
+    const one = board.prd_items[0] as PrdItem
+    expect(outOfScope(board, one)).toBe(false)
+    expect(outOfScope(board, { ...one, crew_dropped: '不做了' })).toBe(true)
+    const refs = { ...one, source_refs: ['R-aaaaaa', 'R-bbbbbb'] } as PrdItem
+    const drop = (ids: string[], status = 'accepted') => ({ id: `DEC-${ids.join('')}`, requirements: ids, reason: '不做了', status })
+    expect(outOfScope({ ...board, decisions: [drop(['R-aaaaaa'])] }, refs)).toBe(false)
+    expect(outOfScope({ ...board, decisions: [drop(['R-aaaaaa']), drop(['R-bbbbbb'])] }, refs)).toBe(true)
+    // Linked again (link_requirements marks the drop superseded): back in scope.
+    expect(outOfScope({ ...board, decisions: [drop(['R-aaaaaa']), drop(['R-bbbbbb'], 'superseded')] }, refs)).toBe(false)
+    // A feature that answers no requirement is not out of scope by any drop of one.
+    expect(outOfScope({ ...board, decisions: [drop(['R-aaaaaa'])] }, one)).toBe(false)
+  })
+
+  test("names a project's copy folder by its path under the home folder, or its whole path", () => {
+    expect(archiveCode('/Users/me/Documents/my shop', '/Users/me')).toBe('Documents_my_shop')
+    expect(archiveCode('/Users/me/Documents/shop/', '/Users/me/')).toBe('Documents_shop')
+    expect(archiveCode('/repo', '/Users/me')).toBe('repo')
+    expect(archiveCode('/Volumes/work disk/shop', '/Users/me')).toBe('Volumes_work_disk_shop')
+    // A folder beside home whose name starts the same is not under it.
+    expect(archiveCode('/Users/meow/shop', '/Users/me')).toBe('Users_meow_shop')
+    expect(archiveCode('/Users/me', '/Users/me')).toBe('Users_me')
+    expect(archiveCode('/', '/Users/me')).toBeUndefined()
   })
 })

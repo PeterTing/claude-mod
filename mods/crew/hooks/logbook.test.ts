@@ -151,3 +151,17 @@ describe('the log tab on QA’s checks', () => {
     ])
   })
 })
+
+describe('the log tab on the board archive', () => {
+  const rows = (e: Record<string, unknown>) => logOf([line(1, e)], 10).map(x => ({ word: x.word, who: x.who, text: x.text, failed: x.failed }))
+
+  test("a move names how many of each kind it took, and a copy that failed says why", () => {
+    expect(rows({ kind: 'archive', live: 1, dropped: 2, old: 0, text: 'crew 把 3 個功能（已上線的 1 個、移出範圍的 2 個）的設計稿、test case 步驟和任務細節搬到了 .crew/archive/。' })).toEqual([
+      { word: '搬到封存', who: 'crew', text: 'crew 把 3 個功能（已上線的 1 個、移出範圍的 2 個）的設計稿、test case 步驟和任務細節搬到了 .crew/archive/。', failed: undefined },
+    ])
+    expect(rows({ kind: 'archive', backup: '寫入備份檔失敗（ENOSPC）', text: 'crew 沒辦法把封存檔備份到 ~/.claude/crew-archive/：寫入備份檔失敗（ENOSPC）。' })).toEqual([
+      { word: '封存備份失敗', who: 'crew', text: 'crew 沒辦法把封存檔備份到 ~/.claude/crew-archive/：寫入備份檔失敗（ENOSPC）。', failed: true },
+    ])
+    expect(rows({ kind: 'archive' })).toEqual([])
+  })
+})
