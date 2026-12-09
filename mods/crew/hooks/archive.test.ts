@@ -268,13 +268,15 @@ describe('the board archive, its pure parts', () => {
   })
 
   test("names a project's copy folder by its path under the home folder, or its whole path", () => {
-    expect(archiveCode('/Users/me/Documents/my shop', '/Users/me')).toBe('Documents_my_shop')
-    expect(archiveCode('/Users/me/Documents/shop/', '/Users/me/')).toBe('Documents_shop')
-    expect(archiveCode('/repo', '/Users/me')).toBe('repo')
-    expect(archiveCode('/Volumes/work disk/shop', '/Users/me')).toBe('Volumes_work_disk_shop')
+    expect(archiveCode('/Users/me/Documents/my shop', '/Users/me')).toBe('Documents_my_shop-99285d')
+    expect(archiveCode('/Users/me/Documents/shop/', '/Users/me/')).toBe('Documents_shop-5342f2')
+    expect(archiveCode('/repo', '/Users/me')).toBe('repo-81f9fa')
+    expect(archiveCode('/Volumes/work disk/shop', '/Users/me')).toBe('Volumes_work_disk_shop-9d15c9')
     // A folder beside home whose name starts the same is not under it.
-    expect(archiveCode('/Users/meow/shop', '/Users/me')).toBe('Users_meow_shop')
-    expect(archiveCode('/Users/me', '/Users/me')).toBe('Users_me')
+    expect(archiveCode('/Users/meow/shop', '/Users/me')).toBe('Users_meow_shop-09387b')
+    expect(archiveCode('/Users/me', '/Users/me')).toBe('Users_me-882ab1')
+    expect(archiveCode('/Users/me/a/b', '/Users/me')).not.toBe(archiveCode('/Users/me/a_b', '/Users/me'))
+    expect(archiveCode(`/Volumes/${'x'.repeat(300)}`, '/Users/me')?.length).toBe(80 + 7)
     expect(archiveCode('/', '/Users/me')).toBeUndefined()
   })
 })

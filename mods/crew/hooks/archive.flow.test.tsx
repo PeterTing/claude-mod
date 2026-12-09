@@ -601,7 +601,7 @@ describe('the board archive', () => {
     expect(archives(w)).toEqual([])
     const said = w.toasts.filter(t => /但一個都沒有搬成/.test(t))
     expect(said).toEqual([`crew：${unmovedSaid(bytes(text), 0, { failed: false, differs: [], busy: ['PRD-001'] })}`])
-    expect(said[0]).toContain('已上線的功能（PRD-001）正在修改或等使用者驗收，crew 先不搬它們。修改要等看板變小才能接著做。')
+    expect(said[0]).toContain('有些功能（PRD-001）正在修改或等使用者驗收，crew 先不搬它們。修改要等看板變小才能接著做。')
     expect(w.toasts.some(t => /還沒有 crew 確認已上線/.test(t))).toBe(false)
   })
 

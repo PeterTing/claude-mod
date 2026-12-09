@@ -20,6 +20,7 @@
  */
 
 import { mayAct } from './helmflag'
+import { fingerprint } from './prd'
 import { redact } from './memory'
 import { files, note, staysIn } from './register'
 import { syslog } from './syslog'
@@ -45,14 +46,18 @@ let chain: Promise<unknown> = Promise.resolve()
 /**
  * A project's name under ~/.claude/crew-archive/: its folder's path under the
  * home folder, or its whole path without the leading slash when it is not
- * under home, with each slash and space made an underscore. None when nothing
+ * under home, with each slash and space made an underscore, cut to 80
+ * characters, and the hash of its whole path after a dash. None when nothing
  * is left of it.
  */
 export function archiveCode(root: string, home: string): string | undefined {
   const h = home.replace(/\/+$/, '')
   const rel = h !== '' && root.startsWith(`${h}/`) ? root.slice(h.length + 1) : root.replace(/^\/+/, '')
   const code = rel.replace(/\/+$/, '').replace(/[/\s]/g, '_')
-  return code === '' || code === '.' || code === '..' ? undefined : code
+  if (code === '' || code === '.' || code === '..') return undefined
+  // Kept short enough for a folder name, and told apart from another project whose path differs only in a slash, an
+  // underscore or a space (each made the same underscore) by its whole path's hash.
+  return `${[...code].slice(0, 80).join('')}-${fingerprint(root.replace(/\/+$/, ''))}`
 }
 
 /** Where this repo's copies go, or why there is no such place. */
@@ -204,7 +209,13 @@ export async function backupArchives($: any, archives: readonly { name: string; 
     const dirWhy = await made($, at.base, at.dir)
     if (dirWhy !== undefined) return failed($, at.dir, dirWhy)
     for (const a of archives) {
-      const why = await copyInto($, at.dir, a.name, a.text)
+      // One file failing in a way not foreseen leaves the others to be copied, and is told as any failure is.
+      let why: string | undefined
+      try {
+        why = await copyInto($, at.dir, a.name, a.text)
+      } catch (err) {
+        why = plain(String(err)) || 'failed'
+      }
       if (why !== undefined) await failed($, at.dir, why)
     }
   }).catch((err: unknown) => syslog($, `crew: could not copy the archives: ${redact(String(err))}`, { to: 'debug' }))

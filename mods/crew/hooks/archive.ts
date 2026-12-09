@@ -517,7 +517,7 @@ export const unmovedSaid = (now: number, unsure: number, b: { failed: boolean; d
   (b.differs.length > 0
     ? `.crew/archive/ 裡已經有同名的檔（${fewOf(b.differs, '個檔')}），內容跟 crew 要寫的不同，可能被手動改過。crew 不會蓋掉它們，所以這些功能沒有搬。這些檔如果是 crew 先前寫的，請把它們還原成原本的內容（用 git 或備份）。如果不是，請把它們移到 .crew/archive/ 以外的地方。處理好之後 crew 會再試著搬。`
     : '') +
-  (b.busy.length > 0 ? `已上線的功能（${fewOf(b.busy, '個功能')}）正在修改或等使用者驗收，crew 先不搬它們。` : '') +
+  (b.busy.length > 0 ? `有些功能（${fewOf(b.busy, '個功能')}）正在修改或等使用者驗收，crew 先不搬它們。` : '') +
   (unsure > 0 ? `另外有 ${unsure} 個功能沒有上線紀錄，crew 也確認不了它們的程式已經在遠端主幹上，沒有搬。` : '') +
   // The flow stays where it is while the board is refused: a fix under way does not end, nor does crew move what it holds, till the board is smaller.
   (b.busy.length > 0 ? `${following ? '修改要等看板變小才能接著做。' : ''}${yoursOf(following)}` : '')

@@ -20,7 +20,7 @@ const HOME = '/h'
 const BOARD = `${ROOT}/.crew/prd-tracker.json`
 const ARCHIVES = `${ROOT}/.crew/archive/`
 /** ROOT is /repo, outside the home folder: the copy's folder is named by its whole path. */
-const COPIES = `${HOME}/.claude/crew-archive/repo/`
+const COPIES = `${HOME}/.claude/crew-archive/repo-81f9fa/`
 const SHIPPED = `shipped:${ROOT}:docs/PRD.md`
 
 type W = ReturnType<typeof world>
@@ -107,8 +107,8 @@ describe("the board archive's copy outside the project", () => {
     expect(copies(w)).toEqual([name])
     expect(w.disk.get(`${COPIES}${name}`)).toBe(text)
     // Both folders made readable by the person's account only, and the file made so before it took its name.
-    expect(w.app.calls).toContainEqual(['/bin/mkdir', '-p', '-m', '700', `${HOME}/.claude/crew-archive`, `${HOME}/.claude/crew-archive/repo`])
-    expect(w.git.commands).toContainEqual(['/bin/chmod', '700', `${HOME}/.claude/crew-archive`, `${HOME}/.claude/crew-archive/repo`])
+    expect(w.app.calls).toContainEqual(['/bin/mkdir', '-p', '-m', '700', `${HOME}/.claude/crew-archive`, `${HOME}/.claude/crew-archive/repo-81f9fa`])
+    expect(w.git.commands).toContainEqual(['/bin/chmod', '700', `${HOME}/.claude/crew-archive`, `${HOME}/.claude/crew-archive/repo-81f9fa`])
     const private_ = w.git.commands.filter(c => c[0] === '/bin/chmod' && c[1] === '600' && String(c[2]).startsWith(COPIES))
     expect(private_).toHaveLength(1)
     expect(private_[0]?.[2]).toMatch(new RegExp(`^${COPIES.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.${name.replace(/\./g, '\\.')}\\..+\\.tmp$`))
