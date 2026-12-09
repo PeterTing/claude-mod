@@ -108,8 +108,8 @@ describe("the board archive's copy outside the project", () => {
     expect(w.disk.get(`${COPIES}${name}`)).toBe(text)
     // Both folders made readable by the person's account only, and the file made so before it took its name.
     expect(w.app.calls).toContainEqual(['/bin/mkdir', '-p', '-m', '700', `${HOME}/.claude/crew-archive`, `${HOME}/.claude/crew-archive/repo`])
-    expect(w.app.calls).toContainEqual(['/bin/chmod', '700', `${HOME}/.claude/crew-archive`, `${HOME}/.claude/crew-archive/repo`])
-    const private_ = w.app.calls.filter(c => c[0] === '/bin/chmod' && c[1] === '600')
+    expect(w.git.commands).toContainEqual(['/bin/chmod', '700', `${HOME}/.claude/crew-archive`, `${HOME}/.claude/crew-archive/repo`])
+    const private_ = w.git.commands.filter(c => c[0] === '/bin/chmod' && c[1] === '600' && String(c[2]).startsWith(COPIES))
     expect(private_).toHaveLength(1)
     expect(private_[0]?.[2]).toMatch(new RegExp(`^${COPIES.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.${name.replace(/\./g, '\\.')}\\..+\\.tmp$`))
     expect(failRows(w)).toEqual([])
@@ -217,7 +217,7 @@ describe("the board archive's copy outside the project", () => {
     }
     expect((w.store.get(key) as { seat?: string }).seat).toBe('other-seat')
     expect(copies(w)).toEqual([])
-    expect(w.app.calls.filter(c => c.some(a => a.startsWith(`${HOME}/.claude/crew-archive`)))).toEqual([])
+    expect([...w.app.calls, ...w.git.commands].filter(c => c.some(a => a.startsWith(`${HOME}/.claude/crew-archive`)))).toEqual([])
   })
 
   test('with no home folder known, the archive still moves, and the log tab says why', { timeoutMs: 120_000 }, async ($, on) => {
