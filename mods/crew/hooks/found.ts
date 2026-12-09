@@ -495,9 +495,11 @@ export const hintsOf = (plan: FoundPlan, broken: Readonly<Record<string, string>
     }
   })
 
+/** A path with each control character in it (a newline) written out, so it stays on its line. Pure. */
+export const controlShown = (path: string): string => path.replace(/[\0-\x1f\x7f]/g, c => (c === '\n' ? '\\n' : c === '\t' ? '\\t' : `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`))
+
 /** A folder as the settings show it: the repo's root by name, any other with a / after it, a control character in its name (a newline) written out. */
-export const dirShown = (dir: string): string =>
-  dir === '' ? '整個專案（根目錄）' : `${dir.replace(/[\0-\x1f\x7f]/g, c => (c === '\n' ? '\\n' : c === '\t' ? '\\t' : `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`))}/`
+export const dirShown = (dir: string): string => (dir === '' ? '整個專案（根目錄）' : `${controlShown(dir)}/`)
 
 /** The folders below the root whose tests the root's test script was to run and its output does not show: their own commands run next time. */
 export const backAfter = (plan: FoundPlan, outputOf: (r: FoundRow | number) => string | undefined, shown: (output: string, r: FoundRow) => boolean, was: ReadonlySet<string>): Set<string> => {

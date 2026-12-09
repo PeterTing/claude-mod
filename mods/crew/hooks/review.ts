@@ -54,6 +54,8 @@ export type PageQuestion = {
   at: string
   state: 'open' | 'answered'
   answer?: string
+  /** The brain answered it (its fix of crew's system problem), not the person. */
+  by?: 'brain'
   /** The question as it was asked, which an answer names: one on a question asked again under the same number is refused. */
   code: string
   /** The brain filled it in on the draft itself: it is shown with the draft, and the draft's yes waits for it. */
@@ -134,7 +136,9 @@ export type PageAccept = {
   round: number
   /** `unset`: no start command or URL in 設定, so the card says how to set them up. */
   /** `unseen`: QA ran and confirmed none of the feature's test cases in the app, none of them left set to QA in the app; `why` says why. */
-  qa: { app: boolean; why?: string; unset?: boolean; unseen?: boolean; cases?: { passed: number; total: number }; errors?: number }
+  /** `noApp`: handed over as the person said the project has no app: the card says so, never how to set the app up. */
+  /** `terminal`: QA checked it in a terminal (no app on the person's word): its words say the terminal, each case with crew's record of the commands. */
+  qa: { app: boolean; why?: string; unset?: boolean; unseen?: boolean; noApp?: true; terminal?: true; cases?: { passed: number; total: number }; errors?: number }
   items: readonly PageAcceptItem[]
   screens: readonly { id: string; title: string; file: string }[]
   said?: string
@@ -166,6 +170,8 @@ export type PageAccept = {
   criteria?: readonly CardCriterion[]
   /** Each test case with QA's result this round, its screenshot and note, and the test commands' result. */
   cases?: readonly CardCase[]
+  /** QA in a terminal: where crew keeps the round's whole record of the commands, from the repo's root. */
+  runsFile?: string
   /** The items, from 1, crew can walk QA's way to in a Chrome window of its own. */
   walks?: readonly number[]
   /** Those of them whose way may change the app's data when done again (said beside their button), and of those the ones crew opens by their page's address first. */
@@ -728,6 +734,9 @@ ul.opts li { padding: 2px 0; }
 .clist .sub { color: var(--ink-2); font-size: .82rem; overflow-wrap: anywhere; }
 .cshot > summary { font-size: .82rem; color: var(--accent); cursor: pointer; }
 .cshot .shot { margin-top: 6px; }
+.cruns > summary { font-size: .82rem; color: var(--accent); cursor: pointer; }
+.cruns .runhead { margin: 8px 0 2px; overflow-wrap: anywhere; }
+.runout { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; max-height: 24em; overflow: auto; font-size: .8rem; margin: 0; }
 @media (max-width: 520px) { .items .ib, .acc-pic { padding-left: 0; } .crit li { grid-template-columns: minmax(0, 1fr); } }
 .acc-where { border: 2px solid var(--ok); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; background: var(--ok-soft); }
 .acc-where h3 { margin: 0; font-size: 1rem; }
@@ -796,6 +805,27 @@ pre.api mark { background: var(--accent-soft); color: var(--accent); border-radi
 .passed-list { display: flex; flex-direction: column; gap: 4px; }
 </style>`
 
+/**
+ * What the person ticked on a feature's card, held for that card's version
+ * (`code` changes with each round and each new hand-over, and stays while it
+ * waits): ticks of another version, or held before ticks had one (the ids
+ * alone), are of the round before and start empty, so a tick never carries
+ * into a version the person has not looked at. Runs in the page's script as
+ * written: plain ES5, no helper outside it.
+ */
+export function accTicksOf(store: Record<string, unknown>, a: { feature: string; code: string }): Record<string, boolean> {
+  var held = store[a.feature] as { code?: unknown; ids?: unknown } | undefined
+  if (!held || held.code !== a.code || typeof held.ids !== 'object' || held.ids === null) held = store[a.feature] = { code: a.code, ids: {} }
+  return held.ids as Record<string, boolean>
+}
+
+/** The test cases the person is to confirm that are not ticked yet: 通過 waits for none left. Runs in the page's script as written. */
+export function accLeft(confirm: readonly { id: string }[], ticks: Record<string, boolean>): { id: string }[] {
+  return confirm.filter(function (c) {
+    return !ticks[c.id]
+  })
+}
+
 const SCRIPT = String.raw`<script>
 (function () {
   var main = document.getElementById('main');
@@ -829,8 +859,11 @@ const SCRIPT = String.raw`<script>
   // The feature open on 待你驗收, and how each of its items' pictures is shown (設計稿, QA 桌機, QA 手機), by feature and item.
   var accOpen = null;
   var accMode = {};
-  // What the person ticked to confirm on each feature's card, kept across redraws until they pass it.
+  // What the person ticked to confirm on each feature's card, by feature and the card's version: kept across redraws of the
+  // same version till they pass it, and empty for a new round (a 要改 fixed, a fix after it went live) they have not looked at.
   var accTicks = {};
+  var accTicksOf = ${accTicksOf};
+  var accLeft = ${accLeft};
   // What the person opened on a card, kept open across redraws: an item's folded design, the way to open the app by hand, a group of QA's results, a case's screenshot.
   var accMockOpen = {};
   var accMoreOpen = {};
@@ -847,6 +880,9 @@ const SCRIPT = String.raw`<script>
   var PIC_NAME = /^[0-9a-f]{16}\.(?:png|jpg|webp)$/;
   // On crew's own web page this page runs in a frame of that page's: a decision goes to crew through it and is recorded at once.
   var WEB = !!document.querySelector('meta[name="crew-surface"][content="web"]');
+  // On crew's web page: how many wait in that page's own column above this one (QA's proposals on how to verify, the app's
+  // setup), as it says: counted here too, so this page never says nothing waits while one does there.
+  var others = 0;
   function W(web, other) { return WEB ? web : other; }
   function Wk(key, web, other, chip) {
     if (!(WEB && stillWorking[key])) return W(web, other);
@@ -1208,7 +1244,7 @@ const SCRIPT = String.raw`<script>
       box.append(rich(q.question));
       if (q.picture && q.picture.html) box.append(picture(q));
       var refs = q.mentions && q.mentions.length ? mentions(q) : null;
-      if (q.state !== 'open') { box.append(saidWithPics('你回答了：', q.answer || '')); if (refs) box.append(refs); panel.append(box); return; }
+      if (q.state !== 'open') { box.append(saidWithPics(q.by === 'brain' ? '大腦回答了：' : '你回答了：', q.answer || '')); if (refs) box.append(refs); panel.append(box); return; }
       if (sent[key]) { box.append(el('div', { class: 'act' }, el('p', { class: 'said', text: Wk(key, 'crew 記下了，已交給' + q.from + '；這一頁更新中…', '已送出，等 Claude Code 收下交給' + q.from + '；記好之後這一頁會更新。') }), again(key))); if (refs) box.append(refs); panel.append(box); return; }
       if (data.view) {
         if (q.options && q.options.length) {
@@ -1527,13 +1563,15 @@ const SCRIPT = String.raw`<script>
     if (a.screens.length) box.append(mockFold(a, '', 0, a.feature + '#glance'));
     return box;
   }
+  // Where QA checked it: in the app, or in a terminal for a project with no app.
+  function accIn(a) { return a.qa && a.qa.terminal ? '在終端機' : '在 app 裡'; }
   // Why the person looks at this one themselves, from QA's results on its criterion.
   function accWhy(a, it) {
     if (!a.qa.app && !a.qa.unseen) return 'QA 沒有在 app 裡操作';
     var cs = (a.cases || []).filter(function (c) { return c.criteria.indexOf(it.criterion) >= 0 && c.qa !== 'tick' && c.qa !== 'out'; });
     if (cs.some(function (c) { return c.qa === 'failed'; })) return 'QA 看到沒過，要你確認';
     var off = cs.filter(function (c) { return c.qa === 'blocked' || c.qa === 'none'; });
-    if (off.length) return 'QA 在 app 裡驗不到' + (off[0].note ? '：' + off[0].note.replace(/^(在 ?app ?裡)?(看不到|驗不到|沒辦法操作|無法操作)[：:]\s*/, '') : '');
+    if (off.length) return 'QA ' + accIn(a) + '驗不到' + (off[0].note ? '：' + off[0].note.replace(/^(在 ?(app ?裡|終端機))?(看不到|驗不到|做不到|沒辦法操作|無法操作)[：:]\s*/, '') : '');
     return cs.length ? 'QA 驗過了，要你自己判斷' : '';
   }
   // The walk the person asked for while crew's app came up, by feature: it goes once the app is up. A walk just sent is watched closely a while.
@@ -1664,6 +1702,16 @@ const SCRIPT = String.raw`<script>
     if (a.state === 'proving') return { node: el('div', { class: 'act' }, el('span', { class: 'said', text: 'crew 還在補證據：上面「沒有證據」的驗收條件，等自動測試跑過、每個 test case 都有結果，才交給你驗收。這段時間你不用做任何事。' })) };
     // Passed by crew itself: its evidence is above; the person can take it back to look at it themselves.
     if (a.state === 'auto') {
+      // One of its test cases set to the person's after crew passed it, kept as it had started going live: said so, never 「nothing for you」.
+      var late = (a.confirm || []).map(function (c) { return c.id; }).join('、');
+      if (late) {
+        var lateSaid = 'crew 自動通過這個功能之後，你才把 ' + late + ' 改成你驗收時確認。它那時已經開始上線，crew 沒有把它拉回給你。';
+        if (data.view) return { node: el('div', { class: 'act' }, el('span', { class: 'said', text: lateSaid + '要自己確認的話，在 Claude Code 右側面板總覽的「crew 自動通過」按［我要自己驗］。' })) };
+        var mineLate = el('button', { type: 'button', text: '我要自己驗', onclick: function () { send(key, 'crew 驗收：自己驗 ' + a.feature, a.code, box, said, 'mine'); } });
+        var lateRow = el('div', { class: 'acc-act' }, accConfirm(a, accTicksOf(accTicks, a)), el('p', { class: 'cap', text: lateSaid + '要自己確認的話按［我要自己驗］：它會回到「待你驗收」，照上面的步驟看過、勾選，再按「通過」或「要改」。' }), el('div', { class: 'row' }, mineLate, said));
+        if (idle(said)) disable(lateRow, true);
+        return { node: lateRow };
+      }
       if (data.view) return { node: el('div', { class: 'act' }, el('span', { class: 'said', text: 'crew 自動通過：沒有要你看的畫面，每個 test case 都有證據。要自己驗的話，在 Claude Code 右側面板總覽的「crew 自動通過」按［我要自己驗］。' })) };
       var mine = el('button', { type: 'button', text: '我要自己驗', onclick: function () { send(key, 'crew 驗收：自己驗 ' + a.feature, a.code, box, said, 'mine'); } });
       var row = el('div', { class: 'acc-act' }, el('p', { class: 'cap', text: 'crew 自動通過：這個功能沒有要你看的畫面，每個 test case 都有證據（上面每條驗收條件是誰驗的、下面每個 test case 的結果）。覺得不對就按［我要自己驗］，它會回到「待你驗收」給你看過再決定。' }), el('div', { class: 'row' }, mine, said));
@@ -1676,9 +1724,9 @@ const SCRIPT = String.raw`<script>
     ta.value = drafts[key] || '';
     // What the person confirms themselves: each ticked before 通過, sent with it; 通過 waits for every one.
     var confirm = a.confirm || [];
-    var ticks = accTicks[a.feature] || (accTicks[a.feature] = {});
+    var ticks = accTicksOf(accTicks, a);
     var pass = el('button', { type: 'button', class: 'primary', text: '通過', onclick: function () {
-      var left = confirm.filter(function (c) { return !ticks[c.id]; });
+      var left = accLeft(confirm, ticks);
       if (left.length) { said.textContent = '還有 ' + left.length + ' 項「你驗收時確認」沒有勾：' + left.map(function (c) { return c.id; }).join('、') + '。每一項都看過、沒問題就勾選；哪一項不行，就寫在下面按「要改」。'; return; }
       send(key, 'crew 驗收：通過 ' + a.feature + (confirm.length ? '\n確認：' + confirm.map(function (c) { return c.id; }).join('、') : ''), a.code, box, said, 'passed');
     } });
@@ -1928,6 +1976,8 @@ const SCRIPT = String.raw`<script>
   function accEnv(a) {
     var s = a.stage;
     if (!s) return null;
+    // Handed over as the project has no app: the reason says to accept it on this computer, not to open an app there.
+    var why = s.why && a.qa && a.qa.noApp ? s.why.split('開 app 驗收').join('驗收') : s.why;
     var key = 'stage:' + a.feature;
     var said = el('span', { class: 'cap' });
     var failed = s.state === 'conflict' || s.state === 'refused';
@@ -1938,7 +1988,7 @@ const SCRIPT = String.raw`<script>
       var up = s.state === 'pushed' || s.state === 'in';
       var to = s.remote + '/' + s.branch;
       box.append(el('h3', { text: up ? '在 staging 驗收' : '準備在 staging 驗收' }));
-      if (s.why) box.append(el('p', { text: s.why + '。' }));
+      if (why) box.append(el('p', { text: why + '。' }));
       var chips = el('div', { class: 'stats' }, el('span', { class: 'chip ' + (up ? 'ok' : s.paused ? 'todo' : 'wait'), text: s.state === 'pushed' ? '已推上 ' + to + (s.merge ? '（' + s.merge + '）' : '') : s.state === 'in' ? 'staging 上已經有這個版本' : s.paused ? '暫停中，還沒推上 ' + to : s.state === 'pushing' ? '推上 ' + to + ' 中' : '準備推上 ' + to }));
       if (s.deploy) {
         var d = DEPLOY[s.deploy.state] || ['', 'todo'];
@@ -1960,7 +2010,7 @@ const SCRIPT = String.raw`<script>
     }
     if (s.env === 'local') {
       box.append(el('h3', { text: '在這台電腦驗收' }));
-      if (s.why) box.append(el('p', { text: s.why + '。' }));
+      if (why) box.append(el('p', { text: why + '。' }));
       if (s.files && s.files.length) box.append(el('p', { class: 'cap', text: '衝突的檔案：' + s.files.join('、') }));
       if (s.cmds && s.cmds.length) box.append(el('p', { class: 'cap', text: '要自己處理的話，在終端機執行：' }));
       (s.cmds || []).forEach(function (c) {
@@ -1991,7 +2041,7 @@ const SCRIPT = String.raw`<script>
     // Not said yet: what crew found, to confirm once, or that there is none.
     var f = s.found;
     box.append(el('h3', { text: '在哪裡驗收' }));
-    if (s.why) box.append(el('p', { text: s.why + '。' }));
+    if (why) box.append(el('p', { text: why + '。' }));
     // What the button names is what crew keeps: the remote and the branch as shown here, whatever crew finds by the time it is pressed.
     var found = f && f.branch && f.remote ? f : null;
     box.append(el('p', { class: 'cap', text: (found ? 'crew 在 repo 找到：推到 ' + found.remote + '/' + found.branch + (found.deploy ? '，推上去會跑 CI' : '') + (found.url ? '，網址 ' + found.url : '') + '（從 ' + found.where.join('、') + '）' + (found.ci ? '；這台電腦還沒抓過遠端的這條分支' : '') : s.looking ? 'crew 正在 repo 裡找這個專案上 staging 的做法' : s.failed ? W('crew 在 repo 裡找 staging 的做法時出錯了：到 crew 網頁的「設定」按［找找看］再找一次', 'crew 在 repo 裡找 staging 的做法時出錯了：到面板的「設定」按［找找看］再找一次') : 'crew 在 repo 裡沒有找到 staging 的做法') + '。' }));
@@ -2035,6 +2085,9 @@ const SCRIPT = String.raw`<script>
     return s.state === 'failed' && !!s.canFix;
   }
   function shipLive(s) { return !!s && (s.state === 'deploying' || s.state === 'live' || s.state === 'failed' || s.state === 'unknown'); }
+  // What the bar above a feature's card says of one gone live (by crew's pull request or merged by the person): its work is on the mainline, not on crew's branch.
+  // One whose rollback merged is not: the rollback took its work off the mainline, so the bar says crew's branch as before.
+  function mainCap(s, run, none) { return shipLive(s) && !(s.back && s.back.state === 'merged') ? '這個功能的修改已經合進主幹' + (s.main ? ' ' + s.main : '') + '，在主幹上' + run + (none ? '' : ' ') + '就看得到。' : ''; }
   function shipCmds(box, cmds) {
     if (cmds && cmds.length) box.append(el('p', { class: 'cap', text: '在終端機執行：' }));
     (cmds || []).forEach(function (c) {
@@ -2249,11 +2302,16 @@ const SCRIPT = String.raw`<script>
     var open = a.open || {};
     var where = a.where || {};
     var opens = appOpens(a);
-    var box = el('div', { class: 'acc-bar', role: 'group', 'aria-label': '開 app' }, el('h3', { text: a.stage && a.stage.env === 'staging' ? '也可以在這台電腦開 app 看' : '開 app 看' }));
+    // Handed over as the project has no app: there is none to start, the person runs it themselves on that branch.
+    var none = !!(a.qa && a.qa.noApp);
+    var run = none ? '執行' : '啟動 app';
+    var box = el('div', { class: 'acc-bar', role: 'group', 'aria-label': '開 app' }, el('h3', { text: none ? (a.stage && a.stage.env === 'staging' ? '也可以在這台電腦自己執行看看' : '自己執行看看') : a.stage && a.stage.env === 'staging' ? '也可以在這台電腦開 app 看' : '開 app 看' }));
     // The branch it is on: its own, with only its work; or the PRD's, with the others', and why.
     var br = a.branch;
     var mine = !!(br && br.own);
-    box.append(el('p', { class: 'cap', text: (mine ? '這個功能在 crew 的分支 ' + br.name + '，只有這個功能（和它用到的共用基礎）的修改，還沒合回你平常用的分支' : '這個功能在 crew 的分支上，還沒合回你平常用的分支') + (opens ? '：不用自己開，crew 在 QA 的工作目錄幫你開。' : mine ? '：要切到這個分支啟動 app 才看得到（方法在下面）。' : open.worktree ? '：要從 crew 的工作目錄啟動 app 才看得到（方法在下面）。' : '。') }));
+    // Gone live (by its pull request, or merged into the mainline by the person): it is on the mainline, not only on crew's branch.
+    var onMain = mainCap(a.ship, run, none);
+    box.append(el('p', { class: 'cap', text: onMain || ((mine ? '這個功能在 crew 的分支 ' + br.name + '，只有這個功能（和它用到的共用基礎）的修改，還沒合回你平常用的分支' : '這個功能在 crew 的分支上，還沒合回你平常用的分支') + (opens ? '：不用自己開，crew 在 QA 的工作目錄幫你開。' : mine ? '：要切到這個分支' + run + (none ? '' : ' ') + '才看得到（方法在下面）。' : open.worktree ? '：要從 crew 的工作目錄' + run + (none ? '' : ' ') + '才看得到（方法在下面）。' : '。')) }));
     if (br && !br.own) box.append(el('p', { class: 'cap', text: '這個功能和其他功能一起在 ' + br.name + '，驗收看到的也是一起的版本：' + (br.why || '') }));
     if (br && br.clash) box.append(el('p', { class: 'cap', text: '共用基礎沒有帶進這個功能的分支：' + br.clash }));
     var app = accApp(a);
@@ -2262,14 +2320,17 @@ const SCRIPT = String.raw`<script>
     if (mine) {
       var name = el('code', { text: br.name });
       var took = el('span', { class: 'cap' });
-      body.append(el('div', { class: 'wrow' }, el('span', { class: 'wl', text: '哪個版本' }), el('div', { class: 'wv' }, el('p', {}, '分支 ', name), el('p', { class: 'cap', text: '自己開的話：在你的 repo 執行 git worktree add <新資料夾> ' + br.name + '，到那個資料夾啟動 app。crew 的工作目錄不在這個分支上，在那裡啟動看不到這個功能最新的版本。' }), el('div', { class: 'row' }, el('button', { type: 'button', text: '複製分支名稱', onclick: function () { copyText(br.name, name, took); } }), took))));
+      body.append(el('div', { class: 'wrow' }, el('span', { class: 'wl', text: '哪個版本' }), el('div', { class: 'wv' }, el('p', {}, '分支 ', name), el('p', { class: 'cap', text: '自己開的話：在你的 repo 執行 git worktree add <新資料夾> ' + br.name + '，到那個資料夾' + run + '。crew 的工作目錄不在這個分支上，在那裡' + (none ? '執行' : '啟動') + '看不到這個功能最新的版本。' }), el('div', { class: 'row' }, el('button', { type: 'button', text: '複製分支名稱', onclick: function () { copyText(br.name, name, took); } }), took))));
     } else if (open.worktree) {
       var dir = el('code', { text: open.worktree });
       var copied = el('span', { class: 'cap' });
       body.append(el('div', { class: 'wrow' }, el('span', { class: 'wl', text: '哪個版本' }), el('div', { class: 'wv' }, el('p', {}, dir), el('div', { class: 'row' }, el('button', { type: 'button', text: '複製路徑', onclick: function () { copyText(open.worktreeAt || open.worktree, dir, copied); } }), copied))));
     }
     var pg = el('div', { class: 'wv' });
-    if (where.page || where.menu) {
+    // Handed over as the project has no app, and QA wrote no page: there is none to open, and nothing to set up for it.
+    var noPage = !!(a.qa && a.qa.noApp) && !where.page && !where.menu && !where.none;
+    if (noPage) pg.append(el('p', { class: 'cap', text: '這個專案沒有 app（你回答的），所以沒有哪一頁可以開。' }));
+    else if (where.page || where.menu) {
       var line = el('p', {});
       if (where.page) line.append(el('code', { text: where.page }));
       if (where.page && where.menu) line.append('：');
@@ -2277,11 +2338,11 @@ const SCRIPT = String.raw`<script>
       pg.append(line);
     } else if (where.none) pg.append(el('p', { text: where.none }));
     else pg.append(el('p', { class: 'cap', text: 'QA 這一輪沒有寫這個功能在哪一頁：' + (a.items.some(function (it) { return !!it.how; }) ? '照每一件的「怎麼看」找。' : '照每一件 QA 寫的找。') }));
-    var href = pageHref(open.url, where.page);
+    var href = noPage ? null : pageHref(open.url, where.page);
     if (href) {
       pg.append(accLinks(a, href));
       if (/^https?:\/\/(localhost|[a-z0-9-]+\.localhost|127\.0\.0\.1|\[::1\])(:\d+)?\//i.test(href) && !here()) pg.append(el('span', { class: 'cap', text: '這個連結只在跑 app 的那台電腦上打得開。' }));
-    } else if (!where.none) pg.append(el('p', { class: 'cap', text: 'crew 還不知道這個 app 的網址，所以這裡沒有連結。' + W('在 crew 網頁的「設定」填好 app 的網址和啟動指令，這裡就會變成連結；這一輪沒有截圖，app 設定好後 QA 會實際操作並補圖。', '在面板的「設定」填好 app 的網址和啟動指令，這裡就會變成連結；這一輪沒有截圖，app 設定好後 QA 會實際操作並補圖。') }));
+    } else if (!where.none && !noPage) pg.append(el('p', { class: 'cap', text: 'crew 還不知道這個 app 的網址，所以這裡沒有連結。' + W('在 crew 網頁的「設定」填好 app 的網址和啟動指令，這裡就會變成連結；這一輪沒有截圖，app 設定好後 QA 會實際操作並補圖。', '在面板的「設定」填好 app 的網址和啟動指令，這裡就會變成連結；這一輪沒有截圖，app 設定好後 QA 會實際操作並補圖。') }));
     body.append(el('div', { class: 'wrow' }, el('span', { class: 'wl', text: '哪一頁' }), pg));
     var lines = [];
     if (open.start) lines.push('啟動指令：' + open.start);
@@ -2322,9 +2383,34 @@ const SCRIPT = String.raw`<script>
   }
   // How QA looked this round, in one line.
   function accQaLine(a) {
+    if (a.qa.terminal) return 'QA 在 crew 分支版本的工作目錄，用終端機照 test case 執行指令驗證過' + (a.open && a.open.qaSha ? '（commit ' + a.open.qaSha + '）' : '') + '。每個 test case 執行的指令和輸出是 crew 自己記下的，不是 QA 寫的：按「看指令和輸出」展開。';
     if (a.qa.app) return 'QA 用 crew 分支的版本把 app 開起來，用瀏覽器實際操作過（桌機 1440、手機 390）' + (a.qa.errors ? '，瀏覽器有 ' + a.qa.errors + ' 個錯誤訊息' : '') + '。';
     if (a.qa.unseen) return 'QA 把 app 開起來操作過（桌機 1440、手機 390），但這個功能的 test case 在 app 畫面上都看不到或沒辦法操作：每一個的原因寫在下面，證據要看自動測試的結果；QA 附的畫面還是可以看。';
-    return '這一輪沒有截圖（' + (a.qa.why || '那時還沒有設定 app 的啟動指令和網址') + '）' + (a.items.length ? '：上面是 QA 看過驗收條件和程式後，要你看的地方和怎麼看。' : '。') + (a.qa.unset ? W('在 crew 網頁的「設定」設定好怎麼開 app，QA 會實際操作、補上截圖。', '在面板的「設定」設定好怎麼開 app，QA 會實際操作、補上截圖。') : 'app 已經設定好：QA 會再實際操作一次，補上截圖。');
+    return '這一輪沒有截圖（' + (a.qa.why || '那時還沒有設定 app 的啟動指令和網址') + '）' + (a.items.length ? '：上面是 QA 看過驗收條件和程式後，要你看的地方和怎麼看。' : '。') + (a.qa.noApp ? W('之後有 app 了，到 crew 網頁的「設定」填啟動指令和網址，QA 會補上實際操作和截圖。', '之後有 app 了，到面板的「設定」填啟動指令和網址，QA 會補上實際操作和截圖。') : a.qa.unset ? W('在 crew 網頁的「設定」設定好怎麼開 app，QA 會實際操作、補上截圖。', '在面板的「設定」設定好怎麼開 app，QA 會實際操作、補上截圖。') : 'app 已經設定好：QA 會再實際操作一次，補上截圖。');
+  }
+  // QA in a terminal: the commands crew recorded for a test case, folded, each drawn as text (never as HTML) once opened.
+  function accRuns(a, c) {
+    var rk = a.feature + '|run|' + c.id;
+    var runs = c.runs || [];
+    var file = a.runsFile || '.crew/designs 底下這份 PRD 的 checks 資料夾';
+    var rd = el('details', { class: 'cruns' }, el('summary', { text: '看指令和輸出（' + (runs.length + (c.runsOff || 0)) + ' 個）' }));
+    var fill = function () {
+      if (rd.querySelector('.runhead, .runcap')) return;
+      runs.forEach(function (r) {
+        var code = typeof r.code === 'number' ? String(r.code) : '不明';
+        rd.append(el('p', { class: 'runhead' }, el('code', { text: '$ ' + (r.hidden ? '（crew 沒有留下）' : r.cmd) }), el('span', { class: 'cap', text: '　結束代碼 ' + code + (r.why ? '（' + r.why + '）' : '') })));
+        if (r.hidden) rd.append(el('p', { class: 'cap runcap', text: '（這個指令或它的輸出含測試帳號的值，crew 沒有留下）' }));
+        else if (r.cut) rd.append(el('p', { class: 'cap runcap', text: '輸出沒有放上網頁（網頁上的指令輸出已經太多），完整的在 ' + file }));
+        else {
+          if (r.more) rd.append(el('p', { class: 'cap runcap', text: '前面省略 ' + r.more + ' 個字，完整的在 ' + file }));
+          rd.append(el('pre', { class: 'runout', text: r.out ? r.out : '（沒有輸出）' }));
+        }
+      });
+      if (c.runsOff) rd.append(el('p', { class: 'cap runcap', text: '這一頁放不下這個 test case 的 ' + c.runsOff + ' 個指令（網頁上的指令輸出已經太多），完整的在 ' + file }));
+    };
+    if (accResOpen[rk]) { rd.open = true; fill(); }
+    rd.addEventListener('toggle', function () { accResOpen[rk] = rd.open; if (rd.open) fill(); });
+    return rd;
   }
   var TESTW = { passed: ['自動測試通過', 'ok'], failed: ['自動測試沒過', 'bad'], none: ['自動測試還沒有結果', 'todo'] };
   // QA's results, each test case with its screenshot, QA's note and the test commands' result: what failed first, then what QA could not check in the app, then what passed.
@@ -2336,9 +2422,9 @@ const SCRIPT = String.raw`<script>
     var of = function (q) { return cs.filter(function (c) { return c.qa === q; }); };
     var bad = of('failed'), off = of('blocked'), none = of('none'), ok = of('passed'), outs = of('out'), tick = of('tick');
     if (bad.length) groups.push({ k: 'failed', t: 'QA 看到沒過 ' + bad.length + ' 個', c: 'bad', list: bad });
-    if (off.length) groups.push({ k: 'blocked', t: 'QA 在 app 裡驗不到 ' + off.length + ' 個 · 改看自動測試', c: 'wait', list: off });
+    if (off.length) groups.push({ k: 'blocked', t: 'QA ' + accIn(a) + '驗不到 ' + off.length + ' 個 · 改看自動測試', c: 'wait', list: off });
     if (none.length) groups.push({ k: 'none', t: a.qa.app || a.qa.unseen ? 'QA 這一輪沒有回報 ' + none.length + ' 個' : 'QA 沒有在 app 裡操作 ' + none.length + ' 個 · 看自動測試', c: 'todo', list: none });
-    if (ok.length) groups.push({ k: 'passed', t: 'QA 在 app 裡驗過 ' + ok.length + ' 個', c: 'ok', list: ok });
+    if (ok.length) groups.push({ k: 'passed', t: 'QA ' + accIn(a) + '驗過 ' + ok.length + ' 個', c: 'ok', list: ok });
     if (outs.length) groups.push({ k: 'out', t: '這一輪沒有給 QA 的 ' + outs.length + ' 個（它的驗收條件還沒有任務）', c: 'todo', list: outs });
     if (tick.length) box.append(el('p', { class: 'cap', text: '另外 ' + tick.length + ' 個 test case（' + tick.map(function (c) { return c.id; }).join('、') + '）要你驗收時自己確認：QA 和自動測試都不驗，在下面「你驗收時確認」照步驟看過再打勾。' }));
     groups.forEach(function (g) {
@@ -2363,6 +2449,7 @@ const SCRIPT = String.raw`<script>
           sd.addEventListener('toggle', function () { accResOpen[sk] = sd.open; if (sd.open) put(); });
           li.append(sd);
         }
+        if ((c.runs && c.runs.length) || c.runsOff) li.append(accRuns(a, c));
         ul.append(li);
       });
       d.append(ul);
@@ -2407,10 +2494,10 @@ const SCRIPT = String.raw`<script>
     if (turn && a.items.length) stats.append(el('span', { class: 'chip wait', text: '要你驗 ' + a.items.length + ' 件' }));
     if (turn && ticks) stats.append(el('span', { class: 'chip wait', text: '要你打勾確認 ' + ticks + ' 項' }));
     if (turn && !a.items.length && !ticks) stats.append(el('span', { class: 'chip ' + (clean ? 'ok' : 'todo'), text: clean ? '不用你特別驗' : 'QA 沒有列出要你看的地方' }));
-    if (a.state === 'auto') stats.append(el('span', { class: 'chip ok', text: 'crew 自動通過：沒有要你看的，證據齊了' }));
+    if (a.state === 'auto') stats.append(ticks ? el('span', { class: 'chip todo', text: 'crew 自動通過之後，' + (a.confirm || []).map(function (c) { return c.id; }).join('、') + ' 才改成要你確認' }) : el('span', { class: 'chip ok', text: 'crew 自動通過：沒有要你看的，證據齊了' }));
     if (a.state === 'proving') stats.append(el('span', { class: 'chip draw', text: 'crew 還在補證據，還不用你看' }));
-    if (a.qa.app && cs.length) stats.append(el('span', { class: 'chip ok', text: 'QA 在 app 裡驗過 ' + count('passed') + '/' + cs.length }));
-    if (count('blocked')) stats.append(el('span', { class: 'chip todo', text: 'QA 在 app 裡驗不到 ' + count('blocked') + ' 個 · 證據看自動測試' }));
+    if (a.qa.app && cs.length) stats.append(el('span', { class: 'chip ok', text: 'QA ' + accIn(a) + '驗過 ' + count('passed') + '/' + cs.length }));
+    if (count('blocked')) stats.append(el('span', { class: 'chip todo', text: 'QA ' + accIn(a) + '驗不到 ' + count('blocked') + ' 個 · 證據看自動測試' }));
     if (count('failed')) stats.append(el('span', { class: 'chip bad', text: 'QA 看到沒過 ' + count('failed') + ' 個' }));
     if (stats.childNodes.length) box.append(stats);
     if (a.said || a.note || a.pm || (a.changed && a.changed.length)) {
@@ -2433,13 +2520,13 @@ const SCRIPT = String.raw`<script>
     if (a.items.length || turn) {
       box.append(el('h3', { text: turn && !a.items.length ? '要你驗的：沒有' : (turn ? '要你驗的 ' : a.state === 'fixing' ? '上一輪要你看的 ' : a.state === 'proving' ? '證據補齊後要你驗的 ' : a.state === 'passed' ? '你看過的 ' : 'QA 看過的 ') + a.items.length + ' 件' }));
       if (a.items.length) {
-        box.append(el('p', { class: 'cap', text: a.qa.app || a.qa.unseen ? 'QA 在 app 裡看過、要你自己判斷的。每一件的截圖只框它自己說的位置。' : 'QA 沒有在 app 裡操作：下面是 QA 看過驗收條件和程式後，要你看的地方。' }));
+        box.append(el('p', { class: 'cap', text: a.qa.terminal ? 'QA 在終端機驗過、要你自己判斷的。' : a.qa.app || a.qa.unseen ? 'QA 在 app 裡看過、要你自己判斷的。每一件的截圖只框它自己說的位置。' : 'QA 沒有在 app 裡操作：下面是 QA 看過驗收條件和程式後，要你看的地方。' }));
         box.append(accItems(a, acts.ta));
       } else {
         var left = count('blocked') + count('none');
-        box.append(el('p', { class: 'cap', text: clean ? 'QA 在 app 裡把每個 test case 都驗過了，沒有要你特別驗的地方' + (ticks ? '；下面「你驗收時確認」的 ' + ticks + ' 項要你自己打勾' : '') + ((a.cases || []).some(function (c) { return c.shot; }) ? '。功能長什麼樣子，看下面的截圖。' : a.screens.length ? '。功能長什麼樣子，看下面的設計稿。' : '。')
+        box.append(el('p', { class: 'cap', text: clean ? 'QA ' + accIn(a) + '把每個 test case 都驗過了，沒有要你特別驗的地方' + (ticks ? '；下面「你驗收時確認」的 ' + ticks + ' 項要你自己打勾' : '') + ((a.cases || []).some(function (c) { return c.shot; }) ? '。功能長什麼樣子，看下面的截圖。' : a.screens.length ? '。功能長什麼樣子，看下面的設計稿。' : '。')
           : !a.qa.app && !a.qa.unseen ? 'QA 這一輪沒有在 app 裡操作，也沒有列出要你看的地方：原因寫在下面「QA 驗的結果」。'
-          : 'QA 沒有列出要你看的地方' + (left ? '，有 ' + left + ' 個 test case QA 在 app 裡驗不到：原因和自動測試的結果在下面「QA 驗的結果」' : '') + '。' }));
+          : 'QA 沒有列出要你看的地方' + (left ? '，有 ' + left + ' 個 test case QA ' + accIn(a) + '驗不到：原因和自動測試的結果在下面「QA 驗的結果」' : '') + '。' }));
         var glance = accGlance(a);
         if (glance) box.append(glance);
       }
@@ -2943,6 +3030,7 @@ const SCRIPT = String.raw`<script>
     var m = pending().length;
     var parts = [];
     if (total) parts.push('等你決定 ' + total + ' 件');
+    if (WEB && others) parts.push(total ? '上面還有 ' + others + ' 件' : '上面有 ' + others + ' 件等你決定');
     // On crew's web page: sent and still worked on, sent and no result for two minutes, or recorded and on its way to this page.
     var noResult = pending().filter(function (k) { return stillWorking[k] && late(k); }).length;
     var working = pending().filter(function (k) { return stillWorking[k] && !late(k); }).length;
@@ -3118,6 +3206,7 @@ const SCRIPT = String.raw`<script>
       } else if (m.crew === 'late' && typeof m.id === 'string' && typeof m.ok === 'boolean') crewLate(m.id, m.ok, typeof m.text === 'string' ? m.text : '');
       else if (m.crew === 'refresh') reload();
       else if (m.crew === 'show') crewShow(m);
+      else if (m.crew === 'others' && typeof m.n === 'number' && isFinite(m.n)) { others = Math.max(0, Math.min(999, Math.floor(m.n))); if (data) tally(); }
     });
     tell({ crew: 'ready' });
     // As tall as what it shows: crew's page sizes the frame to it, so the two scroll as one page. What is above the

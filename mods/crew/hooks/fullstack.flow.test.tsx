@@ -532,7 +532,8 @@ describe('the full-stack', () => {
     await designed($)
     await write($, 'a-techlead-4', PLAN.map(t => ({ ...t, size: 'XL' })))
     await done($, 'a-techlead-4')
-    expect(w.spawned.at(-1)).toMatchObject({ subagentType: 'crew:fullstack', model: 'opus' })
+    // An XL task on Claude starts on Fable, the routing table's hard step (no Cursor on this machine).
+    expect(w.spawned.at(-1)).toMatchObject({ subagentType: 'crew:fullstack', model: 'fable' })
     // The tech lead says which files each task changes: the two are built side by side.
     await write($, 'a-techlead-4', [{ op: 'set_task', id: 'TASK-001', touches: ['src/plan'] }, { op: 'set_task', id: 'TASK-002', touches: ['src/cancel'] }])
     await done($, 'a-techlead-4')
@@ -545,7 +546,7 @@ describe('the full-stack', () => {
     await done($, 'a-fullstack-5', '還是不行')
     const builders = w.spawned.filter(s => s.subagentType === 'crew:fullstack').length
     await $.command.run(command('answer Q-03 先跳過金流，用假資料'))
-    // The answer wakes the same Opus agent: another model would have started the task afresh.
+    // The answer wakes the same Fable agent: another model would have started the task afresh.
     expect(w.sent.at(-1)?.to).toBe('a-fullstack-5')
     expect(w.sent.at(-1)?.text).toMatch(/先跳過金流，用假資料/)
     expect(w.spawned.filter(s => s.subagentType === 'crew:fullstack')).toHaveLength(builders)

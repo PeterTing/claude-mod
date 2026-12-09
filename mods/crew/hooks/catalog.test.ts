@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { CODEX_LIST_MS, codexListDue, codexListed, codexUpdateOf, codexUpdateSaid, newerVersion } from './catalog'
+import { claudeCatalog, CODEX_LIST_MS, codexListDue, codexListed, codexUpdateOf, codexUpdateSaid, newerVersion } from './catalog'
 import { codexModels, codexUpdateFor, useCatalog } from './router'
 
 /** The parts of reading Codex's list and its update check that touch nothing: what crew takes from Codex's output, and when it reads again. */
@@ -125,5 +125,59 @@ describe('the newer Codex in the catalog', () => {
       expect(codexUpdateFor('0.162.1')).toBeUndefined()
     }
     useCatalog()
+  })
+})
+
+/**
+ * A host as claudeCatalog sees it, written by hand: its env answers as the
+ * host's does (a promise), and every `claude -p` it runs is noted and fails,
+ * or throws for a path that is not there.
+ */
+const catalogHost = (env: Record<string, string | undefined>, missing: readonly string[] = []) => {
+  const store = new Map<string, unknown>()
+  const runs: string[][] = []
+  const $ = {
+    session: { version: async () => ({ version: '9.9.9' }) },
+    clock: { now: async () => 1_000_000 },
+    store: { get: async (k: string) => store.get(k), set: async (k: string, v: unknown) => void store.set(k, v) },
+    env: { get: async (name: string) => env[name] },
+    process: {
+      run: async (argv: string[]) => {
+        runs.push([...argv])
+        if (missing.includes(argv[0] ?? '')) throw new Error(`spawn ${argv[0]} ENOENT`)
+        return { exitCode: 1, stdout: '', stderr: 'no' }
+      },
+    },
+    ui: { log: () => undefined },
+  }
+  return { $, runs, store }
+}
+
+describe('claudeCatalog: the claude it runs', () => {
+  test('this Claude Code’s own first, then claude on PATH, then the installer’s, for each alias; never a promise read as a path', async () => {
+    const h = catalogHost({ HOME: '/h', CLAUDE_CODE_EXECPATH: '/opt/claude/bin/claude' })
+    await claudeCatalog(h.$, () => ({}))
+    const bins = ['/opt/claude/bin/claude', 'claude', '/h/.local/bin/claude']
+    expect(h.runs.map(r => r[0])).toEqual([...bins, ...bins, ...bins, ...bins])
+    expect(h.runs.some(r => r.some(a => a.includes('[object')))).toBe(false)
+    expect(h.runs.map(r => r[r.indexOf('--model') + 1])).toEqual(['fable', 'fable', 'fable', 'opus', 'opus', 'opus', 'sonnet', 'sonnet', 'sonnet', 'haiku', 'haiku', 'haiku'])
+    // None read: the version waits before crew asks again.
+    expect((h.store.get('models') as { unread?: unknown }).unread).toEqual({ version: '9.9.9', at: 1_000_000 })
+  })
+
+  test('a path to this Claude Code that is not there, or cannot run, falls to the next one', async () => {
+    const h = catalogHost({ HOME: '/h', CLAUDE_CODE_EXECPATH: '/gone/claude' }, ['/gone/claude'])
+    await claudeCatalog(h.$, () => ({}))
+    expect(h.runs.slice(0, 3).map(r => r[0])).toEqual(['/gone/claude', 'claude', '/h/.local/bin/claude'])
+    expect(h.runs).toHaveLength(12)
+  })
+
+  test('only claude on PATH and full paths: nothing relative to the folder it runs in', async () => {
+    const h = catalogHost({ HOME: 'relative-home', CLAUDE_CODE_EXECPATH: 'node_modules/.bin/claude' })
+    await claudeCatalog(h.$, () => ({}))
+    expect([...new Set(h.runs.map(r => r[0]))]).toEqual(['claude'])
+    const bare = catalogHost({})
+    await claudeCatalog(bare.$, () => ({}))
+    expect([...new Set(bare.runs.map(r => r[0]))]).toEqual(['claude'])
   })
 })

@@ -23,6 +23,7 @@ import type { BranchCard } from './feature'
 import { BASE, featureOf } from './feature'
 import { SUBJECT } from './git'
 import { acceptsOf, acceptStand, normalizeFlow } from './flow'
+import { mayAct } from './helmflag'
 import { emptyLive } from './live'
 import { prodFirst } from './ship'
 import { redact } from './memory'
@@ -1310,6 +1311,25 @@ export const watchable = (rec: Staged, now: number): boolean => {
 
 export const GH_ENV = { GH_PROMPT_DISABLED: '1', NO_COLOR: '1', GH_NO_UPDATE_NOTIFIER: '1', GH_SPINNER_DISABLED: '1' }
 
+/** gh stopped past its time, in the person's words: the network or GitHub, never this machine lacking gh. */
+export const GH_SLOW = 'gh（GitHub CLI）超過時間沒有回應（網路或 GitHub）'
+
+/** A gh run that did not end on its own, as the rest of crew reads a run of gh: its exit code, what it printed, and what stopped it. */
+export type GhFailed = { exitCode: number; stdout: string; stderr: string; missing?: true; slow?: true }
+
+/**
+ * Why a run of gh did not run to an end, by what Claude Code said: gh not on
+ * this machine (it could not start), stopped past its time (the network or
+ * GitHub: a merge may have gone through all the same), or another error, kept
+ * as said. Only the first is "no gh": the person is told to install it then.
+ */
+export function ghFailed(err: unknown): GhFailed {
+  const said = String(err)
+  if (/ENOENT|not found/i.test(said)) return { exitCode: -1, stdout: '', stderr: '', missing: true }
+  if (/timed? ?out|killed/i.test(said)) return { exitCode: -1, stdout: '', stderr: GH_SLOW, slow: true }
+  return { exitCode: -1, stdout: '', stderr: said }
+}
+
 const watchKey = (path: string, feature: string): string => `${files.root}|${path}|${feature}`
 
 /** Looks at a feature's deploy now and, while it is under way, again every half minute. */
@@ -1321,6 +1341,7 @@ function watchSoon($: any, path: string, feature: string): void {
 }
 
 async function watchDeploy($: any, path: string, feature: string, key: string): Promise<void> {
+  if (!(await mayAct($))) return
   const rec = (await loadStaged($, path))[feature]
   if (rec?.state !== 'pushed' || rec.merge === undefined) return
   const now: number = await $.clock.now()
@@ -1374,11 +1395,13 @@ export async function deployNow($: any, remote: string, merge: string, ageMs: nu
   const url = await git($, ['config', '--get', `remote.${remote}.url`])
   const repo = url.exitCode === 0 ? githubRepoOf(url.stdout.trim()) : undefined
   if (repo === undefined) return { state: 'unknown', why: '遠端不在 GitHub：crew 看不到部署的狀態，請到你們的部署工具看' }
-  const r = await $.process.run(['gh', 'run', 'list', '-R', repo, '--commit', merge, '--json', 'status,conclusion,url,workflowName', '--limit', '20'], { ...atRoot(), timeoutMs: 30_000, env: GH_ENV }).then(
+  const r: GhFailed & { isStdoutTruncated?: boolean } = await $.process.run(['gh', 'run', 'list', '-R', repo, '--commit', merge, '--json', 'status,conclusion,url,workflowName', '--limit', '20'], { ...atRoot(), timeoutMs: 30_000, env: GH_ENV }).then(
     (x: { exitCode: number; stdout: string; stderr: string; isStdoutTruncated?: boolean }) => x,
-    () => undefined,
+    (err: unknown) => ghFailed(err),
   )
-  if (r === undefined || r.exitCode === 127) return { state: 'unknown', why: '這台電腦沒有 gh（GitHub CLI）：crew 看不到部署的狀態' }
+  if (r.missing === true || r.exitCode === 127) return { state: 'unknown', why: '這台電腦沒有 gh（GitHub CLI）：crew 看不到部署的狀態' }
+  // Looked at again while crew still watches it (watchable): the network or GitHub may answer then.
+  if (r.slow === true) return { state: 'unknown', why: `${GH_SLOW}：crew 這次看不到部署的狀態，等一下會再看` }
   if (r.exitCode !== 0) return { state: 'unknown', why: /auth|log ?in|token/i.test(r.stderr) ? 'gh（GitHub CLI）還沒登入：在終端機跑 gh auth login，crew 才看得到部署的狀態' : `gh 查不到部署的狀態：${cut(squeeze(redact(r.stderr)), 160) || '原因不明'}` }
   if (r.isStdoutTruncated === true) return { state: 'unknown', why: 'gh 回的內容太長，crew 沒有讀' }
   return runsState(r.stdout, ageMs)

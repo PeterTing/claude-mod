@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
-import { agentOf, command, done, paneText, paneUi, PLAN, ROOT, SPLIT, start, textOf, world, write } from './world'
+import { agentOf, build, checked, command, done, paneText, paneUi, PLAN, ROOT, SPLIT, start, textOf, world, write } from './world'
 
 /** The UI/UX designer designs each feature; the person, and only the person, approves or sends a design back. */
 
@@ -28,7 +28,7 @@ describe('designs', () => {
     const w = world($, on)
     await start($)
     await tested($)
-    expect(w.spawned.at(-1)).toMatchObject({ subagentType: 'crew:uiux', model: 'sonnet' })
+    expect(w.spawned.at(-1)).toMatchObject({ subagentType: 'crew:uiux', model: 'fable' })
     expect(w.spawned.at(-1)?.prompt).toMatch(/2 個功能[\s\S]*PRD-001 方案選擇[\s\S]*PRD-002 取消訂閱/)
     expect(String((await write($, 'a-uiux-3', DESIGNS)).result)).toMatch(/已寫入：SCR-001、SCR-002/)
     await done($, 'a-uiux-3')
@@ -200,6 +200,41 @@ describe('designs', () => {
     expect(w.toasts.some(t => /設計稿 SCR-003 等你核准/.test(t))).toBe(true)
     await $.command.run(command('approve SCR-003'))
     expect(w.spawned.at(-1)).toMatchObject({ subagentType: 'crew:techlead' })
+  })
+
+  test('sent back while the person accepts features go to the designer at once, and the one drawn again waits for the person', async ($, on) => {
+    const w = world($, on)
+    await start($)
+    await tested($)
+    // PRD-001 has two screens (SCR-001, SCR-002), PRD-002 none (SCR-003): sending one of the two back leaves the feature a design.
+    await write($, 'a-uiux-3', [DESIGNS[0], { op: 'add_design', feature: 'PRD-001', title: '方案比較表', kind: 'screen', body: '表格比較三個方案。', html: '<p>table</p>' }, DESIGNS[1]])
+    await done($, 'a-uiux-3')
+    await $.command.run(command('approve SCR-001 SCR-002 SCR-003'))
+    await write($, 'a-techlead-4', PLAN)
+    await done($, 'a-techlead-4')
+    await build($)
+    await checked($)
+    expect((await $.command.run(command('status'))).text).toMatch(/accepting/)
+    // What a role hears: a message to its run, or the prompt of a new one.
+    const heard = (from: { sent: number; spawned: number }, role: string): string[] => [...w.sent.slice(from.sent).filter(m => m.to.startsWith(`a-${role}-`)).map(m => m.text), ...w.spawned.slice(from.spawned).filter(x => x.subagentType === `crew:${role}`).map(x => x.prompt)]
+    const mark = () => ({ sent: w.sent.length, spawned: w.spawned.length })
+    const before = mark()
+    expect((await $.command.run(command('reject SCR-002 比較表要列出年繳'))).text).toBe('已退回 SCR-002。')
+    // The designer is asked at once, with the reason, and the features stay with the person.
+    const asked = heard(before, 'uiux').filter(t => /你的 SCR-002 被使用者退回，原因：比較表要列出年繳/.test(t))
+    expect(asked).toHaveLength(1)
+    expect((await $.command.run(command('status'))).text).toMatch(/accepting/)
+    // The one drawn again is asked about as soon as the designer is done: the person can approve it or send it back.
+    const uiux = agentOf('uiux')
+    await write($, uiux, [{ op: 'add_design', feature: 'PRD-001', title: '方案比較表（含年繳）', kind: 'screen', body: '表格比較三個方案，含年繳。', html: '<p>table v2</p>' }])
+    await done($, uiux)
+    type Kept = { questions: { item?: string; status: string }[] }
+    expect((w.store.get(`state:${ROOT}`) as Kept).questions.filter(q => q.status === 'open').map(q => q.item)).toContain('SCR-004')
+    expect(w.toasts.some(t => /設計稿 SCR-004 等你核准/.test(t))).toBe(true)
+    // Approved: the tech lead checks the feature's tasks against it.
+    const then = mark()
+    await $.command.run(command('approve SCR-004'))
+    expect(heard(then, 'techlead').some(t => /使用者核准了這些功能的新設計稿：PRD-001 方案選擇/.test(t))).toBe(true)
   })
 
   test('keep waiting while the board is another checkout\'s, and find the questions where they were on the way back', async ($, on) => {
@@ -558,6 +593,32 @@ describe('designs', () => {
     const html = '<button id="b">比較</button><p>密碼：********</p><script>let compareSeq = 0; b.onclick = () => { const seq=++compareSeq; }</script>'
     expect(String((await write($, 'a-uiux-3', [screen(html), DESIGNS[1]])).result)).toMatch(/已寫入：SCR-001、SCR-002/)
     expect((JSON.parse(w.disk.get(`${ROOT}/.crew/designs/docs-PRD/SCR-001.json`) ?? '{}') as { html?: string }).html).toBe(html)
+  })
+
+  test('write a login screen’s mockup as it stands: its show-password toggle, routes and colours are code, not secrets', async ($, on) => {
+    const w = world($, on)
+    await start($)
+    await tested($)
+    const html = [
+      '<form id="login"><label for="email">帳號</label><input id="email" type="email"><label for="pw-field">密碼</label><input id="pw-field" type="password">',
+      '<button type="button" id="eye">顯示</button><a href="/auth/forgot-password">忘記密碼</a><p id="hint"></p></form>',
+      '<script>',
+      'let showPassword = false',
+      'const routes = { forgotPassword: "/auth/forgot-password", resetPassword: "/auth/reset-password/:token" }',
+      'const colors = { "errorToken": "#d92d20", "focusToken": "var(--focus-ring)" }',
+      'const words = { "weakPassword": "密碼至少 8 個字元", "wrongPassword": "Wrong e-mail or password, 2 tries left" }',
+      'eye.onclick = () => { showPassword = !showPassword; document.getElementById("pw-field").type = showPassword ? "text" : "password" }',
+      'async function signIn() { const res = await send(routes); const accessToken = res.data.access_token; hint.textContent = accessToken ? "" : words.wrongPassword }',
+      '</script>',
+    ].join('\n')
+    const said = String((await write($, 'a-uiux-3', [{ op: 'add_design', feature: 'PRD-001', title: '方案選擇頁', kind: 'screen', body: '版面：帳號、密碼、顯示密碼的切換。', html }, DESIGNS[1]])).result)
+    expect(said).toMatch(/已寫入：SCR-001、SCR-002/)
+    expect((JSON.parse(w.disk.get(`${ROOT}/.crew/designs/docs-PRD/SCR-001.json`) ?? '{}') as { html?: string }).html).toBe(html)
+    // A value that is no code is still sent back, the way to write it said.
+    const back = String((await write($, 'a-uiux-3', [{ op: 'add_design', feature: 'PRD-001', title: '方案選擇頁', kind: 'screen', body: '版面：同上。', html: `${html}<script>const demoToken = "abc123def456"</script>` }])).result)
+    expect(back).toMatch(/board_write 沒有生效：mockup 裡有看起來像密鑰的寫法（共 1 處/)
+    expect(back).toMatch(/demoToken = "\[已遮罩\]/)
+    expect(back).toContain('名字結尾是 password、token、secret、api_key 的')
   })
 
   test('lose an approval once rewritten', async ($, on) => {

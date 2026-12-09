@@ -66,7 +66,7 @@ describe('a broken file left behind', () => {
     w.store.set(STATE_KEY, { prdPath: 'docs/PRD.md', flow: { stage: 'nonsense' }, questions: [null, 3, { id: 'Q-01', question: '留下', status: 'open', from: 'pm', t: 1 }], lead: 'x' })
     await start($)
     expect(w.registered.tools).toHaveLength(11)
-    expect(w.registered.agents).toEqual(['pm', 'qa', 'uiux', 'techlead', 'fullstack', 'checker', 'finder'])
+    expect(w.registered.agents).toEqual(['pm', 'qa', 'uiux', 'techlead', 'fullstack', 'checker', 'finder', 'runner'])
     expect((await $.command.run(command('status'))).text).toMatch(/crew（idle）[\s\S]*待你決定 1/)
     expect((await $.command.run(command('thread AC-001'))).text).toBe('QA → PM：ok')
   })
@@ -383,9 +383,8 @@ describe('the daily tidy-up', () => {
     await $.command.run(command('start docs/PRD.md'))
     await done($, 'a-pm-1')
     expect(w.completions).toHaveLength(0)
-    // A day in two halves: the kit resolves at most 10000 timer waits per advance.
-    await w.clock.advance(43_200_000)
-    await w.clock.advance(43_200_000)
+    // A day in three parts: the kit resolves at most 10000 timer waits per advance.
+    for (let i = 0; i < 3; i += 1) await w.clock.advance(28_800_000)
     await done($, 'a-pm-1')
     expect(w.completions).toHaveLength(1)
     expect(w.completions[0]?.prompt).toMatch(/2026-10-15/)

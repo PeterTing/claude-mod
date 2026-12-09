@@ -22,13 +22,14 @@ import { answerModel, codexCheck, codexLanes, crewName, flowBusy, handPending, h
 const live = atom({ plugin: 'crew', key: 'live' } as const, emptyLive())
 
 /** A role's models as the person set them: auto (crew's default), from each engine's floor; or fixed on one engine's model and effort. */
-export type RoleEngine = { mode?: 'auto' | 'fixed'; fixed?: { engine: 'claude' | 'codex'; model: string; effort: string }; floors?: Floors; engine?: 'claude' | 'codex' }
+/** `engine`: the one the person set the role on first; Cursor's turn is its own (cursorswitch.ts), so is Antigravity's (agyswitch.ts), the rest of the work on Claude. Fixed on Antigravity: one of its models, with no effort. */
+export type RoleEngine = { mode?: 'auto' | 'fixed'; fixed?: { engine: 'claude' | 'codex' | 'agy'; model: string; effort: string }; floors?: Floors; engine?: 'claude' | 'codex' | 'cursor' | 'agy' }
 
 /** The switch in crew's store: one for the machine, every repo on it. */
 export const CODEX_MODULE = 'codex:module'
 
 /** What crew says when something would take a role to Codex while the module is off. */
-export const CODEX_OFF = 'Codex 模組已停用，角色都在 Claude 上'
+export const CODEX_OFF = 'Codex 模組已停用，沒有角色用 Codex'
 
 /** Whether the person turned the Codex module on; a store that cannot be read is off. */
 export async function codexOn($: any): Promise<boolean> {
@@ -52,7 +53,8 @@ export const offEngine = (e: RoleEngine): RoleEngine => {
     ...(mode === undefined || (mode === 'fixed' && fixedCodex) ? {} : { mode }),
     ...(fixed === undefined || fixedCodex ? {} : { fixed }),
     ...(claude === undefined ? {} : { floors: { claude } }),
-    ...(engine === 'claude' ? { engine } : {}),
+    // A role set on Cursor or Antigravity stays there: each is a module of its own.
+    ...(engine === 'claude' || engine === 'cursor' || engine === 'agy' ? { engine } : {}),
   }
 }
 

@@ -21,9 +21,6 @@ export const GO_WORD = /^[A-Za-z0-9_.:@~-]{1,160}$/
 /** One id in a word: a board's or crew's number, a role's row, a control's key. */
 const ID = /^[A-Za-z0-9_.:@-]{1,80}$/
 
-/** A tab of the page as a word names it: the pane's tabs, and 待你決定. */
-const TAB_WORDS: readonly (CrewTab | 'decide')[] = ['decide', 'overview', 'progress', 'board', 'threads', 'log', 'memory', 'tokens', 'models', 'settings']
-
 /** The stages of the progress, in their order: the page finds the one pressed by its name. */
 export const STAGE_LABELS = ['規格', '設計', '測試案例', '任務', '實作', 'Review', '測試結果'] as const
 
@@ -56,6 +53,14 @@ const TAB_SAID: Record<CrewTab | 'decide', string> = {
   models: '模型',
   settings: '設定',
 }
+
+/**
+ * A tab of the page as a word names it: the pane's tabs, and 待你決定. Read off
+ * TAB_SAID, which the type holds to every tab, so a tab added there is one a
+ * press reaches (a list of its own once left out 大腦處理, whose press did
+ * nothing). Matched as listed, never with `in`: `constructor` passes GO_WORD.
+ */
+const TAB_WORDS = Object.keys(TAB_SAID) as (CrewTab | 'decide')[]
 
 /** A word read, or nothing for one crew does not know: the page then stays where it is. */
 export function goOf(word: string): PaneGo | undefined {

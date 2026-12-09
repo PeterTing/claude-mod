@@ -40,9 +40,9 @@ export type CrewLiveRole = {
   rotateWhy?: string
   /** Whom its current or last run was for: the flow's work, or the person (a question, an answer). */
   run?: 'flow' | 'person'
-  /** Its current agent runs on Codex; absent, on Claude. */
-  engine?: 'codex'
-  /** The Codex thread its current agent goes on with. */
+  /** Its current agent runs on Codex, Cursor or Antigravity (crew runs each piece of its work itself); absent, on Claude. */
+  engine?: 'codex' | 'cursor' | 'agy'
+  /** The Codex thread, or Cursor session, its current agent goes on with. */
   thread?: string
   /** That thread's tokens so far, as Codex last told them: a run's own are what it adds. */
   codexTotal?: { input: number; cached: number; output: number; reasoning: number }
@@ -96,6 +96,8 @@ export type CrewQuestion = {
   verify?: { cases: CrewVerifyCase[] }
   /** A system problem crew handed the brain first (`rec`, its record), since `at`: off the person's 待你決定 till the brain hands it on, or crew does. */
   brain?: { rec: string; at: number }
+  /** The brain answered it with its fix of crew's system problem, not the person: none, the person's answer (as before). */
+  answeredBy?: 'brain'
 }
 
 /**
@@ -126,8 +128,9 @@ export type CrewFix = {
 export type CrewVerifyCase = { id: string; title: string; method: 'command' | 'qa' | 'accept'; reason: string; mark: string }
 
 /** What QA found in the repo to start the app with, and where it found each. */
-export type CrewAppProposal = { start: string[]; stop?: string[]; url: string; accounts?: string; found: { start: string; stop?: string; url: string; accounts?: string }; noAccounts?: string }
+export type CrewAppProposal = { start: string[]; stop?: string[]; url: string; accounts?: string; found: { start: string; stop?: string; url: string; accounts?: string }; noAccounts?: string; carried?: { from: string; at: number } }
 
+/** A finished item. `day` is the UTC day it was written on, kept for earlier versions; the tasks done each day count it by `t`, on this computer's clock. */
 export type CrewActivity = { t: number; day: string; role: string; id: string; title: string }
 
 /** A task in hand: `slot` is set only while a builder runs on it. */
@@ -247,7 +250,7 @@ export type CrewFlow = {
   /** The tasks the tech lead's run under way says the files of: asked again if that run is lost to a restart. */
   placing?: string[]
   /** QA's checks of the features in the running app, by feature: the round, the tasks' commits covered, how it went. */
-  checks?: Record<string, { round: number; tips: string; state: 'running' | 'passed' | 'failed' | 'skipped' | 'error' | 'accepted'; why?: string; again?: true; settled?: number; fix?: { task: string; tip: string; text: string; data?: string; heard?: true; out?: true }; asked?: { id?: string }; stuck?: { cases: readonly string[]; mark: string; passed: number; shown?: number; rest?: { n: number; ids: string; why: string }; answer?: string; unclear?: number }; unseen?: true; partial?: { passed: number; blocked: number; theirs?: number }; redo?: { why: string; auto: number; asks: number; stopped?: true; told?: true }; untasked?: { criteria: readonly string[]; tasks?: readonly string[]; owed?: true }; recheck?: string; unread?: true }>
+  checks?: Record<string, { round: number; tips: string; state: 'running' | 'passed' | 'failed' | 'skipped' | 'error' | 'accepted'; why?: string; again?: true; settled?: number; fix?: { task: string; tip: string; text: string; data?: string; heard?: true; out?: true }; asked?: { id?: string }; stuck?: { cases: readonly string[]; mark: string; passed: number; shown?: number; rest?: { n: number; ids: string; why: string }; answer?: string; unclear?: number }; unseen?: true; noApp?: true; terminal?: true; partial?: { passed: number; blocked: number; theirs?: number }; redo?: { why: string; auto: number; asks: number; stopped?: true; told?: true }; untasked?: { criteria: readonly string[]; tasks?: readonly string[]; owed?: true }; recheck?: string; unread?: true }>
   /** The features handed to the person to accept: waiting for their look, fixing what they asked to change, or passed. */
   accepts?: Record<string, { state: 'waiting' | 'fixing' | 'passed'; round: number; said?: string; before?: readonly string[]; told?: true; asks?: number; note?: string; seq?: number; tips?: string; fixes?: readonly string[]; announced?: number; reply?: string; toPm?: readonly string[]; pmTold?: readonly string[] }>
   /** Approved designs UI/UX was asked to mark where each criterion is seen, for the acceptance cards: each asked once. */
@@ -297,6 +300,8 @@ export type CrewCarry = {
   setup?: string
   /** The board holds a PRD of its own to rebuild from, should the person not bring this over. */
   rebuild?: true
+  /** How QA starts the app comes over too (appcarry.ts): settings that fit, while this copy holds none of its own. Shown to the person before first use. */
+  app?: true
 }
 
 /** Another copy of crew seen at work on this repo, its record changing between two looks: which copy, and when. */
@@ -346,6 +351,10 @@ export type CrewLive = {
   usage: Record<string, CrewUsage>
   /** The roles' tokens on Codex, the same day's: Codex's own account, so apart from `usage`. */
   codexUsage?: Record<string, CrewUsage>
+  /** Each role's tokens on Cursor today, apart from Claude's and Codex's. */
+  cursorUsage?: Record<string, CrewUsage>
+  /** Each role's tokens on Antigravity today, apart from the others'. */
+  agyUsage?: Record<string, CrewUsage>
   /** Tokens by the tier of the task that spent them. */
   tiers: Record<string, number>
   threads: Record<string, CrewMessage[]>
@@ -399,6 +408,10 @@ export type CrewLive = {
   pageAsked?: string
   /** Codex on this machine as crew last checked: found, logged in, out of quota until when; or its module turned off. */
   codex?: { state: 'ready' | 'logged-out' | 'missing' | 'off'; login?: 'chatgpt' | 'apikey'; version?: string; at: number; limited?: string; until?: number }
+  /** Cursor as crew last checked it, under crew's own Cursor home: never the person's own login. */
+  cursor?: { state: 'ready' | 'logged-out' | 'missing' | 'off'; version?: string; at: number; limited?: string; until?: number }
+  /** Antigravity (agy) as crew last checked it, under crew's own agy home: the command found, the models its sign-in lists, a hold till when. */
+  agy?: { state: 'ready' | 'logged-out' | 'missing' | 'off'; bin?: string; models?: string[]; at: number; limited?: string; until?: number }
   /**
    * The brain's actions on usage: taken (a decision, `DEC-`), or waiting for
    * the person (a question, `Q-`); what they change, why, and the role's
@@ -430,7 +443,7 @@ export type CrewLive = {
    * frame to start QA, QA at work), QA's agent once started, and the PRD;
    * where the app runs; `find`, QA is finding in the repo how to start the app.
    */
-  checking?: { feature: string; round: number; since: number; phase: 'starting' | 'waiting' | 'checking'; agentId?: string; prd: string; url?: string; pids?: string[]; dir?: string; find?: true }
+  checking?: { feature: string; round: number; since: number; phase: 'starting' | 'waiting' | 'checking'; agentId?: string; prd: string; url?: string; pids?: string[]; dir?: string; find?: true; terminal?: true }
   /** The app crew keeps up for the person's acceptance, started on their own press: see CrewAcceptApp. */
   acceptApp?: CrewAcceptApp
   /** The brain's records of crew's system problems it was handed, newest last. */
@@ -480,7 +493,7 @@ export type CrewDraft = {
 export type CrewTuning = { engine?: 'claude' | 'codex'; model?: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'; limit?: number; why?: string; raise?: true }
 
 /** An engine, a model on it and an effort: what a role's piece of work runs on. */
-export type CrewPick = { engine: 'claude' | 'codex'; model: string; label: string; effort: string }
+export type CrewPick = { engine: 'claude' | 'codex' | 'cursor' | 'agy'; model: string; label: string; effort: string }
 
 /** A piece of work held for the person's answer on its model: started, or handed to the role, when they answer. */
 export type CrewHeldWork = {
@@ -589,12 +602,22 @@ declare module 'claude-code' {
       began: string
       /** The repo a conversation started in: a reload keeps it, wherever the shell has moved since. */
       rootedIn: { session: string; root: string }
+      /** This conversation's seat in the record of which session leads crew on a project (hooks/helm.ts): kept over reloads and /clear. */
+      helmSeat: string
+      /** When this conversation's seat was first made, by crew's clock (hooks/helm.ts): its name says it, so two sessions in one folder read apart. */
+      helmBorn: number
+      /** The record (its generation) whose taking from this conversation's seat it was told of (hooks/helm.ts): a reload does not tell it again. */
+      helmTold: number
+      /** The conversation last started, and whether its folder was a git worktree of the project (the desktop app's own): the full-stack is told how to write there. */
+      openedIn: { session: string; linked: boolean }
       /** The person's last memory search on the memory tab, and what it found. */
       recalled: { query: string; text: string } | null
       /** The gate whose detail the overview has open, if any. */
       gate: string | null
       /** Presses of 重畫 on a pane that could not draw: each one draws it again. */
       redraws: number
+      /** The person's answers on climbs past the routing table, by piece of work (hooks/climbkept.ts): that work is not asked about again. */
+      climbs: Record<string, 'up' | 'keep'>
       /**
        * crew's web page, as the pane draws it: starting, up with its links
        * (the local one carries the one-time key the page pairs with), or down

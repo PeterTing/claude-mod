@@ -21,6 +21,7 @@
  * them): nothing they export is used before a function of it runs.
  */
 import { read } from 'claude-code'
+import { archiveSoon } from './archive'
 import type { TestCase, Tracker } from './board'
 import { liveCasesOf, QUIET_CAUSES, shipPlanOf, tasksOf, methodOf as verifiedBy } from './board'
 import { BASE, BASE_IN, featureOf, MERGE_BACK, NEED_IN_OF, ranOn } from './feature'
@@ -28,16 +29,18 @@ import type { Accept, FlowState, Verdict } from './flow'
 import { acceptsOf, acceptStand, normalizeFlow } from './flow'
 import type { Ran } from './git'
 import { SUBJECT } from './git'
+import { mayAct } from './helmflag'
 import { emptyLive } from './live'
 import { redact } from './memory'
 import { allNeedsOf } from './needs'
 import { cut, fingerprint } from './prd'
 import type { PageShip } from './review'
-import { acceptFeature, acceptShaOf, atRoot, cardBranchOf, files, gitIn, laterTests, loadBoard, pageSeen, progressMoved, relativeOf, serial, squeeze, tellBrain, testsBusy } from './register'
+import { acceptFeature, acceptShaOf, atRoot, cardBranchOf, files, gitIn, handedNoApp, laterTests, loadBoard, pageSeen, progressMoved, relativeOf, serial, squeeze, tellBrain, testsBusy } from './register'
 import { commitsIn, landingIn, undoingIn } from './reverts'
 import { testMark } from './runs'
+import { doneOnMainline, mainlineOf, prdsOf } from './livefeat'
 import type { Deploy } from './staging'
-import { baseTasksIn, BRANCH_NAME, carriedTasksIn, clashFiles, deployNow, GH_ENV, githubRepoOf, mainNameOf, MAX_TRIES, ownSsh, pushArgv, pushRaced, readArgv, REMOTE_ENV, remoteOf, RETRY_MS, RUN_URL, shellWord, STOPPED_WATCHING, tipOf, WATCH_MAX, WATCH_MS } from './staging'
+import { baseTasksIn, BRANCH_NAME, carriedTasksIn, clashFiles, deployNow, GH_ENV, GH_SLOW, ghFailed, githubRepoOf, mainNameOf, MAX_TRIES, ownSsh, pushArgv, pushRaced, readArgv, REMOTE_ENV, remoteOf, RETRY_MS, RUN_URL, shellWord, STOPPED_WATCHING, tipOf, WATCH_MAX, WATCH_MS } from './staging'
 import { syslog } from './syslog'
 import { takenOut } from './takenout'
 import { mergedTasksIn } from './untested'
@@ -379,7 +382,7 @@ async function kindOf($: any, path: string, flow: FlowState, board: Tracker, fea
 }
 
 /** Whether a feature is live (any hand-over of it went live): one the PM says ships after it waits for that. A rollback makes it not live till it goes live again. */
-const wentLive = (r: Shipped | undefined): boolean => r !== undefined && r.down !== true && r.back?.state !== 'merged' && (r.state === 'merged' || r.last !== undefined)
+export const wentLive = (r: Shipped | undefined): boolean => r !== undefined && r.down !== true && r.back?.state !== 'merged' && (r.state === 'merged' || r.last !== undefined)
 
 /**
  * The features a feature needs (needs.ts: the PM's word that it ships after
@@ -393,31 +396,39 @@ const waitsOf = (board: Tracker, feature: string, all: Record<string, Shipped>, 
   allNeedsOf(board, feature).filter(id => !wentLive(all[id]) && work?.features?.[id]?.legacy === undefined)
 
 /** The version of a feature that is live: the last one shipped; none while it is not live. */
-const liveSha = (r: Shipped | undefined): string | undefined => (r === undefined || !wentLive(r) ? undefined : r.state === 'merged' ? r.sha : r.last?.sha)
+export const liveSha = (r: Shipped | undefined): string | undefined => (r === undefined || !wentLive(r) ? undefined : r.state === 'merged' ? r.sha : r.last?.sha)
 
 /** A card's code for the ship of a feature as the person saw it: a press on what has changed since is refused. */
 const shipCode = (feature: string, r: Shipped | undefined): string =>
   fingerprint(`${feature}:${r?.seq ?? -1}:${r?.sha ?? ''}:${r?.state ?? ''}:${r?.pr ?? 0}:${r?.at ?? 0}:${r?.back?.state ?? ''}:${r?.back?.at ?? 0}`)
 
-type GhRun = { exitCode: number; stdout: string; stderr: string; missing?: true }
+type GhRun = { exitCode: number; stdout: string; stderr: string; missing?: true; slow?: true }
 
-/** GitHub's CLI, never asking anything: missing when this machine has none. */
+/** GitHub's CLI, never asking anything: missing when this machine has none, slow when it was stopped past its time (ghFailed). */
 async function gh($: any, args: readonly string[], timeoutMs = 60_000): Promise<GhRun> {
   return $.process.run(['gh', ...args], { ...atRoot(), timeoutMs, env: GH_ENV }).then(
     (r: { exitCode: number; stdout: string; stderr: string }): GhRun => (r.exitCode === 127 ? { ...r, missing: true } : r),
-    (): GhRun => ({ exitCode: -1, stdout: '', stderr: '', missing: true }),
+    (err: unknown): GhRun => ghFailed(err),
   )
 }
 
 /** Why gh did not do it, in the person's words. */
 const ghWhy = (r: GhRun): string =>
-  r.missing === true ? '這台電腦沒有 gh（GitHub CLI）' : LOGIN.test(r.stderr) ? 'gh（GitHub CLI）還沒登入' : `gh 說：${cut(squeeze(redact(r.stderr || r.stdout)), 200) || '原因不明'}`
+  r.missing === true
+    ? '這台電腦沒有 gh（GitHub CLI）'
+    : r.slow === true
+      ? GH_SLOW
+      : LOGIN.test(r.stderr)
+        ? 'gh（GitHub CLI）還沒登入'
+        : `gh 說：${cut(squeeze(redact(r.stderr || r.stdout)), 200) || '原因不明'}`
 
-/** What crew cannot do without gh, with what the person can do: log in, or the page on GitHub. */
+/** What crew cannot do without gh, with what the person can do: log in, wait for the network or GitHub, or the page on GitHub. */
 const noGh = (r: GhRun, what: string, link: { link?: string }): { held: string; cmds?: string[]; link?: string } =>
   r.missing === true
     ? { held: `這台電腦沒有 gh（GitHub CLI），crew 沒辦法${what}：裝好 gh、登入之後按［重試］，或用下面的連結自己在 GitHub 上開`, ...link }
-    : LOGIN.test(r.stderr)
+    : r.slow === true
+      ? { held: `${GH_SLOW}，crew 沒辦法${what}：過一下再按［重試］，或用下面的連結自己在 GitHub 上開`, ...link }
+      : LOGIN.test(r.stderr)
       ? { held: `gh（GitHub CLI）還沒登入，crew 沒辦法${what}：在終端機跑下面這一行登入，再按［重試］`, cmds: ['gh auth login'], ...link }
       : { held: `crew 沒辦法${what}：${ghWhy(r)}`, ...link }
 
@@ -451,10 +462,12 @@ async function pushTo($: any, remote: string, sha: string, branch: string): Prom
 /** Where a feature goes live: the checkout's remote (staging's may be another, which production is not on), its repo on GitHub, and its mainline. */
 async function targetOf($: any): Promise<{ remote: string; repo: string; main: string } | { why: string; cmds?: string[] }> {
   const remote = await remoteOf($)
-  if (remote === undefined) return { why: '這個 repo 沒有遠端（remote）：crew 只會用 GitHub 的 PR 上線，請照你們平常的方式上線' }
+  // With no remote there is no mainline to read (mainlineOf), so mergedByHand never takes it as live: the words say so.
+  if (remote === undefined) return { why: '這個 repo 沒有遠端（remote）：crew 只會用 GitHub 的 PR 上線，請照你們平常的方式上線。crew 要從遠端的主幹才看得出功能有沒有上線，所以沒有遠端時，你們上線之後這張卡片也不會改成已上線' }
   const url = await git($, ['config', '--get', `remote.${remote}.url`])
   const repo = url.exitCode === 0 ? githubRepoOf(url.stdout.trim()) : undefined
-  if (repo === undefined) return { why: `遠端 ${remote} 不在 GitHub：crew 只會用 GitHub 的 PR 上線，這個功能請照你們平常的方式上線` }
+  // The heartbeat never fetches (mainlineOf reads the mainline as fetched last): a merge made on the remote's own page is seen once this machine fetches.
+  if (repo === undefined) return { why: `遠端 ${remote} 不在 GitHub：crew 只會用 GitHub 的 PR 上線，這個功能請照你們平常的方式上線。合進主幹之後，請在這台電腦更新主幹（git fetch 或 git pull），crew 下一次例行檢查就會把它記成已上線` }
   const main = await mainNameOf($, remote)
   if (main === undefined || !BRANCH_NAME.test(main))
     return { why: `crew 不知道遠端 ${remote} 的主幹是哪一條分支：在終端機跑下面這一行，讓 git 記下遠端的預設分支，再按［重試］`, cmds: [`git -C ${shellWord(files.root)} remote set-head ${remote} --auto`] }
@@ -791,8 +804,22 @@ async function bringUp($: any, board: Tracker, feature: string, rec: Shipped, tr
     head = m.sha
   }
   if (head === tip) return { sha: tip }
-  if ((await git($, ['update-ref', `refs/heads/${from}`, head, tip])).exitCode !== 0) return 'raced'
+  const moved = await git($, ['update-ref', `refs/heads/${from}`, head, tip])
+  if (moved.exitCode !== 0) {
+    // Raced only if the branch did move meanwhile: prepared again on it shortly. One standing where it was (a .lock a git
+    // killed past its time left, permissions, a full disk) would fail the same every minute: held, its tries counted.
+    const now = await branchTip($, from)
+    if (now !== undefined && now !== tip) return 'raced'
+    return { held: stuckRefSaid(from, moved.stderr) }
+  }
   return { sha: head }
+}
+
+/** A feature's branch crew could not move, git's words with it; a lock git left is the person's to take away, once no git runs there. */
+const stuckRefSaid = (from: string, stderr: string): string => {
+  const said = cut(squeeze(redact(stderr)), 200) || '原因不明'
+  const lock = /\.lock\b/.test(stderr) ? '。多半是 git 之前被中斷時留下的 .lock 檔：確認沒有 git 在跑之後，刪掉 git 說的那個 .lock 檔，再按［重試］' : '：處理好之後按［重試］'
+  return `crew 動不了這條分支 ${from}（git 說：${said}）${lock}`
 }
 
 /** The tasks a log of commits holds the work of, merged or carried over, that the feature has only for going live (station launch). */
@@ -900,6 +927,8 @@ const bodyOf = (feature: string, title: string, main: string, from: string, base
 
 /** On the card of a version going up when crew cannot tell which version QA checked (none reported, or the check was skipped). */
 const QA_UNKNOWN = 'crew 找不到 QA 看過的是哪個版本：沒辦法確認這個版本裡沒有你沒驗收過的改動，請先看 PR 的變更再按［上線］'
+/** The same, for a feature handed over as the project has no app: there was no QA look to speak of. */
+const QA_NO_APP = '這個專案沒有 app，QA 沒有在 app 裡看過哪個版本：沒辦法確認這個版本裡沒有你沒驗收過的改動，請先看 PR 的變更再按［上線］'
 /** The card's word for a version whose tests passed with nothing to note, kept in front of a note added to it (the page joins it to the line it ends). */
 const PASSED = '測試通過'
 /** The card's word for a version that went up with no test run on it. */
@@ -928,7 +957,7 @@ async function pushAndOpen($: any, board: Tracker, feature: string, rec: Shipped
   if ('held' in pr) return held(pr.held, { ...(pr.cmds === undefined ? {} : { cmds: pr.cmds }), ...(pr.link === undefined ? {} : { link: pr.link }) })
   const now: number = await $.clock.now()
   // Where crew cannot tell which version QA checked, it could not hold back what came after it: the person looks first (their card says so).
-  const qaNote = (await acceptShaOf($, feature)) === undefined ? addNote(note ?? PASSED, QA_UNKNOWN) : note
+  const qaNote = (await acceptShaOf($, feature)) === undefined ? addNote(note ?? PASSED, (await handedNoApp($, feature)) ? QA_NO_APP : QA_UNKNOWN) : note
   // Its pull request's words from an earlier preparation, which gh did not bring up to this one: the card says so.
   const card = pr.stale === true ? addNote(qaNote ?? PASSED, `crew 沒能更新 PR #${pr.number} 的說明（上面寫的是上一次準備時的內容）`) : qaNote
   // Up with its pull request: the tries in a row start over.
@@ -1253,7 +1282,8 @@ async function prepareOne($: any, path: string, board: Tracker, feature: string,
     if (done.sha !== undefined) asked.add(askKey(path, feature, done.sha))
     laterTests($, true)
   }
-  // The brain hears of it once it is written (a write that lost to another says nothing).
+  // The brain hears of it once it is written (a write that lost to another says nothing); live, as landed() has it, its big fields move off the board on the next heartbeat.
+  if (wrote && done.state === 'merged') archiveSoon()
   if (wrote && done.state === 'merged') tellBrain(`${feature} 要上線的版本，主幹 ${done.main ?? ''} 上已經有了：${start.pr === undefined ? 'crew 沒有開 PR' : `crew 沒有合併 PR #${start.pr}`}。`, 'digest')
   return true
 }
@@ -1308,6 +1338,7 @@ export function shipSoon($: any, o: { tick?: boolean; force?: boolean; retry?: s
 }
 
 async function shipPass($: any, o: Want): Promise<void> {
+  if (!(await mayAct($))) return
   const l = await liveNow($)
   if (l.prdPath === null) return
   const path = relativeOf(l.prdPath)
@@ -1678,10 +1709,15 @@ async function mergeNow($: any, path: string, feature: string, rec: Shipped): Pr
       await progressMoved($)
       return
     }
+    // gh stopped past its time: the merge may have gone through all the same (pollMerge looks at GitHub again).
+    if (r.slow === true) return refused(`${GH_SLOW}，crew 不確定合併有沒有送出：請到 GitHub 看這個 PR`, [`gh pr merge ${pr} -R ${repo} --${how.method}`])
     const said = r.missing === true ? '這台電腦沒有 gh（GitHub CLI）' : cut(squeeze(redact(r.stderr || r.stdout)), 300) || '原因不明'
     return refused(`GitHub 拒絕合併（${said}）`, [`gh pr merge ${pr} -R ${repo} --${how.method}`])
   } catch (err) {
-    return refused(`crew 合併時出錯（${cut(squeeze(redact(String(err))), 200)}）`, [`gh pr merge ${pr} -R ${repo} --merge`])
+    // The way the repo merges, as crew read it before it broke off; none read yet, gh asks the person which in their terminal.
+    // methodOf is not asked again here: it may fail the same way.
+    const method = w.now().method
+    return refused(`crew 合併時出錯（${cut(squeeze(redact(String(err))), 200)}）`, [`gh pr merge ${pr} -R ${repo}${method === undefined ? '' : ` --${method}`}`])
   }
 }
 
@@ -1711,6 +1747,8 @@ async function landed($: any, path: string, feature: string, w: ReturnType<typeo
   const { down: _d, undo: _u, undoPr: _p, ...kept } = plain(rec)
   const next: Shipped = { ...kept, state: 'merged', at: now, merged: merge, ...(before === undefined ? {} : { before }), deploy: { state: 'waiting', checked: now, since: now } }
   if (!(await w.put(next))) return
+  // Live: its big fields move off the board on the next heartbeat.
+  archiveSoon()
   tellBrain(`${feature} 已經合併到主幹：PR #${rec.pr ?? ''} 進了 ${rec.main ?? ''}（${merge.slice(0, 7)}），部署交給專案原本的 CI；crew 在看部署的結果，好了會再告訴你。`, 'digest')
   if (also !== undefined) tellBrain(also)
   watchSoon($, path, feature, 'ship')
@@ -1850,8 +1888,10 @@ async function rollNow($: any, path: string, feature: string, rec: Shipped, titl
     const r = await gh($, ['pr', 'merge', String(n), '-R', repo, `--${how.method}`, '--match-head-commit', sha], 120_000)
     const after = await prView($, repo, n)
     if (!('fail' in after) && after.state === 'MERGED' && after.merge !== undefined) return backLanded($, path, feature, w, after.merge)
+    const cmds = [`gh pr merge ${n} -R ${repo} --${how.method}`]
+    if (r.slow === true) return stop('refused', `${GH_SLOW}，crew 不確定回滾的 PR 合併有沒有送出：請到 GitHub 看這個 PR`, { method: how.method, cmds, ...(b.url === undefined ? {} : { link: b.url }) })
     const said = r.missing === true ? '這台電腦沒有 gh（GitHub CLI）' : cut(squeeze(redact(r.stderr || r.stdout)), 300) || '原因不明'
-    return stop('refused', `GitHub 拒絕合併回滾的 PR（${said}）`, { method: how.method, cmds: [`gh pr merge ${n} -R ${repo} --${how.method}`], ...(b.url === undefined ? {} : { link: b.url }) })
+    return stop('refused', `GitHub 拒絕合併回滾的 PR（${said}）`, { method: how.method, cmds, ...(b.url === undefined ? {} : { link: b.url }) })
   } catch (err) {
     return stop('held', `crew 回滾時出錯（${cut(squeeze(redact(String(err))), 200)}）`)
   }
@@ -2087,6 +2127,7 @@ function watchSoon($: any, path: string, feature: string, which: Which): void {
 }
 
 async function watchDeploy($: any, path: string, feature: string, which: Which, key: string): Promise<void> {
+  if (!(await mayAct($))) return
   const rec = (await loadShipped($, path))[feature]
   const d = rec === undefined ? undefined : deployIn(rec, which)
   if (rec === undefined || d === undefined || rec.remote === undefined) return
@@ -2144,8 +2185,48 @@ async function watchTick($: any): Promise<void> {
     }
 }
 
+/**
+ * A feature crew held before it opened a pull request (the remote not on GitHub, say, whose card asks the person to take it
+ * live their own way), its every task's commit on the remote's mainline as fetched last since: the person took it live, as
+ * liveFeatures reads a feature with no record. Its record is written merged, as a preparation that finds its version on
+ * the mainline writes it (prepare), so its card, the counts and the archive read it as live alike. One rolled back is not
+ * (its work is on the mainline beside the revert); one with a pull request is GitHub's to say (heldPr, pollMerge, which
+ * watch its deploy); one crew is preparing or merging is left to that. The PRDs whose records say what is live, each.
+ */
+async function mergedByHand($: any): Promise<void> {
+  const board = await loadBoard($)
+  if (board === null) return
+  const root = files.root
+  let main: { ref: string; sha: string } | undefined | null = null
+  for (const path of prdsOf(board, (await liveNow($)).prdPath)) {
+    for (const [id, rec] of Object.entries(await loadShipped($, path))) {
+      if (rec.state !== 'held' || rec.pr !== undefined || rec.down === true || rec.back?.state === 'merged' || busy.has(busyKey(path, id, 'ship'))) continue
+      const item = board.prd_items.find(i => i.id === id)
+      if (item === undefined || item.crew_dropped !== undefined) continue
+      if (main === null) main = await mainlineOf($)
+      if (main === undefined) return
+      if (!(await doneOnMainline($, item, main))) continue
+      if (files.root !== root) return
+      // Only the session that leads crew on this repo writes the record (decision 4), asked after git's looks, which take a
+      // while: a session that follows by now leaves it to the leader's own heartbeat.
+      if (!(await mayAct($))) return
+      const now: number = await $.clock.now()
+      const at = /^refs\/remotes\/([^/]+)\/(.+)$/.exec(main.ref)
+      const name = at?.[2] ?? main.ref
+      const why = `主幹 ${name} 上已經有這個功能的修改：是你們自己合進去的，crew 沒有開 PR，部署的狀態請照你們平常的方式確認`
+      const next: Shipped = { ...plain(rec), ...(at?.[1] === undefined ? {} : { remote: at[1] }), main: name, state: 'merged', at: now, sha: main.sha, trunk: main.sha, deploy: { state: 'unknown', why, checked: now, since: now } }
+      if (!(await editShipped($, path, all => (same(all[id], rec) ? { ...all, [id]: next } : undefined)))) continue
+      // Live: its big fields move off the board on the next heartbeat, as landed() has it.
+      archiveSoon()
+      tellBrain(`${id} 的修改已經在主幹 ${name} 上了（使用者自己合進去的，crew 沒有開 PR）：crew 把它記成已上線。`, 'digest')
+      await progressMoved($)
+    }
+  }
+}
+
 /** The heartbeat's turn: what failed is tried again, merges left to the person are looked at, and the deploys crew still watches. */
 export function shipTick($: any): void {
   shipSoon($, { tick: true })
+  void mergedByHand($).catch((err: unknown) => syslog($, `crew: looking at features taken live by hand failed: ${redact(String(err))}`))
   void watchTick($).catch((err: unknown) => syslog($, `crew: watching the deploys of what went live failed: ${redact(String(err))}`))
 }

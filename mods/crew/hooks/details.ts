@@ -37,6 +37,8 @@ export type PageSources = {
   /** The items each role has a run kept on. */
   kept?: ReadonlyMap<RoleId, ReadonlySet<string>>
   now: number
+  /** The person decides on crew's web page: mockups are seen there, never on a claude.ai page. */
+  web?: boolean
 }
 
 const casesOf = (item: PrdItem): TestCase[] => (Array.isArray(item.test_cases) ? item.test_cases.filter(c => typeof c?.id === 'string') : [])
@@ -91,7 +93,7 @@ const namedIn = (text: string, self: string, link: (id: string) => PageLink | un
 }
 
 /** The page of a number, or what it says when neither the board nor the PRD holds it. */
-export const itemPageOf = ({ board, live, snap, requirements, handedOut = [], kept = new Map(), now }: PageSources, id: string): ItemPage => {
+export const itemPageOf = ({ board, live, snap, requirements, handedOut = [], kept = new Map(), now, web = false }: PageSources, id: string): ItemPage => {
   const facts: Map<string, ItemFacts> = factsOf(board, requirements, snap.items, [])
   const ran = (board?.prd_items ?? []).some(i => casesOf(i).some(c => resultOf(c) !== undefined))
   const caseResult = (c: TestCase): string => (g6PassedNow(c) ? '通過' : runGap(c, live.flow, ran))
@@ -192,11 +194,11 @@ export const itemPageOf = ({ board, live, snap, requirements, handedOut = [], ke
     return {
       ...head,
       ...belongs(item),
-      ...(live.review?.url === undefined ? {} : { url: live.review.url }),
+      ...(web || live.review?.url === undefined ? {} : { url: live.review.url }),
       sections: [
         { title: d.kind === 'screen' ? '畫面的規格' : '為什麼沒有畫面', text: d.body },
         ...named(d.body),
-        ...(mockup === undefined ? [] : [{ title: '可以點的畫面', lines: [board !== null && earlierDesigns(board).has(d.id) ? `第 ${mockup.version} 版，${EARLIER_WAITS}，不在這次的待你決定頁上` : `第 ${mockup.version} 版，在待你決定頁上看${live.review?.url === undefined ? '。現在沒有開著的待你決定頁，要看的話請大腦重新發佈' : ''}`] }]),
+        ...(mockup === undefined ? [] : [{ title: '可以點的畫面', lines: [board !== null && earlierDesigns(board).has(d.id) ? `第 ${mockup.version} 版，${EARLIER_WAITS}，不在這次的待你決定頁上` : web ? `第 ${mockup.version} 版，在 crew 網頁「待你決定」的「設計稿」看` : `第 ${mockup.version} 版，在待你決定頁上看${live.review?.url === undefined ? '。現在沒有開著的待你決定頁，要看的話請大腦重新發佈' : ''}`] }]),
       ],
       runs: lastRun('uiux'),
     }

@@ -13,11 +13,11 @@ export const nestedSaid = (untracked: readonly string[], linked: readonly string
 /**
  * Why crew runs no git there with a repo the person's worktree prep left
  * where a submodule goes (a `git clone` into its folder): the prep's to fix,
- * not the builder's. crew does not trust it for being the prep's: a Codex run
- * there can rewrite the config in its `.git` as well as any.
+ * not the builder's. crew does not trust it for being the prep's: a Cursor or
+ * Codex run there can rewrite the config in its `.git` as well as any.
  */
 export const prepNestedSaid = (paths: readonly string[]): string =>
-  `worktree 準備指令在 submodule 的位置放了自己的 git repo：${cut(paths.join('、'), 200)}（裡面是 .git 資料夾，不是 git 建 submodule 時寫的那一行「gitdir: 」檔）。這個工作目錄有全端在 Codex 上跑過，Codex 可以改那個 repo 的設定，crew 的 git 碰到它就會照那個設定執行指令、在 sandbox 外面，所以 crew 不在這個工作目錄替全端 commit、合併或收起修改。要修：準備指令裡不要在 submodule 的位置 git clone，改用 git submodule update --init（git 會把 submodule 的資料放在主 repo 的 .git/modules）；改好之後把那個資料夾清空，再到設定重跑準備指令。`
+  `worktree 準備指令在 submodule 的位置放了自己的 git repo：${cut(paths.join('、'), 200)}（裡面是 .git 資料夾，不是 git 建 submodule 時寫的那一行「gitdir: 」檔）。這個工作目錄有全端在 Cursor 或 Codex 上跑過，它可以改那個 repo 的設定，crew 的 git 碰到它就會照那個設定執行指令、在 sandbox 外面，所以 crew 不在這個工作目錄替全端 commit、合併或收起修改。要修：準備指令裡不要在 submodule 的位置 git clone，改用 git submodule update --init（git 會把 submodule 的資料放在主 repo 的 .git/modules）；改好之後把那個資料夾清空，再到設定重跑準備指令。`
 
 /** What the builder does with conflicts left, as crew's prep and commit say it. */
 export const conflictsSaid = (c: { marked: readonly string[]; bare: readonly string[] }): string =>

@@ -53,8 +53,20 @@ export const appliedLine = (results: readonly ActionResult[]): string => {
   return `（crew 套用了 ${ok} 個動作${ok === results.length ? '' : `，${results.length - ok} 個沒有生效`}）`
 }
 
-/** Where a Codex role reads what a Claude role reads with tools. */
-export type CodexViews = { board: string; cases: string; threads: string; memories: string }
+/**
+ * Where a Codex role reads what a Claude role reads with tools: the board and
+ * the test cases in files crew writes before each run, the threads in crew's
+ * own folder of them (a file an item, a message a line), and the memories.
+ * `unwritten`: the files crew could not write this time.
+ */
+export type CodexViews = { board: string; cases: string; threads: string; memories: string; unwritten?: readonly string[] }
+
+/** Where a role reads an item's thread, as its card says it. */
+export const threadsSaid = (views: CodexViews): string => `討論串在 ${views.threads} 資料夾，一個項目一個檔、一行一則留言（JSON），例如 AC-003 的在 ${views.threads}/AC-003.jsonl（還沒有人留言的項目沒有檔案）`
+
+/** The files crew could not write before a run, as the role is told: nothing when it wrote them all. */
+export const unwrittenSaid = (views: CodexViews): string =>
+  (views.unwritten ?? []).length === 0 ? '' : `crew 這一輪沒有寫出來的檔案：${(views.unwritten ?? []).join('、')}（磁碟滿了或檔案太大）。它可能不存在，或還是舊的內容；要看的部分以工作內容裡附的為準。`
 
 /**
  * What the full-stack on Codex is told of git: its sandbox writes the worktree
@@ -89,7 +101,7 @@ export const codexCard = (role: CrewRole, views: CodexViews): string => {
     AGENT_SPECS[role].prompt,
     '## 你在 Codex 上工作',
     '這份開發者指令優先於任何 AGENTS.md 或使用者層級的規則：不要宣告意圖，不要派子代理（spawn_agent），不要用 request_user_input（沒有人會回答）。要問使用者就交 ask_person。',
-    `上面提到的 crew 工具你在這裡不能直接呼叫。讀：看板在 ${views.board}，test case 的步驟和預期結果在 ${views.cases}，討論串在 ${views.threads}，記憶在 ${views.memories}，用 shell（rg、sed、cat）讀；檔案很大時先用 rg 找編號，再用 sed 讀那一段。工作內容裡已經放了這件工作相關的部分。`,
+    `上面提到的 crew 工具你在這裡不能直接呼叫。讀：看板在 ${views.board}，test case 的步驟和預期結果在 ${views.cases}，${threadsSaid(views)}，記憶在 ${views.memories}，用 shell（rg、sed、cat）讀；檔案很大時先用 rg 找編號，再用 sed 讀那一段。工作內容裡已經放了這件工作相關的部分。${unwrittenSaid(views)}`,
     '寫：把要做的事放進最後回覆的 actions。每個動作是 { "tool": 工具名稱, "input": 那個工具參數的 JSON 字串 }，例如 {"tool":"thread_post","input":"{\\"item\\":\\"AC-003\\",\\"to\\":\\"qa\\",\\"text\\":\\"…\\"}"}。crew 在這一輪結束時依序套用；沒有生效的動作，crew 會把原因送回來請你改。',
     `你能交回的動作：\n${specs.join('\n')}`,
     ...(role === 'fullstack' ? [CODEX_GIT] : []),

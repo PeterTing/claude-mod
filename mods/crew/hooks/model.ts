@@ -18,7 +18,33 @@ export type Tier = 'S' | 'M' | 'L' | 'XL'
 /** What runs a role: Claude through the Agent tool, or Codex through its own CLI. */
 export type Engine = 'claude' | 'codex'
 
-export const ENGINE_NAMES: Record<Engine, string> = { claude: 'Claude', codex: 'Codex' }
+/** What a run ran on: an engine a role is set on, or Cursor, which takes the full-stack's first try at a task, or Antigravity (agy), which a role the person set on it takes. */
+export type RunEngine = Engine | 'cursor' | 'agy'
+
+export const ENGINE_NAMES: Record<RunEngine, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor', agy: 'Antigravity' }
+
+/**
+ * Cursor as crew last found it, under the home of its own crew signs it in
+ * once (`~/.claude/crew-engines/cursor/home`): never the person's own Cursor.
+ */
+export type CursorStatus =
+  | { state: 'ready'; version?: string; checked: string; limited?: string }
+  | { state: 'logged-out'; version?: string; checked: string }
+  | { state: 'missing'; checked: string }
+  /** The Cursor module turned off: every role runs on Claude. */
+  | { state: 'off'; checked: string }
+
+/**
+ * Antigravity (agy) as crew last found it, under the home of its own crew
+ * signs it in once (`~/.claude/crew-engines/agy/home`): never the person's
+ * own. `models`, the ones its sign-in may run (`agy models`), by id and name.
+ */
+export type AgyStatus =
+  | { state: 'ready'; checked: string; limited?: string; models?: readonly { id: string; label: string }[] }
+  | { state: 'logged-out'; checked: string; login: string }
+  | { state: 'missing'; checked: string }
+  /** The Antigravity module turned off: no role runs there. */
+  | { state: 'off'; checked: string }
 
 /** What a role on auto is doing once the person told it to wait for Codex: how crew and the pane know it waits for Codex and not for something else. */
 export const CODEX_WAIT = '停著：等 Codex'
@@ -49,12 +75,12 @@ export type Pick = { model: string; effort: string }
 export type RoleModels = {
   mode: 'auto' | 'fixed'
   floors: Readonly<Record<Engine, Pick>>
-  fixed: Pick & { engine: Engine }
-  /** The engine the role is on now; under `auto`, why the brain picked it. */
-  now: Engine
+  fixed: Pick & { engine: Engine | 'agy' }
+  /** The engine the role is on now (Cursor, while it takes the role's first try); under `auto`, why the brain picked it. */
+  now: RunEngine
   why?: string
-  /** Under `auto`, the engine the person set the role on; Claude when none. */
-  chose?: Engine
+  /** Under `auto`, the engine the role's work goes to first: the person's pick, or Cursor for the full-stack; Claude when none. */
+  chose?: RunEngine
   /**
    * Tokens in context before the role is rotated: by the work's size, or a
    * number the person set. By the work's size, the brain may tune it, which
@@ -69,7 +95,7 @@ export type RoleModels = {
  * here; and whether the brain asks the person before it moves a role to
  * another engine or model.
  */
-export type Engines = { roles: Readonly<Record<RoleId, RoleModels>>; codex: CodexStatus; models: readonly string[]; askBeforeSwitch: boolean }
+export type Engines = { roles: Readonly<Record<RoleId, RoleModels>>; codex: CodexStatus; cursor: CursorStatus; agy?: AgyStatus; models: readonly string[]; askBeforeSwitch: boolean }
 
 /**
  * A question on a role's model, asked apart from the others: Codex not logged
@@ -103,8 +129,8 @@ export type RoleRow = {
   today: number
   /** One of the builders after the first, by its number: 2 for 全端 2. */
   slot?: number
-  /** Its agent runs on Codex, which tells no context size. */
-  engine?: 'codex'
+  /** Its agent runs on Codex, Cursor or Antigravity, which tell no context size. */
+  engine?: 'codex' | 'cursor' | 'agy'
   /** The work it was last given, and what it said at the end of its last run, in full. */
   task?: string
   report?: string
@@ -214,6 +240,8 @@ export type Decision = {
   holds?: string
   /** crew's question on starting the app carries what QA found: the press that takes it as it is. */
   appYes?: string
+  /** crew's question on starting the app: the press that says the project has no app to start. */
+  appNone?: string
   /** QA's proposals on the card: each test case, the way QA proposes (as said), and why. */
   verify?: readonly { id: string; title: string; way: string; reason: string }[]
 }
@@ -289,7 +317,12 @@ export type FoundRowView = {
  * runs at once, and, by the place of each of the person's commands (1 the
  * first of theirs), the folder it runs in place of crew's.
  */
-export type FoundView = { rows: readonly FoundRowView[]; crew: number; user: number; brain?: number; scanned: boolean; sha?: string; cut?: true; over: number; replaces?: Readonly<Record<number, string>> }
+/**
+ * The found commands as the settings show them; `brainCause`, why crew asked
+ * the brain for the commands it set (none: commands crew found could not run;
+ * `none`: crew found no command for some tests; `both`: the two).
+ */
+export type FoundView = { rows: readonly FoundRowView[]; crew: number; user: number; brain?: number; brainCause?: 'none' | 'both'; scanned: boolean; sha?: string; cut?: true; over: number; replaces?: Readonly<Record<number, string>> }
 
 /** crew's settings, set in the pane: the test command, and whether the pane opens when crew loads. */
 export type Settings = {
@@ -307,6 +340,10 @@ export type Settings = {
   accounts?: string
   /** What QA found in the repo to start the app with, while the app is not set: the fields hold it until the person saves. */
   proposal?: { start?: string; stop?: string; url?: string; accounts?: string }
+  /** crew's question on the settings another copy of crew kept, open: its id. They are not used till the person's word there. */
+  carriedAsk?: string
+  /** The person said the project has no app, with none set: where they said it, as the tab says it back (「你在 Q-04 回答的」). */
+  noApp?: string
   /** The person's worktree prep command, and how its runs went. */
   setupCommand?: string
   setup?: SetupState
@@ -393,8 +430,8 @@ export type Carrying = { role: RoleId; ids: readonly string[]; tokens: number }
 
 export type UsageRow = {
   role: RoleId
-  /** Absent: Claude. Codex's tokens are its own account's, so they are told apart from Claude's. */
-  engine?: Engine
+  /** Absent: Claude. Codex's and Cursor's tokens are their own accounts', so they are told apart from Claude's. */
+  engine?: RunEngine
   input: number
   output: number
   cacheRead: number
@@ -506,7 +543,7 @@ export type RunPage = {
   missing?: string
   /** The role is on that item now: its run is kept once it ends. */
   running?: true
-  runs: readonly { t: number; at: string; engine: 'claude' | 'codex'; item?: string; prompt: string; steps: readonly RunStep[]; report?: string; failed?: string }[]
+  runs: readonly { t: number; at: string; engine: RunEngine; item?: string; prompt: string; steps: readonly RunStep[]; report?: string; failed?: string }[]
 }
 
 /** A thread opened from a page, so ← 上一頁 goes back to that page. */
@@ -597,15 +634,15 @@ export type Snapshot = {
    * this one holds none: what it holds, and whether it wrote its record a few
    * minutes ago (still open, likely) and the board can be rebuilt from instead.
    */
-  carry?: { from: string; prd: string; stage: string; waits: number; tests?: string; setup?: string; recent?: true; rebuild?: true }
+  carry?: { from: string; prd: string; stage: string; waits: number; tests?: string; setup?: string; recent?: true; rebuild?: true; app?: true }
   /** Another copy of crew at work on this repo in the last half hour, which one: two copies write over each other's board and decisions. */
   twin?: string
   /** crew keeps the Mac from sleeping while a role works, since this clock time. */
   awake?: { since: string }
   /** QA checking a feature in the running app now: which, its round, since when, and how far it got; `find`, QA is finding how to start the app for it. */
-  checking?: { feature: string; title?: string; round: number; since: string; phase: 'starting' | 'waiting' | 'checking'; find?: true }
+  checking?: { feature: string; title?: string; round: number; since: string; phase: 'starting' | 'waiting' | 'checking'; find?: true; terminal?: true }
   /** QA's checks of the features in the running app so far, in board order. */
-  checks?: readonly { feature: string; title?: string; round: number; state: 'running' | 'passed' | 'failed' | 'skipped' | 'error' | 'accepted'; why?: string; waits?: 'person' | 'builder' | 'task'; unseen?: true; partial?: { passed: number; blocked: number; theirs?: number }; stopped?: true; recheck?: true }[]
+  checks?: readonly { feature: string; title?: string; round: number; state: 'running' | 'passed' | 'failed' | 'skipped' | 'error' | 'accepted'; why?: string; waits?: 'person' | 'builder' | 'task'; unseen?: true; partial?: { passed: number; blocked: number; theirs?: number }; stopped?: true; recheck?: true; terminal?: true }[]
   /**
    * The features handed to the person to accept, not passed yet: QA's round,
    * whether they are back after the person's 要改 (`again`) or being changed now
@@ -616,8 +653,12 @@ export type Snapshot = {
   accepts?: {
     rows: readonly { feature: string; title?: string; round: number; state: 'waiting' | 'again' | 'fixing' | 'proving'; said?: string; confirm?: number; mark?: string; proof?: number }[]
     passed: number
-    /** The features crew passed itself (nothing for the person to look at, every test case with its evidence), each with ［我要自己驗］. */
-    auto?: readonly { feature: string; title?: string; mark: string }[]
+    /**
+     * The features crew passed itself (nothing for the person to look at, every test case with its evidence), each with
+     * ［我要自己驗］. `late`: the test cases the person set to confirm themselves after crew passed it, kept so as it had
+     * started going live.
+     */
+    auto?: readonly { feature: string; title?: string; mark: string; late?: readonly string[] }[]
   }
   /**
    * The app crew keeps up for the person's acceptance (started on their press
@@ -637,8 +678,8 @@ export type Snapshot = {
    * publishes it, only when something waits for the person.
    */
   decidePage?: { url?: string; failed?: string; asked?: true; chose?: true; brain?: true; byBrain?: true }
-  /** Why crew neither reads nor writes the board, and the PRD it stopped on, if one was started. */
-  boardProblem?: { text: string; prd?: string }
+  /** Why crew neither reads nor writes the board, and the PRD it stopped on, if one was started; `write`: crew reads it and may not write it (too large). */
+  boardProblem?: { text: string; prd?: string; write?: true }
   /** Where crew keeps its board, from the repo's root, and why when it is not in .crew/. */
   boardFile?: { path: string; why?: string }
   settings?: Settings
@@ -646,6 +687,10 @@ export type Snapshot = {
   engines?: Engines
   /** Today's Codex tokens, apart from Claude's `today`. */
   codexToday?: number
+  /** Today's Cursor tokens, apart from Claude's and Codex's. */
+  cursorToday?: number
+  /** Today's Antigravity tokens, apart from the others'. */
+  agyToday?: number
   /** Questions on a role's model, kept apart from `decisions`. */
   modelAsks?: readonly ModelAsk[]
   /** Where the tokens went and what costs the most, from every run crew recorded. */
@@ -682,7 +727,39 @@ export type Snapshot = {
   }
   /** Tokens the small model spent tidying memory today. */
   chores?: number
+  /** Another session of this copy of crew on the repo: which one leads, and this one's place (decision 4); none while this session is the only one. */
+  helm?: HelmView
 }
+
+/**
+ * The pane's word on the sessions of this copy of crew on one repo (decision
+ * 4): whether this one leads or follows, the other's name, and what happens
+ * between them. Drawn by helmview.tsx.
+ */
+export type HelmView = {
+  mode: 'lead' | 'follow'
+  /** The leading session's name: this one's, when it leads. */
+  leader: string
+  /** The sessions that follow this leader, by name. */
+  followers?: readonly string[]
+  /** How long ago the leader last acted (its progress changed), in ms. */
+  ago?: number
+  /** Why who leads could not be read: this session does not act meanwhile. */
+  trouble?: string
+  /** This session handed the lead over itself: its button offers it back. */
+  handed?: true
+  /** This session went quiet and was taken over: since when, as HH:MM. */
+  lost?: string
+  /** ［改在這裡跑］ pressed: what the leader's roles are at, and whether an app is up for the person's acceptance. */
+  confirm?: { busy: readonly string[]; app?: true }
+  /** A handover under way: the session that takes the lead, what it waits for, and whether this is that session. */
+  handover?: { to: string; list: readonly string[]; taker?: true }
+  /** This session took the lead: how (handed it, the old leader's session ended, or it went quiet), from which session, and what became of the flow; shown till 知道了. */
+  became?: { why: 'handover' | 'left' | 'takeover'; from: string; after: HelmAfter }
+}
+
+/** What became of the flow as a session took the lead: still paused, waiting for the old leader's roles (and whether its progress here is the latest), not the latest, or gone on. */
+export type HelmAfter = { kind: 'paused' } | { kind: 'wait'; n: number; list: readonly string[]; stale?: true } | { kind: 'stale' } | { kind: 'resumed'; reply: string }
 
 /**
  * One thing that costs the most tokens, from the runs crew recorded across

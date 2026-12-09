@@ -1,4 +1,6 @@
 import type { CrewScenario } from '../types'
+import { CLAUDE_FLOORS } from './router'
+import { AGY_APP_BIN, agyLogin } from './agy'
 import type { Audit, Engine, Engines, Guard, ItemPage, LogEntry, Page, Pick, Progress, RequirementRow, RoleId, RoleModels, Route, Snapshot, StageCell } from './model'
 
 /** Sample data for the design preview. None of it is real. */
@@ -15,13 +17,13 @@ const CODEX_XL: Route = { tier: 'XL', model: 'gpt-6.1-sol', effort: 'xhigh', eng
 const CODEX_S: Route = { tier: 'S', model: 'gpt-6.1-terra', effort: 'medium', engine: 'codex' }
 const CODEX_M: Route = { tier: 'M', model: 'gpt-6.1-terra', effort: 'high', engine: 'codex' }
 
-/** Each role's floors as crew starts them, on Claude and on Codex. */
+/** Each role's floors as crew starts them, on Claude (the routing table's own, so the preview never drifts from it) and on Codex. */
 const FLOORS: Record<RoleId, Record<Engine, Pick>> = {
-  pm: { claude: { model: 'sonnet', effort: 'high' }, codex: { model: 'gpt-6.1-terra', effort: 'high' } },
-  uiux: { claude: { model: 'sonnet', effort: 'medium' }, codex: { model: 'gpt-6.1-terra', effort: 'medium' } },
-  qa: { claude: { model: 'sonnet', effort: 'medium' }, codex: { model: 'gpt-6.1-terra', effort: 'medium' } },
-  techlead: { claude: { model: 'opus', effort: 'high' }, codex: { model: 'gpt-6.1-sol', effort: 'xhigh' } },
-  fullstack: { claude: { model: 'sonnet', effort: 'high' }, codex: { model: 'gpt-6.1-sol', effort: 'xhigh' } },
+  pm: { claude: { ...CLAUDE_FLOORS.pm }, codex: { model: 'gpt-6.1-terra', effort: 'high' } },
+  uiux: { claude: { ...CLAUDE_FLOORS.uiux }, codex: { model: 'gpt-6.1-terra', effort: 'medium' } },
+  qa: { claude: { ...CLAUDE_FLOORS.qa }, codex: { model: 'gpt-6.1-terra', effort: 'medium' } },
+  techlead: { claude: { ...CLAUDE_FLOORS.techlead }, codex: { model: 'gpt-6.1-sol', effort: 'xhigh' } },
+  fullstack: { claude: { ...CLAUDE_FLOORS.fullstack }, codex: { model: 'gpt-6.1-sol', effort: 'xhigh' } },
 }
 
 /** A role on crew's default: the brain on `now`, for `why`. */
@@ -40,6 +42,10 @@ const ENGINES: Engines = {
     techlead: auto('techlead', 'claude', '換個引擎 review 全端', 200_000),
   },
   codex: { state: 'ready', login: 'chatgpt', version: '0.162.1', checked: '2 分鐘前' },
+  // crew's own Cursor, not signed in yet: every role on Claude till the person signs it in.
+  cursor: { state: 'logged-out', version: '2026.12.02-5c6ebdc', checked: '2 分鐘前' },
+  // crew's own Antigravity, not signed in yet: no role is set on it, so nothing waits for it.
+  agy: { state: 'logged-out', checked: '2 分鐘前', login: agyLogin(AGY_APP_BIN) },
   // As crew offers them: weakest first.
   models: ['gpt-5.6-luna', 'gpt-6-luna', 'gpt-5.6-terra', 'gpt-6.1-terra', 'gpt-5.6-sol', 'gpt-6-sol', 'gpt-6.1-sol', 'gpt-6-astra'],
   askBeforeSwitch: true,

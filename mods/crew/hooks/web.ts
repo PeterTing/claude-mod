@@ -3,8 +3,13 @@
  * page's, plain data the page builds with DOM calls; the handlers of a drawing
  * kept for its presses; and the port a repo's page lives on.
  *
- * Everything here is pure: the server's life and the presses are register.tsx's.
+ * Everything here is pure, but for the look at crew's own files at the end
+ * (which version this load runs, moved here from register.tsx as it was):
+ * the server's life and the presses are register.tsx's.
  */
+import { atom, read, update } from 'claude-code'
+import { redact } from './memory'
+import { syslog } from './syslog'
 import type { Elements } from './views'
 
 /** One node of a page's frame: a string, or an element by its kind with what it draws. */
@@ -328,4 +333,147 @@ export function tailnetSelf(status: unknown): TailnetSelf | undefined {
   if (typeof owner !== 'string' || owner === '') return undefined
   const dns = typeof self?.DNSName === 'string' ? self.DNSName.replace(/\.$/, '').toLowerCase() : ''
   return { ip, names: dns === '' ? [] : [dns], owner, https: Array.isArray(s.CertDomains) && s.CertDomains.length > 0 }
+}
+
+/** Whether crew's files on disk have been a newer crew than this one for a minute, the same as register.tsx's (the scan reads an atom only where it is made). */
+const outdated = atom({ plugin: 'crew', key: 'outdated' } as const, false)
+
+/**
+ * The crew this conversation runs, against crew's files on disk. Claude Code
+ * takes a new version by itself only where it watches crew's folder; where it
+ * does not, the files move on and this crew stays as it was, and the page says
+ * how to take the new one. What counts is what Claude Code loaded, register.tsx
+ * and the files it imports for code, and the page's server, by their text: a
+ * write that changed no text is the same version. `id` marks the version
+ * loaded, `at` when; `disk`, the files as last seen, by their sizes and times;
+ * `since`, when the disk was first seen to differ; `redo`, what the load
+ * started again of the work it cut.
+ */
+export const crewBuild = { id: '', at: 0, files: [] as string[], disk: { files: [] as string[], stats: '', id: '' }, since: 0, redo: '', looking: false, timer: undefined as { cancel: () => void } | undefined }
+/** How often crew looks at its own files, and how long a difference lasts before it counts: a watching Claude Code reloads within seconds of a write. */
+export const BUILD_LOOK_MS = 30_000
+const BUILD_LAG_MS = 60_000
+
+/**
+ * crew's files as they are now: their paths, and one mark of their text. A
+ * file that cannot be read is left out, so the mark differs, and `missed` says
+ * so: the next look reads them again.
+ */
+async function buildRead($: any): Promise<{ files: string[]; id: string; missed: boolean }> {
+  const hooks = `${$.plugin.root}/hooks`
+  let names = new Set<string>()
+  let missed = false
+  try {
+    names = new Set(((await $.fs.list(hooks)) as { name: string; kind: string }[]).filter(e => e.kind === 'file').map(e => e.name))
+  } catch {
+    // Only register.tsx is followed: the imports' files are not known.
+    missed = true
+  }
+  const files: string[] = []
+  const texts: string[] = []
+  const queue = ['register.tsx']
+  const seen = new Set<string>(queue)
+  while (queue.length > 0) {
+    const name = queue.shift() ?? ''
+    let text: string
+    try {
+      text = String(await $.fs.read(`${hooks}/${name}`))
+    } catch {
+      missed = true
+      continue
+    }
+    files.push(`${hooks}/${name}`)
+    texts.push(`${name}\n${text}`)
+    for (const i of importsOf(text)) {
+      const file = importFile(i, names)
+      if (file === undefined || seen.has(file)) continue
+      seen.add(file)
+      queue.push(file)
+    }
+  }
+  if (files.length === 0) return { files, id: '', missed }
+  const server = `${$.plugin.root}/web/server.py`
+  try {
+    texts.push(`server.py\n${String(await $.fs.read(server))}`)
+    files.push(server)
+  } catch {
+    // No server on disk: the mark says so by leaving it out.
+  }
+  return { files, id: frameMark(texts.join('\u0000')), missed }
+}
+
+/**
+ * The sizes and times of crew's files as they are now, from one listing of
+ * its hooks folder, taken before their text is read: a write after the
+ * listing shows at the next look. A change to any one means a look at their
+ * text. A file the listing did not give as a file (a link, say) is looked up
+ * by itself when asked for.
+ */
+async function buildStats($: any): Promise<(files: readonly string[]) => Promise<string>> {
+  const hooks = `${$.plugin.root}/hooks/`
+  const listed = new Map<string, string>()
+  try {
+    for (const e of (await $.fs.list(hooks.slice(0, -1))) as { name: string; kind: string; size?: number; mtimeMs?: number }[]) if (e.kind === 'file') listed.set(`${hooks}${e.name}`, `${e.size ?? '?'}:${e.mtimeMs ?? '?'}`)
+  } catch {
+    // Not listed: every file reads as gone, and the next look tries again.
+  }
+  const server = `${$.plugin.root}/web/server.py`
+  try {
+    const st = (await $.fs.stat(server)) as { size: number; mtimeMs: number }
+    listed.set(server, `${st.size}:${st.mtimeMs}`)
+  } catch {
+    listed.set(server, '-')
+  }
+  return async files =>
+    (
+      await Promise.all(
+        files.map(async f => {
+          const seen = listed.get(f)
+          if (seen !== undefined) return seen
+          try {
+            const st = (await $.fs.stat(f)) as { size: number; mtimeMs: number }
+            return `${st.size}:${st.mtimeMs}`
+          } catch {
+            return '-'
+          }
+        }),
+      )
+    ).join('|')
+}
+
+/** The version this load runs, read as it starts. */
+export async function loadBuild($: any): Promise<void> {
+  try {
+    const statsOf = await buildStats($)
+    const now = await buildRead($)
+    const stats = now.missed ? '' : await statsOf(now.files)
+    Object.assign(crewBuild, { id: now.id, files: now.files, disk: { files: now.files, stats, id: now.id }, since: 0 })
+  } catch (err) {
+    syslog($, `crew: could not read crew's own files: ${redact(String(err))}`, { to: 'debug' })
+  }
+}
+
+/** A look at crew's files: different from this load for a minute, this crew is out of date, and the pane and the page say so. */
+export async function lookBuild($: any): Promise<void> {
+  if (crewBuild.looking || crewBuild.id === '') return
+  crewBuild.looking = true
+  try {
+    // The files of the version on disk, as last read: a new version may import other files than the one loaded.
+    const statsOf = await buildStats($)
+    const stats = await statsOf(crewBuild.disk.files)
+    if (stats !== crewBuild.disk.stats) {
+      // A file that could not be read is read again at the next look, not taken as gone for good.
+      const now = await buildRead($)
+      crewBuild.disk = { files: now.files, stats: now.missed ? '' : await statsOf(now.files), id: now.id }
+    }
+    const now: number = await $.clock.now()
+    const differs = crewBuild.disk.id !== crewBuild.id
+    crewBuild.since = !differs ? 0 : crewBuild.since === 0 ? now : crewBuild.since
+    const late = differs && now - crewBuild.since >= BUILD_LAG_MS
+    if ((await read($, outdated)) !== late) await update($, outdated, () => late)
+  } catch (err) {
+    syslog($, `crew: could not look at crew's own files: ${redact(String(err))}`, { to: 'debug' })
+  } finally {
+    crewBuild.looking = false
+  }
 }

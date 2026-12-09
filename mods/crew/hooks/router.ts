@@ -1,4 +1,5 @@
 import type { RoleId, Tier } from './model'
+import { agyLabel } from './agytable'
 
 /** What a role is asked to do, and what sizes it. */
 export type TaskKind = 'split_prd' | 'write_tests' | 'add_tests' | 'confirm_gaps' | 'plan_tasks' | 'design'
@@ -21,9 +22,17 @@ export type Route = {
   effort: Effort
   /** Context tokens before the role is rotated. */
   limit: number
-  /** An XL task that failed again: the step past the ladder, which a tuning does not hold back. */
+  /** Work that failed again: one step up its ladder (an ordinary task's hard step, a hard task's step past the ladder), which a tuning does not hold back. */
   beyond?: true
+  /** A tech lead's code review, which climbs a ladder of its own (`LADDERS.review`). */
+  review?: true
 }
+
+/** What a piece of work climbs by: each role's own ladder, and the tech lead's code review. */
+export type Job = RoleId | 'review'
+
+/** The role that does a job. */
+export const jobRole = (job: Job): RoleId => (job === 'review' ? 'techlead' : job)
 
 type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 /** The newest Claude model of each family, by crew's name: the ladder a role on auto climbs. */
@@ -207,31 +216,83 @@ const STEPS: Record<TaskKind, readonly [number, number, number] | readonly [numb
   design: [3, 8, 20],
 }
 
-/** Areas where a miss costs most: one tier more. */
-const RISKY = /金流|付款|支付|退款|payment|billing|webhook|migration|遷移|權限|auth|security|資安|個資|concurrency|並行|race/i
+/**
+ * Text as a person reads its words: `useAuth`, `auth_token`, `OAuth2` and
+ * `db/migrations/` split where a new word starts, so a whole-word match finds
+ * `auth` and `migrations` in them, and not in `author` or `trace`.
+ */
+const asWords = (text: string): string =>
+  text
+    .replace(/([a-z\d])(?=[A-Z])/g, '$1 ')
+    .replace(/([A-Z])(?=[A-Z][a-z])/g, '$1 ')
+    .replace(/([A-Za-z])(?=\d)|(\d)(?=[A-Za-z])/g, '$1$2 ')
+    .replace(/[_./\\-]+/g, ' ')
 
-const BY_TIER: Record<Tier, { model: Model; effort: Effort; limit: number }> = {
-  S: { model: 'sonnet', effort: 'medium', limit: 60_000 },
-  M: { model: 'sonnet', effort: 'high', limit: 100_000 },
-  L: { model: 'opus', effort: 'high', limit: 160_000 },
-  XL: { model: 'opus', effort: 'xhigh', limit: 256_000 },
+/** Areas where a miss costs most, as the PRD says them: the words crew always looked for. */
+const RISKY_WORDS = { zh: '金流|付款|支付|退款|遷移|權限|資安|個資|並行', en: 'payments?|billing|webhooks?|migrations?|(?:un)?o?auth(?:n|z|entication|enticated?|orization|orized?)?|security|concurrency|race conditions?|races?' }
+
+/** A whole PRD touching one of them splits one tier harder: few words, as nearly every PRD has a sign-in somewhere. */
+const RISKY = new RegExp(`${RISKY_WORDS.zh}|\\b(?:${RISKY_WORDS.en})\\b`, 'i')
+
+/** A task touching one is at the least 難: also how a task names money, sign-in and secrets, in its title, detail and the code it names (not `log in`: a log line in a handler is not one). */
+const RISKY_TASK = new RegExp(
+  `${RISKY_WORDS.zh}|退費|結帳|錢包|提款|儲值|授權|登入|密碼|金鑰|憑證|加密|身分驗證|身份驗證|驗證碼|\\b(?:${RISKY_WORDS.en}|refunds?|refunded|checkout|wallets?|withdraw(?:al|als|n|s)?|migrate[ds]?|logins?|sign ?in|passwords?|passwd|secrets?|credentials?|api ?keys?|jwt|2 ?fa|mfa|otp|pii|permissions?|privacy|(?:en|de)crypt(?:ion|ed|s)?|csrf|xss|concurrent(?:ly)?)\\b`,
+  'i',
+)
+
+/** Whether a PRD (`prd`) or a task's text touches an area where a miss costs most. */
+export const risky = (text: string, of: 'prd' | 'task'): boolean => (of === 'prd' ? RISKY : RISKY_TASK).test(asWords(text))
+
+const BY_TIER: Record<Tier, { effort: Effort; limit: number }> = {
+  S: { effort: 'medium', limit: 60_000 },
+  M: { effort: 'high', limit: 100_000 },
+  L: { effort: 'high', limit: 160_000 },
+  XL: { effort: 'xhigh', limit: 256_000 },
+}
+
+/**
+ * The Claude model each job runs on, from crew's 12-task evaluation of Claude
+ * and Cursor (2026-12-02): `easy` for 易 and 中, `hard` for 難 and 極難, and
+ * `beyond` one step past the hard one, for a hard task that failed again (an
+ * ordinary task that failed again climbs to `hard`). Writing specs, test cases and
+ * plans, Sonnet did as well as Opus on ordinary work; only Opus and Fable
+ * caught every hole in the security review, Fable much sooner; Fable drew the
+ * best screens, so UI/UX starts there and stays there (Fable stands above
+ * Opus on crew's ladder: a floor there keeps it there). The full-stack's
+ * Claude ladder is where its work goes when Cursor's Composer did not pass
+ * it, or Cursor is off.
+ */
+const LADDERS: Record<Job, { easy: Model; hard: Model; beyond: Model }> = {
+  pm: { easy: 'sonnet', hard: 'opus', beyond: 'fable' },
+  qa: { easy: 'sonnet', hard: 'opus', beyond: 'fable' },
+  techlead: { easy: 'sonnet', hard: 'opus', beyond: 'fable' },
+  review: { easy: 'sonnet', hard: 'fable', beyond: 'opus' },
+  uiux: { easy: 'fable', hard: 'fable', beyond: 'fable' },
+  fullstack: { easy: 'sonnet', hard: 'fable', beyond: 'opus' },
 }
 
 /** No role runs below its floor. */
 const FLOORS: Record<RoleId, { model: Model; effort: Effort }> = {
   pm: { model: 'sonnet', effort: 'high' },
-  uiux: { model: 'sonnet', effort: 'medium' },
+  uiux: { model: 'fable', effort: 'medium' },
   fullstack: { model: 'sonnet', effort: 'high' },
   qa: { model: 'sonnet', effort: 'medium' },
-  techlead: { model: 'opus', effort: 'high' },
+  techlead: { model: 'sonnet', effort: 'high' },
 }
+
+/**
+ * How hard a task is to build or review: its size as the tech lead set it, at
+ * the least 難 where it touches money, permissions or security, where a miss
+ * costs most (the evaluation's hard work).
+ */
+export const hardTier = (size: Tier, text: string): Tier => (risky(text, 'task') && TIERS.indexOf(size) < TIERS.indexOf('L') ? 'L' : size)
 
 /** How complex a task is, from its size, its risk and how often it failed. */
 export const tierFor = (task: TaskSignals): Tier => {
   const steps = STEPS[task.kind]
   let index = steps.findIndex(step => task.size <= step)
   if (index === -1) index = steps.length
-  if (task.text !== undefined && RISKY.test(task.text)) index += 1
+  if (task.text !== undefined && risky(task.text, 'prd')) index += 1
   index += Math.floor((task.failures ?? 0) / 2)
   return TIERS[Math.min(index, TIERS.length - 1)] ?? 'XL'
 }
@@ -273,9 +334,27 @@ export const floorFor = (role: RoleId, engine: 'claude' | 'codex', floors: Floor
   return own !== undefined && choices.models.includes(own.model) && choices.efforts.includes(own.effort as Effort) ? own : codexFloor(role)
 }
 
-/** A model and effort as the pane says them: `Sonnet 5.5・high`, `6.1 Sol・xhigh`; a Claude model that takes no effort, by its name alone. */
-export const pickSaid = (engine: 'claude' | 'codex', pick: { model: string; effort: string }): string =>
-  engine === 'codex' ? `${codexLabel(pick.model)}・${pick.effort}` : claudeEfforts(pick.model).length === 0 ? labelOf(pick.model) : `${labelOf(pick.model)}・${fitEffort(pick.model, pick.effort) ?? pick.effort}`
+/** A model and effort as the pane says them: `Sonnet 5.5・high`, `6.1 Sol・xhigh`; a model that takes no effort (Haiku 4.5, Cursor's, Antigravity's), by its name alone. */
+export const pickSaid = (engine: 'claude' | 'codex' | 'cursor' | 'agy', pick: { model: string; effort: string }): string =>
+  engine === 'cursor'
+    ? cursorLabel(pick.model)
+    : engine === 'agy'
+      ? agyLabel(pick.model)
+    : engine === 'codex'
+      ? `${codexLabel(pick.model)}・${pick.effort}`
+      : claudeEfforts(pick.model).length === 0
+        ? labelOf(pick.model)
+        : `${labelOf(pick.model)}・${fitEffort(pick.model, pick.effort) ?? pick.effort}`
+
+/**
+ * The Cursor models crew runs, by the slug `cursor-agent --model` takes: only
+ * the full-stack's first try at a task, on the model the evaluation picked.
+ * Cursor's own effort is none crew sets.
+ */
+export const CURSOR_MODELS: readonly { slug: string; label: string }[] = [{ slug: 'composer-2.5', label: 'Composer 2.5' }]
+
+/** A Cursor model's name as the pane says it: `Composer 2.5`. */
+export const cursorLabel = (slug: string): string => CURSOR_MODELS.find(m => m.slug === slug)?.label ?? slug
 
 /** The role's floor, said as `Sonnet 5.5・high`, when a tuning would go below it on its engine; undefined when it keeps to it. */
 export const floorOf = (role: RoleId, tuning: Tuning, floors: Floors = {}): string | undefined => {
@@ -308,14 +387,18 @@ export const CLAUDE_FLOORS: Readonly<Record<RoleId, { model: Model; effort: Effo
 export const limitsByTier = (): string => TIERS.map(t => `${TIER_NAMES[t]} ${Math.round(BY_TIER[t].limit / 1000)}K`).join(' · ')
 
 /**
- * The model, effort and context limit a role runs a task of this tier on.
- * `beyond` is an XL task that failed again: Fable at xhigh. `floor`, the
- * person's, stands in for the role's own.
+ * The model, effort and context limit a job runs a task of this tier on: its
+ * ladder's model, the tier's effort and limit. `beyond` is work that failed
+ * again, one step up: an ordinary task (易, 中) to the hard step at 難's
+ * effort, a hard one past the ladder at xhigh. `floor`, the person's, stands
+ * in for the role's own.
  */
-export const routeFor = (role: RoleId, tier: Tier, options: { beyond?: boolean; floor?: { model: string; effort: string } } = {}): Route => {
-  const base = options.beyond === true ? { model: 'fable' as const, effort: 'xhigh' as const, limit: 256_000 } : BY_TIER[tier]
+export const routeFor = (job: Job, tier: Tier, options: { beyond?: boolean; floor?: { model: string; effort: string } } = {}): Route => {
+  const ladder = LADDERS[job]
+  const hard = tier === 'L' || tier === 'XL'
+  const base = options.beyond !== true ? { model: hard ? ladder.hard : ladder.easy, ...BY_TIER[tier] } : hard ? { model: ladder.beyond, effort: 'xhigh' as const, limit: 256_000 } : { model: ladder.hard, ...BY_TIER.L }
   const own = options.floor
-  const floor = own !== undefined && isClaudeModel(own.model) && EFFORTS.includes(own.effort as Effort) ? { model: own.model, effort: own.effort as Effort } : FLOORS[role]
+  const floor = own !== undefined && isClaudeModel(own.model) && EFFORTS.includes(own.effort as Effort) ? { model: own.model, effort: own.effort as Effort } : FLOORS[jobRole(job)]
   // A floor on an older generation holds its family there: work that climbs to that family runs the generation the person picked.
   const model = strongerClaude(floor.model, base.model)
   return {
@@ -325,6 +408,7 @@ export const routeFor = (role: RoleId, tier: Tier, options: { beyond?: boolean; 
     effort: higher(EFFORTS, base.effort, floor.effort),
     limit: base.limit,
     ...(options.beyond === true ? { beyond: true as const } : {}),
+    ...(job === 'review' ? { review: true as const } : {}),
   }
 }
 
@@ -407,18 +491,20 @@ export const codexRouteFor = (floor: { model: string; effort: string }, tier: Ti
 }
 
 /**
- * The steps a role climbs on an engine, from easy work to the hardest that
- * failed again, said as `易–中 6.1 Terra・high · 難 6.1 Sol・high · 極難 xhigh · 再失敗 6 Astra・xhigh`
- * (the generation said, as older ones are offered too): tiers that run the same are said once,
- * and a step on the model before it says its effort alone.
+ * The steps a role climbs on an engine, from easy work to the hardest, said as
+ * `易–中 6.1 Terra・high · 難 6.1 Sol・high · 極難 xhigh` (the generation said,
+ * as older ones are offered too): tiers that run the same are said once, and a
+ * step on the model before it says its effort alone. On Claude, the
+ * full-stack's work sent back twice and a review crew asks again for its
+ * verdict climb one step past their tier, said last: `退回兩次後 易–中 Fable 5.2・high、難–極難 Opus 5.5・xhigh`.
  */
-export const ladderOf = (role: RoleId, engine: 'claude' | 'codex', floor?: { model: string; effort: string }): string => {
+export const ladderOf = (job: Job, engine: 'claude' | 'codex', floor?: { model: string; effort: string }): string => {
   const at = (tier: Tier, beyond: boolean): { model: string; effort: string } => {
     if (engine === 'claude') {
-      const r = routeFor(role, tier, { beyond, ...(floor === undefined ? {} : { floor }) })
+      const r = routeFor(job, tier, { beyond, ...(floor === undefined ? {} : { floor }) })
       return { model: r.label, effort: r.effort }
     }
-    const r = codexRouteFor(floor ?? codexFloor(role), tier, { beyond })
+    const r = codexRouteFor(floor ?? codexFloor(jobRole(job)), tier, { beyond })
     return { model: codexLabel(r.model), effort: r.effort }
   }
   const steps: { name: string; model: string; effort: string }[] = []
@@ -431,25 +517,31 @@ export const ladderOf = (role: RoleId, engine: 'claude' | 'codex', floor?: { mod
     steps.push({ name: from === tier ? TIER_NAMES[tier] : `${TIER_NAMES[from]}–${TIER_NAMES[tier]}`, ...here })
     if (next !== undefined) from = next
   })
-  steps.push({ name: '再失敗', ...at('XL', true) })
-  return steps.map((s, i) => `${s.name} ${i > 0 && steps[i - 1]?.model === s.model ? s.effort : `${s.model}・${s.effort}`}`).join(' · ')
+  const tiers = steps.map((s, i) => `${s.name} ${i > 0 && steps[i - 1]?.model === s.model ? s.effort : `${s.model}・${s.effort}`}`)
+  // Nothing else climbs past its tier: other work climbs by its tier (tierFor), and work on Codex not at all.
+  if (engine !== 'claude' || (job !== 'fullstack' && job !== 'review')) return tiers.join(' · ')
+  const easy = at('M', true)
+  const hard = at('XL', true)
+  const climb = easy.model === hard.model && easy.effort === hard.effort ? `${hard.model}・${hard.effort}` : `易–中 ${easy.model}・${easy.effort}、難–極難 ${hard.model}・${hard.effort}`
+  return [...tiers, `${job === 'review' ? '沒送結論時' : '退回兩次後'} ${climb}`].join(' · ')
 }
 
-/** The engine, model and effort a role's next piece of work runs on. */
-export type EnginePick = { engine: 'claude' | 'codex'; model: string; label: string; effort: string }
+/** The engine, model and effort a role's next piece of work runs on: on Cursor, its model alone (`effort` ''). */
+export type EnginePick = { engine: 'claude' | 'codex' | 'cursor' | 'agy'; model: string; label: string; effort: string }
 
 /**
  * Where a role on auto runs a task of this tier: on the engine the brain
  * picked (Claude until it does), from the role's floor there up the tiers. A
  * model or effort the brain set holds the role there, never below its floor;
- * an XL task that failed again climbs past it all the same.
+ * work that failed again climbs a step all the same.
  */
-export const autoPick = (role: RoleId, tier: Tier, floors: Floors, tuning: Tuning | undefined, options: { beyond?: boolean; engine?: 'claude' | 'codex' } = {}): EnginePick => {
-  // The brain's move first, then the engine the person set the role on, then crew's default.
-  const engine = tuning?.engine ?? options.engine ?? 'claude'
-  const beyond = options.beyond === true
-  const floor = floorFor(role, engine, floors)
-  const routed = engine === 'codex' ? codexRouteFor(floor, tier, { beyond }) : routeFor(role, tier, { beyond, floor })
+export const autoPick = (job: Job, tier: Tier, floors: Floors, tuning: Tuning | undefined, options: { beyond?: boolean; engine?: 'claude' | 'codex' | 'cursor' | 'agy' } = {}): EnginePick & { engine: 'claude' | 'codex' } => {
+  // The brain's move first, then the engine the person set the role on, then crew's default. A role set to Cursor or Antigravity is on Claude here: their turn is cursorPick's and agyPick's, and what they do not take is the table's next step, on Claude.
+  const engine = tuning?.engine ?? (options.engine === 'cursor' || options.engine === 'agy' ? undefined : options.engine) ?? 'claude'
+  // Work on Codex never climbs past its tier, as before crew's evaluation: the climb is the Claude ladder's.
+  const beyond = options.beyond === true && engine !== 'codex'
+  const floor = floorFor(jobRole(job), engine, floors)
+  const routed = engine === 'codex' ? codexRouteFor(floor, tier, { beyond }) : routeFor(job, tier, { beyond, floor })
   const offered = (model: string): boolean => (engine === 'codex' ? codexRank(model) >= 0 : isClaudeModel(model))
   // The brain's model holds the role there, never below the floor; of one family, the brain's pick, unless it is an older generation than the floor's.
   const model =
@@ -464,10 +556,14 @@ export const autoPick = (role: RoleId, tier: Tier, floors: Floors, tuning: Tunin
   return { engine, model, label: engine === 'codex' ? codexLabel(model) : labelOf(model), effort }
 }
 
-/** Whether a pick runs higher than another on the same engine: a stronger model, or the same model at a higher effort. A Claude model of an older generation stands where its family's newest does. */
-export const isClimb = (next: { engine: 'claude' | 'codex'; model: string; effort: string }, from: { model: string; effort: string }): boolean => {
-  const at = (model: string): number => (next.engine === 'codex' ? codexRank(model) : MODELS.indexOf(ladderModel(model) ?? ('' as Model)))
-  const a = at(next.model)
-  const b = at(from.model)
-  return a !== b ? a > b : EFFORTS.indexOf(next.effort as Effort) > EFFORTS.indexOf(from.effort as Effort)
+/**
+ * Whether a climb past the routing table moves a role off what it ran: any
+ * other model on the engine, or the same model at a higher effort. The rank
+ * is not asked, as the table's step past Fable for hard work is Opus, which
+ * crew ranks below it. A Claude model of an older generation stands where its
+ * family's newest does.
+ */
+export const isMove = (next: { engine: 'claude' | 'codex' | 'cursor' | 'agy'; model: string; effort: string }, from: { model: string; effort: string }): boolean => {
+  const family = (model: string): string => (next.engine === 'claude' ? (ladderModel(model) ?? model) : model)
+  return family(next.model) !== family(from.model) || EFFORTS.indexOf(next.effort as Effort) > EFFORTS.indexOf(from.effort as Effort)
 }

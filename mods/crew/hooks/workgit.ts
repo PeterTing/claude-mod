@@ -9,6 +9,7 @@ import { atom, read } from 'claude-code'
 
 import type { Tracker } from './board'
 import { prdTasksOf } from './board'
+import { sizeTold } from './boardsize'
 import { decisionsOf, withDecisions } from './designs'
 import type { FeatureWork } from './feature'
 import { BASE, BASE_IN, branchesOf, featureBranchOf, featureOf, featureOn, intoOf, legacyIn, NEED_IN, perFeature, ranOn, readFeatures, splitOn, withRanOn } from './feature'
@@ -74,6 +75,8 @@ import {
   testsDetach,
   toast,
 } from './register'
+import { REMOTE_ENV } from './staging'
+import { keptNote } from './sweep'
 import { syslog } from './syslog'
 import { mergedTasksIn, withBaseUntested } from './untested'
 import { withVerify } from './verify'
@@ -283,7 +286,8 @@ export const stay = (branch: string, why: string): false => (stayed.set(branch, 
 export async function fetchOne($: any, remote: string, branch: string): Promise<boolean> {
   // GIT_SSH_COMMAND wins over core.sshCommand by itself; GIT_SSH does not: only whether it is set is read.
   const own = (await git($, ['config', '--get', 'core.sshCommand'])).exitCode === 0 || (await $.process.run(['printenv', 'GIT_SSH'], { ...atRoot(), timeoutMs: 5_000 }).then((r: { exitCode: number }) => r.exitCode === 0, () => false))
-  return $.process.run(fetchArgv(files.root, remote, branch, own), { ...atRoot(), timeoutMs: 60_000, env: { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } }).then((r: { exitCode: number }) => r.exitCode === 0, () => false)
+  // REMOTE_ENV, as crew's other reads of the remote: no askpass window either (a GIT_ASKPASS the person set, HTTPS with no credential kept).
+  return $.process.run(fetchArgv(files.root, remote, branch, own), { ...atRoot(), timeoutMs: 60_000, env: REMOTE_ENV }).then((r: { exitCode: number }) => r.exitCode === 0, () => false)
 }
 
 /** Told once a load: an earlier PRD's work this PRD's branch does not start from (leftOut). */
@@ -595,13 +599,17 @@ export async function tidyTask($: any, path: string, task: string, dir: string) 
       // A session that cannot say where it is: crew tidies as before.
     }
     if (here !== '' && (here === kept.dir || here.startsWith(`${kept.dir}/`))) {
-      await note($, { kind: 'workdir', kept: kept.dir, task, why: 'session-cwd' })
+      await keptNote($, kept.dir, task, 'session-cwd')
       return
     }
     if ((await gitIn($, dir, ['worktree', 'remove', kept.dir])).exitCode !== 0) {
       // Refused for what the person's prep left there alone (a link to the packages): nothing of anyone's work goes with it.
       const status = await gitIn($, kept.dir, ['status', '--porcelain'])
-      if (status.exitCode !== 0 || status.stdout.trim() === '' || (await changesIn($, kept.dir, status.stdout)).length > 0) return
+      if (status.exitCode !== 0 || status.stdout.trim() === '' || (await changesIn($, kept.dir, status.stdout)).length > 0) {
+        // Why it stays is noted: crew looks at it again after later merges and on 接續 (sweep.ts).
+        await keptNote($, kept.dir, task, status.exitCode === 0 && status.stdout.trim() !== '' ? 'changes' : 'git')
+        return
+      }
       if ((await gitIn($, dir, ['worktree', 'remove', '--force', kept.dir])).exitCode !== 0) return
     }
     // Run in crew's worktree, `-d` deletes only a branch crew's branch holds all of; one merged into a feature's, only once that holds all of it.
@@ -646,14 +654,18 @@ export function earlierWork($: any, path: string, board: Tracker) {
  * when crew first saw it, and stays seen through a merge or a deleted branch.
  * The tech lead's reviews of those commits come from crew's record too: the
  * board's marks follow crew's record, not what the board was given.
+ *
+ * False when the board would not take the marks for its size (boardsize.ts):
+ * the board then lacks what crew saw, and whoever goes on from it must not
+ * take a commit crew could not mark for one that was never made.
  */
-export async function syncCommits($: any) {
+export async function syncCommits($: any): Promise<boolean> {
   const l = await read($, live)
-  if (l.prdPath === null) return
+  if (l.prdPath === null) return true
   const path = relativeOf(l.prdPath)
   try {
     // A board aligned to another PRD carries that PRD's marks: crew's record of its own PRD holds none of them, and would take them all off.
-    if (alignedElsewhere(await loadBoard($), path)) return
+    if (alignedElsewhere(await loadBoard($), path)) return true
     const work = await loadWork($, path)
     let commits: { sha: string; ids: string[] }[] = []
     // The branch's newest commit: a test run on an older one is out of date.
@@ -739,8 +751,11 @@ export async function syncCommits($: any) {
       return next === null ? { value: undefined } : { board: next, value: undefined }
     })
   } catch (err) {
+    // Refused for the board's size: crew said so itself, and the marks are not on the board.
+    if (sizeTold(err)) return false
     if (!(err instanceof BoardRefused)) syslog($, `crew: could not read the commits: ${String(err)}`, { to: 'debug' })
   }
+  return true
 }
 
 /**

@@ -72,7 +72,22 @@ describe('crew memory', () => {
     expect(w.disk.get(MEMORIES)).not.toMatch(/hunter2/)
     expect(w.disk.get(LOG)).toMatch(/memory/)
     expect(w.disk.get(LOG)).not.toMatch(/hunter2/)
-    expect(w.disk.get(`${ROOT}/.crew/.gitignore`)).toBe('usage/\nlog/\nwork/\nruns/\ncodex/\nshelved/\ndesigns/*/index.html\ndesigns/*/data.json\ndesigns/*/prd.json\nqa-shots/\ndesigns/*/checks/\ndesigns/*/acceptance.json\ntrails/\nuploads/\nsession.json\nwriter.json\n')
+    expect(w.disk.get(`${ROOT}/.crew/.gitignore`)).toBe('usage/\nlog/\nwork/\nruns/\ncodex/\nshelved/\ndesigns/*/index.html\ndesigns/*/web.html\ndesigns/*/data.json\ndesigns/*/prd.json\nqa-shots/\ndesigns/*/checks/\ndesigns/*/acceptance.json\ntrails/\nuploads/\nsession.json\nwriter.json\nhelm/\n')
+  })
+
+  test('keeps a line of the memories file it cannot read when it saves another memory', async ($, on) => {
+    const w = world($, on)
+    await start($)
+    await $.command.run(command('start docs/PRD.md'))
+    const kept = JSON.stringify({ id: 'MEM-001', type: 'MEM', text: '舊的', refs: [], roles: [], source: 'pm', t: 1 })
+    const broken = '{"id":"DEC-009","type":"DEC","text":"只做月'
+    const newer = JSON.stringify({ id: 'DEC-010', type: 'RULE', text: '較新版本寫的', refs: [], roles: [], source: 'person', t: 2 })
+    w.disk.set(MEMORIES, `${kept}\n${broken}\n${newer}\n`)
+    await save($, 'a-pm-1', { type: 'MEM', text: '取消後到期日以台北時間計算' })
+    const lines = (w.disk.get(MEMORIES) ?? '').split('\n')
+    expect(lines).toContain(broken)
+    expect(lines).toContain(newer)
+    expect(memories(w.disk).map(m => m.id)).toEqual(['MEM-001', 'MEM-002'])
   })
 
   test('leaves the person’s decisions and preferences for the person to change', async ($, on) => {

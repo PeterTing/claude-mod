@@ -24,6 +24,9 @@ export const PRD = '# 會員訂閱\n\n使用者可以選月繳方案，可以隨
 
 export type Spawn = { subagentType: string; name?: string; description: string; model?: string; prompt: string; cwd?: string }
 
+/** One step of a run on the test world's agy, after its lines (see agyCli). */
+export type AgyStep = { out: string[] } | { err: string[] } | { sleep: number } | { untilKilled: true }
+
 /** The world a test made last: what `build` commits into. */
 const current: {
   commit?: (subject: string, branch?: string) => string
@@ -51,7 +54,23 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
   const clock = mock.clock(timed, { now: NOW })
   /** crew's own store, which outlives sessions and is not in the repo. */
   // One agent at a time unless a test sets more: crew's flow on its own branch, as before builds ran side by side.
-  const store = new Map<string, unknown>([
+  /**
+   * Each key's version, as Claude Code's store keeps one: any write moves it on (a large number, compared only for equality),
+   * a delete clears it. A test that writes the store itself moves it on too. `versions.on` false: a store that answers with
+   * none, as an older Claude Code's, where crew does not tell its sessions apart.
+   */
+  const versions = Object.assign(new Map<string, number>(), { on: true, next: 1_000 })
+  const store = new (class extends Map<string, unknown> {
+    override set(key: string, value: unknown) {
+      versions.next += 7
+      versions.set(key, versions.next)
+      return super.set(key, value)
+    }
+    override delete(key: string) {
+      versions.delete(key)
+      return super.delete(key)
+    }
+  })([
     [`tests:${ROOT}`, { argv: ['npm', 'test'] }],
     [`settings:${ROOT}`, { agents: 1 }],
     // The Codex module on, as the tests of Codex's work expect; the module's own tests turn it off.
@@ -69,22 +88,39 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
       slow.key.held += 1
       await clock.sleep(ms)
     }
+    // A versioned read has the version beside the value; a store that keeps none answers with none.
+    if ((e as { isVersioned?: boolean }).isVersioned === true) return { value: store.get(key), version: versions.on ? (versions.get(key) ?? 0) : null } as never
     return { value: store.get(key) }
   })
   on('store.set', (_$, e) => {
-    const { key, value } = e as { key: string; value: unknown }
+    const { key, value, ifVersion } = e as { key: string; value: unknown; ifVersion?: number }
     if (broken.store !== '' && key.startsWith(broken.store)) return { deny: `${broken.reason}, store '${key}'` }
+    if (ifVersion !== undefined && versions.on) {
+      // Written only while the key stands at that version (0: while unset).
+      const was = versions.get(key) ?? 0
+      if (was !== ifVersion) return { value: { isSet: false, version: was } }
+      store.set(key, JSON.parse(JSON.stringify(value)))
+      return { value: { isSet: true, version: versions.get(key) ?? 0 } }
+    }
     store.set(key, JSON.parse(JSON.stringify(value)))
     return { value: undefined }
   })
   on('store.delete', (_$, e) => {
-    store.delete((e as { key: string }).key)
+    const { key, ifVersion } = e as { key: string; ifVersion?: number }
+    if (ifVersion !== undefined && versions.on) {
+      const was = versions.get(key) ?? 0
+      if (was !== ifVersion) return { value: { isDeleted: false, version: was } }
+      store.delete(key)
+      return { value: { isDeleted: true, version: 0 } }
+    }
+    store.delete(key)
     return { value: undefined }
   })
   on('store.keys', () => ({ value: [...store.keys()] }))
-  /** The environment crew reads: none set unless a test sets them, but for crew's web page, which tests do not start unless they ask (`web`). */
+  /** The environment crew reads: none set unless a test sets them, but for crew's web page, which tests do not start unless they ask (`web`), and TZ. */
   // Each feature on a branch of its own only for a test that turns it on: the others keep the PRD's one branch.
-  const env = new Map<string, string>([...(webOn ? [] : ([['CREW_WEB', 'off']] as const)), ...(splitOn ? [] : ([['CREW_SPLIT', 'off']] as const))])
+  // crew's day goes by TZ: UTC unless a test sets another zone, so no test's 今日 depends on the zone of the machine running it.
+  const env = new Map<string, string>([['TZ', 'UTC'], ...(webOn ? [] : ([['CREW_WEB', 'off']] as const)), ...(splitOn ? [] : ([['CREW_SPLIT', 'off']] as const))])
   /**
    * crew's web page, for a test that turns it on: its server (web/server.py)
    * played by the test, ready at once on a port of its own, saying the lines
@@ -93,6 +129,9 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
    */
   const web = {
     started: 0,
+    /** How many of its servers crew stopped (its loop left, as a stop or a new start does), and the port each start asked for. */
+    ended: 0,
+    ports: [] as number[],
     lines: [] as string[],
     wake: undefined as (() => void) | undefined,
     posts: [] as { url: string; body: string }[],
@@ -163,6 +202,8 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
     stops: [] as { argv: string[]; cwd?: string; env?: Record<string, string> }[],
     /** How long after crew starts it the app takes to answer (the clock's ms): 0, at once. */
     upDelay: 0,
+    /** /bin/cp ends with exit 1 and copies nothing, as on a full disk or a folder crew may not write. */
+    cpFails: false,
   }
   const replies: string[] = []
   /** A path with every link on the way followed, as the file system resolves it. */
@@ -184,6 +225,12 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
     repo: true,
     branches: new Map<string, { sha: string; subject: string; files?: string[]; parents?: string[]; tree?: string; has?: string[] }[]>([['HEAD', [{ sha: 'c0ffee'.padEnd(40, '0'), subject: 'init' }]]]),
     worktrees: new Map<string, string>(),
+    /**
+     * Each worktree added gets an entry of its own under the repo's .git/worktrees, named for its folder and naming it
+     * back, as git makes them: for a test where an outside engine works in more than one worktree. Off (the default),
+     * every worktree's `.git` names the one entry `x`, which a test names back itself.
+     */
+    entries: false,
     /** What `git rev-parse --git-common-dir` says: the main repo's .git. None (the default), and git says it cannot. */
     common: '',
     commands: [] as string[][],
@@ -195,6 +242,16 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
     unreadable: '',
     /** Worktrees whose next `git worktree add` fails, with what git says: once each. */
     addFails: new Map<string, string>(),
+    /** Worktrees `git worktree move` refuses, with what git says (locked, a submodule in it). */
+    moveFails: new Map<string, string>(),
+    /**
+     * Worktrees whose next `git worktree remove` is cut part way (killed past its time, exit 143): one file under it
+     * goes, `lost` its `.git` too, and git's entry stays. `denied`, as git does with a file it may not delete (a read-only
+     * folder): one file goes, git's entry too, the `.git` file and the rest stay, and it fails (exit 255).
+     */
+    removeCut: new Map<string, 'kept' | 'lost' | 'denied'>(),
+    /** `git worktree add <dir> <branch>` refused, as git does, while another worktree is on that branch. Off: every add goes. */
+    addHeld: false,
     /** What it says in the person's checkout. */
     checkout: '',
     /** The checkout's branch, as `git symbolic-ref HEAD` says it. */
@@ -212,6 +269,8 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
     conflicted: [] as string[],
     /** Refs crew keeps of its own outside the branches (refs/crew/shelf/...), with the commit each points at. */
     refs: new Map<string, string>(),
+    /** Branches `git update-ref` cannot move, with what git says (a .lock a git killed past its time left): they stay where they are. */
+    refFails: new Map<string, string>(),
     /** What `git stash create` set aside, by the commit it made: what `git status` said then, less what `git add` left out. */
     stashed: new Map<string, string>(),
     /** The commit each of those was made on. */
@@ -267,12 +326,81 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
    * `during`, what happens elsewhere while one runs (the person pressing something in another session).
    */
   const codexCli = { version: '', loggedIn: true, models: '', doctor: '', doctorMs: 0, calls: [] as string[][], atDoctor: [] as unknown[], during: undefined as ((argv: string[]) => void) | undefined }
+  /**
+   * crew's own Cursor (cursor-agent), as a test sets it: no version, none on
+   * this machine. Its checks (`--version`, `status`) and its runs, each with
+   * the env crew gave it; a run prints what `answer` gives for it (stream-json
+   * lines, stderr, an exit code), and with no answer prints nothing and fails.
+   * One that `hangs` prints what it has and then neither writes nor ends (the
+   * network gone, a prompt no one answers) till crew closes its stream:
+   * `hanging` counts those still open. `gap`: the clock's ms before each of
+   * its lines (a run at a long build between them). `left`: what a run left
+   * running in its worktree out of its process group (a daemon), as lsof and
+   * ps show it (its folder `dir`, its parent launchd), till crew kills it.
+   */
+  const cursorCli = {
+    version: '',
+    loggedIn: true,
+    calls: [] as { argv: string[]; env?: Record<string, string> }[],
+    /** Each run's argv, where it ran, its env, and the group script crew ran it in. */
+    runs: [] as { argv: string[]; cwd?: string; env?: Record<string, string>; script?: string }[],
+    answer: undefined as ((argv: readonly string[], cwd: string | undefined) => { lines?: string[]; stderr?: string; code?: number; hangs?: true; gap?: number } | undefined) | undefined,
+    hanging: 0,
+    left: { dir: '', pids: [] as string[], killed: [] as string[] },
+  }
+  /**
+   * crew's own Antigravity (agy): what `agy models` and `agy usage` print
+   * (`models` empty, or `signedOut`, is agy saying to sign in; a command that
+   * is not on the disk does not start), and each role's run, which `answer`
+   * answers as Cursor's does. Each call and run keeps the agy argv, its env,
+   * the variables the shell in front of it takes out (`unset`) and the group
+   * script crew ran it in (`script`).
+   *
+   * A run's `steps`, after its `lines`, in order: `out` lines on stdout, `err`
+   * pieces on stderr as they are (a line may be cut between two), `sleep` the
+   * clock's ms, `untilKilled` neither writing nor ending till crew sends TERM
+   * to the process group of one of agy's commands (or closes its stream:
+   * `hanging` counts those waiting). A group script that says agy's pid (as
+   * crew's for agy does) prints `crew-agy-pid <pid>` first; `pid` '' prints
+   * none. `kids`: agy's processes as `pgrep -P` and `ps -o pgid=` show them;
+   * `sys`, the pgrep, ps and kill crew ran on agy's processes; `killed`, the
+   * groups it sent TERM; `fails`, the one of them that fails.
+   */
+  const agyCli = {
+    models: '',
+    signedOut: false,
+    usage: '',
+    calls: [] as { argv: string[]; env?: Record<string, string>; unset: string[] }[],
+    runs: [] as { argv: string[]; cwd?: string; env?: Record<string, string>; unset: string[]; stdin?: boolean; script?: string }[],
+    answer: undefined as ((argv: readonly string[], cwd: string | undefined) => { lines?: string[]; stderr?: string; code?: number; hangs?: true; gap?: number; steps?: AgyStep[] } | undefined) | undefined,
+    hanging: 0,
+    pid: '4100',
+    kids: [] as { pid: string; pgid: string }[],
+    sys: [] as string[][],
+    killed: [] as string[],
+    fails: '' as '' | 'pgrep' | 'ps' | 'kill',
+    /** Runs waiting till crew ends one of agy's commands. */
+    waiting: [] as (() => void)[],
+  }
+  /** The agy argv and the names `env -u` takes out, from crew's argv in front of it (`… crew-agy-env /usr/bin/env -u N … agy …`). */
+  const agyOf = (argv: readonly string[]): { argv: string[]; unset: string[] } => {
+    let i = argv.indexOf('/usr/bin/env', argv.indexOf('crew-agy-env')) + 1
+    const unset: string[] = []
+    while (argv[i] === '-u') {
+      unset.push(argv[i + 1] ?? '')
+      i += 2
+    }
+    return { argv: argv.slice(i), unset }
+  }
+  /** What crew asked osascript to open, each run's script. */
+  const opened: string[] = []
   const tests = { exitCode: 0, stdout: '', stderr: '', runs: [] as { argv: string[]; cwd?: string; env?: Record<string, string> }[], fails: '', ms: 0, leaves: '', by: new Map<string, { stdout: string; exitCode: number; cut?: true }>(), failsFor: '' }
   /**
    * GitHub's CLI as crew asks it how the CI runs on a commit stand (`gh run list --json`): what it prints and how it
    * exits; `missing`, no gh on this machine (it cannot start). `calls` holds each run's words and env. `answer`, when a
    * test sets it, answers each run by its words (crew's pull requests: list, create, view, merge; the repo's merge
-   * settings); what it leaves undefined gets the rest.
+   * settings); what it leaves undefined gets the rest. An answer with `deny` is a gh that did not run to an end, as
+   * Claude Code says it (one stopped past its time, or another error).
    */
   const gh = {
     stdout: '[]',
@@ -280,7 +408,7 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
     stderr: '',
     missing: false,
     calls: [] as { argv: string[]; env?: Record<string, string> }[],
-    answer: undefined as ((argv: readonly string[]) => { stdout?: string; exitCode?: number; stderr?: string } | undefined) | undefined,
+    answer: undefined as ((argv: readonly string[]) => { stdout?: string; exitCode?: number; stderr?: string; deny?: string } | undefined) | undefined,
   }
   /** Writes under this path fail, as on a full disk; so do writes of store keys that start with `store`, and reads of those that start with `storeReads`. */
   const broken = { writes: '', reason: 'ENOSPC: no space left on device', reads: '', store: '', storeReads: '' }
@@ -338,6 +466,42 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
     const argv = (e as { argv: string[] }).argv
     const ok = (stdout = '') => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
     const fail = (stderr = '') => ({ value: { exitCode: 1, stdout: '', stderr, isStdoutTruncated: false, isStderrTruncated: false } })
+    // agy's processes as crew looks at them, to end the background commands agy waits on: its children, each one's process group, TERM to a group.
+    const agyGroupOf = (pid: string): string | undefined => (pid === agyCli.pid ? agyCli.pid : agyCli.kids.find(k => k.pid === pid)?.pgid)
+    if (argv[0] === '/usr/bin/pgrep' || (argv[0] === '/bin/ps' && argv.length === 5 && argv[1] === '-o' && argv[2] === 'pgid=' && argv[3] === '-p' && agyGroupOf(argv[4] ?? '') !== undefined) || (argv[0] === '/bin/kill' && argv.length === 4 && argv[1] === '-TERM' && argv[2] === '--' && [agyCli.pid, ...agyCli.kids.map(k => k.pgid)].includes((argv[3] ?? '').slice(1)))) {
+      agyCli.sys.push([...argv])
+      if (argv[0] === '/usr/bin/pgrep') {
+        if (agyCli.fails === 'pgrep') return { value: { exitCode: 2, stdout: '', stderr: 'pgrep: illegal option', isStdoutTruncated: false, isStderrTruncated: false } }
+        const kids = argv[1] === '-P' && argv[2] === agyCli.pid ? agyCli.kids.map(k => k.pid) : []
+        return kids.length === 0 ? { value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } } : ok(`${kids.join('\n')}\n`)
+      }
+      if (argv[0] === '/bin/ps') return agyCli.fails === 'ps' ? fail() : ok(`${(agyGroupOf(argv[4] ?? '') ?? '').padStart(5)}\n`)
+      if (agyCli.fails === 'kill') return fail('kill: Operation not permitted')
+      const group = (argv[3] ?? '').slice(1)
+      agyCli.killed.push(group)
+      agyCli.kids = agyCli.kids.filter(k => k.pgid !== group)
+      for (const wake of agyCli.waiting.splice(0)) wake()
+      return ok()
+    }
+    // crew's own agy, asked whether it is signed in and how much of its usage is left.
+    if (argv[3] === 'crew-agy-env') {
+      const init = (e as { init?: { env?: Record<string, string> } }).init
+      const run = agyOf(argv)
+      agyCli.calls.push({ argv: run.argv, unset: run.unset, ...(init?.env === undefined ? {} : { env: { ...init.env } }) })
+      if (!disk.has(resolve(run.argv[0] ?? ''))) return { deny: `spawn ${run.argv[0] ?? ''} ENOENT` }
+      if (run.argv[1] === 'models') return ok(agyCli.signedOut || agyCli.models === '' ? 'Fetching available models...\nPlease sign in to view available models\n' : agyCli.models)
+      if (run.argv[1] === 'usage') return ok(agyCli.usage)
+      return fail(`unknown command '${run.argv[1] ?? ''}'`)
+    }
+    // crew's own Cursor, asked whether it is here and signed in.
+    if (/(^|\/)cursor-agent$/.test(argv[0] ?? '')) {
+      const init = (e as { init?: { env?: Record<string, string> } }).init
+      cursorCli.calls.push({ argv: [...argv], ...(init?.env === undefined ? {} : { env: { ...init.env } }) })
+      if (cursorCli.version === '') return { deny: `spawn ${argv[0] ?? ''} ENOENT` }
+      if (argv[1] === '--version') return ok(`${cursorCli.version}\n`)
+      if (argv[1] === 'status') return ok(cursorCli.loggedIn ? '✓ Logged in as someone\n' : 'Not logged in\n')
+      return fail(`unknown command '${argv[1] ?? ''}'`)
+    }
     // crew keeps the Mac awake while it works: not the person's command, nor git's. Ending at once, it is not tried again.
     if (argv[0] === '/usr/bin/caffeinate') {
       awake.push([...argv])
@@ -366,6 +530,18 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
         slow.run.held += 1
         await clock.sleep(ms)
       }
+      // What a Cursor run left running in its worktree: lsof names its folder, ps says launchd holds it and that it just started, kill ends it.
+      if (cursorCli.left.pids.length > 0) {
+        const { left } = cursorCli
+        if (argv[0] === '/usr/sbin/lsof' && argv.includes('pn')) return ok(left.pids.map(p => `p${p}\nn${left.dir}\n`).join(''))
+        if (argv[0] === '/bin/ps' && argv.includes('-A')) return ok(left.pids.map(p => `${p} 1 ${p} 00:01\n`).join(''))
+        const target = (argv[argv.length - 1] ?? '').replace(/^-/, '')
+        if (argv[0] === '/bin/kill' && left.pids.includes(target)) {
+          left.pids = left.pids.filter(p => p !== target)
+          left.killed.push(target)
+          return ok()
+        }
+      }
       if (argv[0] === '/usr/bin/curl') return app.up ? ok('200') : { value: { exitCode: 7, stdout: '000', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
       // Every listener, for the ports in use; or the ids listening on the app's port.
       if (argv[0] === '/usr/sbin/lsof' && argv.includes('-Fn')) return ok(app.ports.map((port, i) => `p${9000 + i}\nn*:${port}\n`).join(''))
@@ -384,6 +560,7 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
         return ok()
       }
       if (argv[0] === '/bin/cp') {
+        if (app.cpFails) return fail('cp: No space left on device')
         const [from = '', to = ''] = argv.slice(-2)
         const v = disk.get(from)
         if (v !== undefined) disk.set(to, v)
@@ -418,6 +595,7 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
       gh.calls.push({ argv: [...argv], ...(runInit?.env === undefined ? {} : { env: { ...runInit.env } }) })
       if (gh.missing) return { deny: 'spawn gh ENOENT' }
       const said = gh.answer?.(argv)
+      if (said?.deny !== undefined) return { deny: said.deny }
       if (said !== undefined) return { value: { exitCode: said.exitCode ?? 0, stdout: said.stdout ?? '', stderr: said.stderr ?? '', isStdoutTruncated: false, isStderrTruncated: false } }
       return { value: { exitCode: gh.exitCode, stdout: gh.stdout, stderr: gh.stderr, isStdoutTruncated: false, isStderrTruncated: false } }
     }
@@ -427,6 +605,8 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
       return { value: { exitCode: value === undefined ? 1 : 0, stdout: value === undefined ? '' : `${value}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     git.commands.push([...argv])
+    // What crew asks the Mac's browser to open (`open location "<url>"` through osascript), kept by its words; the run goes on as before.
+    if (argv[0] === 'osascript') opened.push(String((e as { init?: { stdin?: string } }).init?.stdin ?? ''))
     if (argv[0] !== 'git') {
       // Anything but git is the person's test command.
       const init = (e as { init?: { cwd?: string; env?: Record<string, string> } }).init
@@ -449,7 +629,22 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
     if (argv[at] !== '-C') return fail('no -C')
     const dir = argv[at + 1] ?? ''
     // `worktree add --quiet` adds as `worktree add` does, only without its progress lines.
-    const given = argv.slice(at + 2)
+    // A worktree's git crew hardens (`--git-dir=` its entry under the main repo's .git/worktrees, `--work-tree=` the folder) runs as the same git in that folder.
+    const lead: string[] = []
+    for (const x of argv.slice(at + 2)) {
+      if (lead.length >= 2 || !/^--(git-dir|work-tree)=/.test(x)) break
+      lead.push(x)
+    }
+    const tree = lead.find(x => x.startsWith('--work-tree='))?.slice('--work-tree='.length)
+    const entry = lead.find(x => x.startsWith('--git-dir='))?.slice('--git-dir='.length)
+    if (tree !== undefined && tree !== dir) return fail(`--work-tree ${tree} is not ${dir}`)
+    if (entry !== undefined && (git.common === '' || !entry.startsWith(`${git.common}/worktrees/`))) return fail(`--git-dir ${entry} is no worktree entry of ${git.common}`)
+    const said = argv.slice(at + 2 + lead.length)
+    // `-c status.showUntrackedFiles=<v>` after -C (crew's removal of an earlier PRD's worktree): the setting the git run takes, kept apart.
+    const untrackedSaid = said[0] === '-c' && (said[1] ?? '').startsWith('status.showUntrackedFiles=') ? (said[1] ?? '').slice('status.showUntrackedFiles='.length) : undefined
+    const given = untrackedSaid === undefined ? said : said.slice(2)
+    /** Whether git lists untracked files where it is not told: as the setting given, or the repo's own (`git.config`). */
+    const untrackedShown = (untrackedSaid ?? git.config.get('status.showUntrackedFiles')) !== 'no'
     const args = given[0] === 'worktree' && given[1] === 'add' ? given.filter((x, i) => i < 2 || x !== '--quiet') : given
     // `after`: only a call made once crew has read a store key starting so (`seen`), the step of one flow that comes next: another
     // reading the same ref before then goes on. (The hook does not see who called: Claude Code's own frames fill the stack it gets.)
@@ -647,6 +842,8 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
       // Moved from the commit it was at only, to the commit given and those beneath it; made only where it is not, for an empty one.
       const branch = (args[1] ?? '').replace('refs/heads/', '')
       const [to, from] = [args[2] ?? '', args[3] ?? '']
+      const stuck = git.refFails.get(branch)
+      if (stuck !== undefined) return fail(stuck)
       if (from === '' && git.branches.has(branch)) return fail(`fatal: cannot lock ref 'refs/heads/${branch}': reference already exists`)
       if (from !== '' && top(branch) !== from) return fail(`fatal: cannot lock ref 'refs/heads/${branch}': is at ${top(branch) ?? ''} but expected ${from}`)
       const line = [...git.branches.values()].find(cs => cs.some(c => c.sha === to))
@@ -726,20 +923,65 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
         git.addFails.delete(at2)
         return fail(refused)
       }
+      const holder = git.addHeld && !fresh && !detach ? [...git.worktrees].find(([p, b]) => b === branch && p !== at2) : undefined
+      if (holder !== undefined) return fail(`fatal: '${branch}' is already used by worktree at '${holder[0]}'`)
       // A worktree deleted by hand is still on git's list: refused, as git does, till that entry is removed.
       if (git.worktrees.has(at2) && !disk.has(`${at2}/.git`)) return fail(`fatal: '${at2}' is a missing but already registered worktree;\nuse 'add -f' to override, or 'prune' or 'remove' to clear`)
       git.worktrees.set(at2, branch)
-      disk.set(`${at2}/.git`, `gitdir: ${ROOT}/.git/worktrees/x`)
+      const entry = git.entries ? (at2.split('/').at(-1) ?? 'x') : 'x'
+      // Through a link on the way, as git writes it: a worktree's folder may be one.
+      disk.set(resolve(`${at2}/.git`), `gitdir: ${ROOT}/.git/worktrees/${entry}`)
+      if (git.entries) disk.set(`${ROOT}/.git/worktrees/${entry}/gitdir`, `${at2}/.git\n`)
       return ok()
     }
     if (args[0] === 'worktree' && args[1] === 'remove') {
       // Refused, as git does, while anything in it is not committed, unless forced.
       const forced = args[2] === '--force'
       const at2 = (forced ? args[3] : args[2]) ?? ''
-      if (!forced && (git.dirtyIn.get(at2) ?? git.dirty) !== '') return fail(`fatal: '${at2}' contains modified or untracked files, use --force to delete it`)
+      // git's own look is a status: ignored files never count, untracked ones as the setting says.
+      const counted = (git.dirtyIn.get(at2) ?? git.dirty)
+        .split('\n')
+        .filter(l => !l.startsWith('!! ') && !(l.startsWith('?? ') && !untrackedShown))
+        .join('\n')
+      if (!forced && counted !== '') return fail(`fatal: '${at2}' contains modified or untracked files, use --force to delete it`)
+      const cutShort = git.removeCut.get(at2)
+      if (cutShort !== undefined) {
+        git.removeCut.delete(at2)
+        const one = [...disk.keys()].find(k => k.startsWith(`${at2}/`) && k !== `${at2}/.git`)
+        if (one !== undefined) disk.delete(one)
+        if (cutShort === 'lost') disk.delete(`${at2}/.git`)
+        if (cutShort === 'denied') {
+          git.worktrees.delete(at2)
+          git.dirtyIn.delete(at2)
+          return { value: { exitCode: 255, stdout: '', stderr: `error: failed to delete '${at2}/locked': Permission denied\n`, isStdoutTruncated: false, isStderrTruncated: false } }
+        }
+        return { value: { exitCode: 143, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+      }
       git.dirtyIn.delete(at2)
       git.worktrees.delete(at2)
-      disk.delete(`${at2}/.git`)
+      // The folder goes whole, as git removes it.
+      for (const k of [...disk.keys()]) if (k.startsWith(`${at2}/`)) disk.delete(k)
+      return ok()
+    }
+    // A worktree renamed: git's entry and the folder with all it holds, to where it is said; refused for one git does not list.
+    if (args[0] === 'worktree' && args[1] === 'move') {
+      const [from = '', to = ''] = args.slice(2)
+      const refused = git.moveFails.get(from)
+      if (refused !== undefined) return fail(refused)
+      if (!git.worktrees.has(from)) return fail(`fatal: '${from}' is not a working tree`)
+      if (disk.has(to) || isDir(to)) return fail(`fatal: '${to}' already exists`)
+      git.worktrees.set(to, git.worktrees.get(from) ?? '')
+      git.worktrees.delete(from)
+      const dirty = git.dirtyIn.get(from)
+      if (dirty !== undefined) {
+        git.dirtyIn.set(to, dirty)
+        git.dirtyIn.delete(from)
+      }
+      for (const k of [...disk.keys()]) {
+        if (!k.startsWith(`${from}/`)) continue
+        disk.set(`${to}${k.slice(from.length)}`, disk.get(k) ?? '')
+        disk.delete(k)
+      }
       return ok()
     }
     // Deleted whatever it holds: crew looked first that the branch it merged into holds all of it.
@@ -821,7 +1063,19 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
       const rules = (disk.get(`${ROOT}/.crew/.gitignore`) ?? '').split('\n')
       return path.startsWith(`${ROOT}/.crew/shelved/`) && rules.includes('shelved/') ? ok() : { value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
-    if (args[0] === 'status' && args[1] === '--porcelain') return dir !== ROOT && git.unreadable !== '' ? fail(git.unreadable) : ok(dir === ROOT ? git.checkout : (git.dirtyIn.get(dir) ?? git.dirty))
+    if (args[0] === 'status' && args[1] === '--porcelain') {
+      if (dir !== ROOT && git.unreadable !== '') return fail(git.unreadable)
+      if (dir === ROOT) return ok(git.checkout)
+      // Ignored files only when asked; untracked ones (and so ignored ones) as `--untracked-files` or the setting says.
+      const untracked = args.includes('--untracked-files=normal') || args.includes('--untracked-files=all') || untrackedShown
+      const ignored = args.some(a => a === '--ignored' || a.startsWith('--ignored='))
+      return ok(
+        (git.dirtyIn.get(dir) ?? git.dirty)
+          .split('\n')
+          .filter(l => !(l.startsWith('!! ') && !(ignored && untracked)) && !(l.startsWith('?? ') && !untracked))
+          .join('\n'),
+      )
+    }
     if (args[0] === 'grep') {
       if (git.grep === '') return fail()
       // With -l, git names each file once (a NUL after each with -z): the paths before each line's NUL.
@@ -991,19 +1245,32 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
   const slow = { ms: 0, store: 0, stat: { path: '', ms: 0 }, write: { path: '', ms: 0 }, writes: { prefix: '', ms: 0 }, git: { has: '', ms: 0, held: 0 } as { has: string; ms: number; held: number; after?: string; seen?: boolean; looks?: number; at?: number }, key: { prefix: '', ms: 0, held: 0 }, run: { argv0: '', ms: 0, held: 0 } }
   /** How many times each file was read. */
   const reads = new Map<string, number>()
+  /** Whether a file's text is past what one read or write takes, as Claude Code's own file system has it: over 4 MiB of UTF-8 rejects. */
+  const FS_MAX_BYTES = 4 * 1024 * 1024
+  const pastFsMax = (text: string): boolean => text.length * 3 > FS_MAX_BYTES && new TextEncoder().encode(text).length > FS_MAX_BYTES
   on('fs.read', async (_$, e) => {
     reads.set(e.path, (reads.get(e.path) ?? 0) + 1)
     if (broken.reads !== '' && e.path.startsWith(broken.reads)) return { deny: `EACCES: permission denied, open '${e.path}'` }
     if (slow.ms > 0 && e.path.endsWith('.md')) await clock.sleep(slow.ms)
+    if (pastFsMax(disk.get(resolve(e.path)) ?? '')) return { deny: `fs.read: '${e.path}' is over 4 MiB` }
     return disk.has(resolve(e.path)) ? { value: disk.get(resolve(e.path)) ?? '' } : { deny: `ENOENT ${e.path}` }
   })
   on('fs.write', async (_$, e) => {
     if (broken.writes !== '' && e.path.startsWith(broken.writes)) return { deny: `${broken.reason}, write '${e.path}'` }
+    if (pastFsMax(e.text)) return { deny: `fs.write: '${e.path}' is over 4 MiB` }
     if (slow.write.ms > 0 && e.path === slow.write.path) await clock.sleep(slow.write.ms)
     // Every write under a path, by its start: a file named by the time crew writes it.
     if (slow.writes.ms > 0 && slow.writes.prefix !== '' && e.path.startsWith(slow.writes.prefix)) await clock.sleep(slow.writes.ms)
     // Writes follow links, as a real file system's do.
     disk.set(resolve(e.path), e.text)
+    return { value: undefined }
+  })
+  on('fs.rename', async (_$, e) => {
+    if (broken.writes !== '' && (e.from.startsWith(broken.writes) || e.to.startsWith(broken.writes))) return { deny: `${broken.reason}, rename '${e.from}'` }
+    const from = resolve(e.from)
+    if (!disk.has(from)) return { deny: `ENOENT ${e.from}` }
+    disk.set(resolve(e.to), disk.get(from) ?? '')
+    disk.delete(from)
     return { value: undefined }
   })
   on('fs.stat', async (_$, e) => {
@@ -1014,7 +1281,8 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
     if (!disk.has(real) && !isDir(real)) return { deny: `ENOENT ${e.path}` }
     const text = disk.get(real) ?? ''
     const mtimeMs = written.get(real) ?? 0
-    return { value: { kind: isDir(real) ? ('dir' as const) : ('file' as const), size: text.length, mtimeMs, isLink: links.has(e.path), ...(e.resolve ? { realPath: real } : {}) } }
+    // In bytes, as a real file system's: crew compares it with the bytes it wrote (today's log).
+    return { value: { kind: isDir(real) ? ('dir' as const) : ('file' as const), size: new TextEncoder().encode(text).length, mtimeMs, isLink: links.has(e.path), ...(e.resolve ? { realPath: real } : {}) } }
   })
   on('fs.list', (_$, e) => {
     const dir = e.path.endsWith('/') ? e.path : `${e.path}/`
@@ -1129,11 +1397,73 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
   current.disk = disk
   current.store = store
   // The app crew starts: it answers once started, prints a line, and runs till crew stops it.
-  on('process.spawn', async function* (_$, e) {
-    const req = e as { argv: readonly string[]; cwd?: string; env?: Record<string, string> }
+  on('process.spawn', async function* (_$, e, next) {
+    const req = e as { argv: readonly string[]; cwd?: string; env?: Record<string, string>; input?: unknown }
+    // A role's run on crew's agy, in its process group: what the test has it print, as Cursor's.
+    if (req.argv.includes('crew-agy')) {
+      const run = agyOf(req.argv)
+      agyCli.runs.push({ argv: run.argv, unset: run.unset, ...(req.cwd === undefined ? {} : { cwd: req.cwd }), ...(req.env === undefined ? {} : { env: { ...req.env } }), ...(req.input === undefined ? {} : { stdin: true }), script: req.argv[2] ?? '' })
+      if (!disk.has(resolve(run.argv[0] ?? ''))) return { value: { code: 127, signal: null } }
+      const said = agyCli.answer?.(run.argv, req.cwd)
+      // crew's group script for agy says agy's pid before agy starts.
+      if (agyCli.pid !== '' && (req.argv[2] ?? '').split('\n').some(l => l.startsWith('printf \'crew-agy-pid '))) yield { stream: 'stderr' as const, text: `crew-agy-pid ${agyCli.pid}\n` }
+      if (said?.stderr !== undefined) yield { stream: 'stderr' as const, text: said.stderr }
+      for (const line of said?.lines ?? []) {
+        if ((said?.gap ?? 0) > 0) await clock.sleep(said?.gap ?? 0)
+        yield { stream: 'stdout' as const, text: `${line}\n` }
+      }
+      for (const step of said?.steps ?? []) {
+        if ('out' in step) for (const line of step.out) yield { stream: 'stdout' as const, text: `${line}\n` }
+        else if ('err' in step) for (const piece of step.err) yield { stream: 'stderr' as const, text: piece }
+        else if ('sleep' in step) await clock.sleep(step.sleep)
+        else {
+          agyCli.hanging += 1
+          const how = await new Promise<'killed' | 'closed'>(resolve => {
+            agyCli.waiting.push(() => resolve('killed'))
+            next.signal.addEventListener('abort', () => resolve('closed'), { once: true })
+          })
+          agyCli.hanging -= 1
+          if (how === 'closed') return { value: { code: null, signal: 'SIGTERM' } }
+        }
+      }
+      if (said?.hangs === true) {
+        agyCli.hanging += 1
+        await new Promise<void>(resolve => next.signal.addEventListener('abort', () => resolve(), { once: true }))
+        agyCli.hanging -= 1
+        return { value: { code: null, signal: 'SIGTERM' } }
+      }
+      return { value: { code: said === undefined ? 1 : (said.code ?? 0), signal: null } }
+    }
+    // A role's run on crew's Cursor, in its process group: what the test has it print.
+    if (req.argv.includes('crew-cursor')) {
+      const run = req.argv.slice(req.argv.findIndex(a => /(^|\/)cursor-agent$/.test(a)))
+      cursorCli.runs.push({ argv: [...run], ...(req.cwd === undefined ? {} : { cwd: req.cwd }), ...(req.env === undefined ? {} : { env: { ...req.env } }), script: req.argv[2] ?? '' })
+      if (cursorCli.version === '') return { value: { code: 127, signal: null } }
+      const said = cursorCli.answer?.(run, req.cwd)
+      if (said?.stderr !== undefined) yield { stream: 'stderr' as const, text: said.stderr }
+      for (const line of said?.lines ?? []) {
+        if ((said?.gap ?? 0) > 0) await clock.sleep(said?.gap ?? 0)
+        yield { stream: 'stdout' as const, text: `${line}\n` }
+      }
+      if (said?.hangs === true) {
+        cursorCli.hanging += 1
+        // Closing the stream is what ends it, as the host kills the child of a stream its reader left.
+        await new Promise<void>(resolve => next.signal.addEventListener('abort', () => resolve(), { once: true }))
+        cursorCli.hanging -= 1
+        return { value: { code: null, signal: 'SIGTERM' } }
+      }
+      return { value: { code: said === undefined ? 1 : (said.code ?? 0), signal: null } }
+    }
     // crew's web page's server: ready on its port, then the lines the test gives it, one at a time.
     if (req.argv[0] === 'python3' && req.argv.some(a => a.endsWith('/server.py'))) {
       web.started += 1
+      try {
+        web.ports.push(Number((JSON.parse(String(req.input ?? '{}')) as { port?: unknown }).port))
+      } catch {
+        web.ports.push(Number.NaN)
+      }
+      // Seen only: the server goes on as before, its loop left for good.
+      next.signal.addEventListener('abort', () => void (web.ended += 1), { once: true })
       yield { stream: 'stdout' as const, text: `${JSON.stringify({ t: 'ready', port: 18_901, tailnet: false, push: 'p'.repeat(32), key: 'k'.repeat(32), cap: 'c'.repeat(32) })}\n` }
       for (;;) {
         const line = web.lines.shift()
@@ -1161,7 +1491,7 @@ export const world = (engine: Engine, on: On, { deliver = true, denySpawn = '', 
     })
     return { value: { code: null, signal: 'SIGTERM' } }
   })
-  return { disk, env, spawned, sent, toasts, registered, board, completions, replies, order, prompts, logs, shown, clock, links, submitted, store, slow, reads, git, commit, amend, reset, tests, broken, refuse, panes, failSends, session, drops, limits, awake, app, web, codexCli, gh }
+  return { disk, env, spawned, sent, toasts, registered, board, completions, replies, order, prompts, logs, shown, clock, links, submitted, store, versions, slow, reads, git, commit, amend, reset, tests, broken, refuse, panes, failSends, session, drops, limits, awake, app, web, codexCli, cursorCli, agyCli, gh, opened }
 }
 
 export const start = ($: Engine) => $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as SessionStartInput)
@@ -1305,13 +1635,60 @@ export const reportShots = async ($: Engine, agentId: string, over: Record<strin
   return $.tool.call({ tool: 'mcp__crew__check_report', tool_use_id: `c-${Math.random()}`, agentId, feature, cases: (scope?.cases ?? []).map(c => ({ id: c.id, result: 'passed' })), items, where: { page: '/' }, console: { errors: 0, sample: [] }, failed: [], ...over } as never) as Promise<{ result: unknown }>
 }
 
+/** The feature crew asked the latest QA in a terminal (crew:runner) to check: '' before any. */
+export const runnerFeature = (): string =>
+  /請在終端機照 test case 執行指令，驗證 (\S+)/.exec((current.spawned ?? []).filter(x => x.subagentType === 'crew:runner').at(-1)?.prompt ?? '')?.[1] ?? ''
+
+/** The command QA in a terminal runs for a test case, unless a test says another: what it prints is the test's own Bash hook's. */
+export const runCmd = (id: string): string => `node bin/greet.js ${id}`
+
+/**
+ * QA, in a terminal (a project with no app), checks the feature crew asked it
+ * to: for each test case it runs one command with Bash under its own agent id
+ * (crew's hook records it; a test's own Bash hook plays the terminal), and
+ * reports every case passed, naming that command in `cmds`. No pictures, no
+ * page. `cmd` says another command for a case; `over`, other fields.
+ */
+export const reportRuns = async ($: Engine, agentId: string, over: Record<string, unknown> = {}, cmd: (id: string) => string = runCmd) => {
+  const feature = runnerFeature()
+  const cases = checkScope(JSON.parse(boardOn(current.disk) ?? '{"prd_items":[]}') as Tracker, feature)?.cases ?? []
+  for (const c of cases) await $.tool.call({ tool: 'Bash', tool_use_id: `b-${Math.random()}`, agentId, command: cmd(c.id) } as never)
+  return $.tool.call({ tool: 'mcp__crew__check_report', tool_use_id: `c-${Math.random()}`, agentId, feature, cases: cases.map(c => ({ id: c.id, result: 'passed', cmds: [cmd(c.id)] })), items: [], console: { errors: 0, sample: [] }, failed: [], ...over } as never) as Promise<{ result: unknown }>
+}
+
+/**
+ * For a project with no app: QA checks each finished feature in a terminal
+ * (see reportRuns), crew starting it at the engine's next frame (here the
+ * brain's turn ending), until no check is on its way. A QA run the test ended
+ * itself (qaDone) is left alone. `report` says what a round of QA does instead.
+ */
+export const termChecked = async ($: Engine, report: (agentId: string) => Promise<unknown> = agentId => reportRuns($, agentId)) => {
+  const ended = current.ended ?? new Set<string>()
+  for (let n = 0, idle = 0; n < 60 && idle < 3; n++) {
+    await current.clock?.advance(10_000)
+    await $.turn.complete({ answer: '好', durationMs: 5, isAborted: false, turnId: `turn-term-${n}`, reason: 'answer' } as TurnCompleteInput)
+    const runner = agentOf('runner')
+    if (runner !== 'a-runner-0' && !ended.has(runner)) {
+      ended.add(runner)
+      idle = 0
+      await report(runner)
+      await done($, runner)
+      continue
+    }
+    const flow = (current.store?.get(`state:${ROOT}`) as { flow?: { checks?: Record<string, { state?: string }> } } | undefined)?.flow
+    if (!Object.values(flow?.checks ?? {}).some(c => c.state === 'running')) break
+    idle += 1
+  }
+}
+
 /**
  * QA checks each finished feature in the app and reports with pictures (see
  * reportShots): nothing reaches the person without them, so the person sets
  * the app first, as on the settings tab, where a test has not. A QA run crew
- * started to find how to start the app ends with nothing found.
+ * started to find how to start the app ends with nothing found. `over`: other
+ * fields of each report (reportShots).
  */
-export const checked = async ($: Engine) => {
+export const checked = async ($: Engine, over: Record<string, unknown> = {}) => {
   if (current.store?.get(`start:${ROOT}`) === undefined) await $.command.run(command(`start-command ${APP_CMD}`))
   if (current.store?.get(`url:${ROOT}`) === undefined) await $.command.run(command(`app-url ${APP_URL}`))
   const ended = current.ended ?? new Set<string>()
@@ -1331,7 +1708,7 @@ export const checked = async ($: Engine) => {
     if (checker !== 'a-checker-0' && !ended.has(checker)) {
       ended.add(checker)
       idle = 0
-      await reportShots($, checker)
+      await reportShots($, checker, over)
       await done($, checker)
       continue
     }

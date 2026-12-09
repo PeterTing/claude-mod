@@ -23,9 +23,14 @@ export const copyName = (file: string): string => {
   return source === undefined ? file : source === 'inline' ? '用 --plugin-dir 載入的那一份' : `從 ${source} 裝的那一份`
 }
 
-/** The keys of one repo's: its own (the person's word on staging among them), and those of each of its PRDs (how each feature went up to staging among them). */
+/**
+ * The keys of one repo's: its own (the person's word on staging among them),
+ * and those of each of its PRDs (how each feature went up to staging, and what
+ * went live and where, among them: without them a feature rolled back reads as
+ * live again once its branch is in the trunk, and one squashed in is prepared again).
+ */
 const exact = (root: string): string[] => ['state', 'settings', 'tests', 'setup', 'setupRuns', 'board', 'staging'].map(k => `${k}:${root}`)
-const prefixes = (root: string): string[] => ['designs', 'review', 'work', 'staged'].map(k => `${k}:${root}:`)
+const prefixes = (root: string): string[] => ['designs', 'review', 'work', 'staged', 'shipped', 'shipWhere'].map(k => `${k}:${root}:`)
 export const repoKey = (key: string, root: string): boolean => exact(root).includes(key) || prefixes(root).some(p => key.startsWith(p) && key.length > p.length)
 
 const isArgv = (a: unknown): a is string[] => Array.isArray(a) && a.length > 0 && a.every(x => typeof x === 'string')

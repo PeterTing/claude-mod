@@ -102,4 +102,26 @@ describe('what crew kept of Codex, with the module off', () => {
     // Nothing of Codex: the change alone.
     expect(withOffChange({ floors: { claude: opus } }, was => ({ ...was, mode: 'auto' }))).toEqual({ mode: 'auto', floors: { claude: opus } })
   })
+
+  test('a role the person set on Cursor first stays on Cursor while the Codex module is off: Cursor is a module of its own', () => {
+    const terra = { engine: 'codex' as const, model: 'gpt-6.1-terra', effort: 'high' }
+    const sol = { model: 'gpt-6.1-sol', effort: 'medium' }
+    const opus = { model: 'opus', effort: 'max' }
+    expect(offEngine({ engine: 'cursor' })).toEqual({ engine: 'cursor' })
+    // Its Codex parts go as any role's; Cursor and the Claude floor stay.
+    expect(offEngine({ engine: 'cursor', mode: 'fixed', fixed: terra, floors: { claude: opus, codex: sol } })).toEqual({ engine: 'cursor', floors: { claude: opus } })
+    expect(offEngines({ qa: { engine: 'cursor' }, uiux: { engine: 'cursor', floors: { codex: sol } }, pm: { engine: 'codex' } })).toEqual({ qa: { engine: 'cursor' }, uiux: { engine: 'cursor' }, pm: {} })
+  })
+
+  test('a change made while off to a role set on Cursor first keeps it on Cursor, with what it had on Codex kept for when the module is on', () => {
+    const terra = { engine: 'codex' as const, model: 'gpt-6.1-terra', effort: 'high' }
+    const sol = { model: 'gpt-6.1-sol', effort: 'medium' }
+    const opus = { model: 'opus', effort: 'max' }
+    // A Claude floor set while off: still on Cursor first, the Codex floor kept.
+    expect(withOffChange({ engine: 'cursor', floors: { codex: sol } }, was => ({ ...was, floors: { ...was.floors, claude: opus } }))).toEqual({ engine: 'cursor', floors: { claude: opus, codex: sol } })
+    // Fixed on Codex as well: still on Cursor first, and still fixed on Codex for when the module is on.
+    expect(withOffChange({ engine: 'cursor', mode: 'fixed', fixed: terra }, was => ({ ...was, floors: { claude: opus } }))).toEqual({ engine: 'cursor', mode: 'fixed', fixed: terra, floors: { claude: opus } })
+    // The person moves it to Claude first while off: their choice stands.
+    expect(withOffChange({ engine: 'cursor' }, was => ({ ...was, engine: 'claude' }))).toEqual({ engine: 'claude' })
+  })
 })

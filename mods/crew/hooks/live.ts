@@ -1,20 +1,56 @@
 import { imagesShort } from './attach'
-import type { CrewLive, CrewLiveRole, CrewMessage, CrewUsage } from '../types'
+import type { CrewActivity, CrewLive, CrewLiveRole, CrewMessage, CrewUsage } from '../types'
 import { fixesView } from './brainops'
 import { acceptCasesOf, approvedNow, checkOf, criteriaOf, decisionOf, designsOf, failedNow, g6PassedNow, gateG1, gateG2, gateG3, gateG4, gateG5, gateG6, liveCasesOf, liveDesignsOf, METHOD_LABEL, methodOf, needsMockup, noneOf, openProposalOf, prdTasksOf, resultOf, reviewOf, tasksOf, tipOf, unmergedNow, waitsSaid } from './board'
 import type { GateResult, PrdItem, Task, TestCase, Tracker } from './board'
 import { entryLine, estimateTokens, PIN_MAX, PIN_TOKENS, pinnedOf, redact } from './memory'
 import type { MemoryEntry } from './memory'
 import { baselineOf, cut, designFeatures, droppedRequirements, gateG0, goneWords, headlineOf, knownRequirements, plainOf, refsOf, withoutOwnId } from './prd'
-import { labelOf, routeFor } from './router'
+import { hardTier, labelOf, routeFor } from './router'
 import { dirSaid, noneSaid } from './runs'
 import type { Requirement } from './prd'
 import { hitRate, ITEM_STATUS_NAMES, percent, ROLE_NAMES } from './model'
 import { RESET_WAIT } from './guard'
 import { CARRY_RECENT_MS } from './carry'
-import { acceptMark, acceptsOf, acceptStand, doingOf, normalizeFlow, planFeatures, proofLeft, waitingOf } from './flow'
+import { dayAt, lastDays, machineOffset } from './localday'
+import { acceptMark, acceptsOf, acceptStand, APP_NONE, doingOf, normalizeFlow, planFeatures, proofLeft, waitingOf } from './flow'
 import type { FlowState } from './flow'
 import type { AcceptAppRow, Decision, Feature, Gate, IdPrefixes, Item, RequirementRow, RoleId, RoleRow, RoleRun, Route, Snapshot, Stage, StageCell, Thread, Tier, UsageRow } from './model'
+
+/** How many finished items crew keeps, in memory and for a restart. */
+const ACTIVITY_KEPT = 200
+
+/**
+ * The finished items a restart reads back, as saveState kept them: none for
+ * anything not a list, and only the entries of the shape crew writes (a time,
+ * its day, a role of the team, an id and a title), the newest ACTIVITY_KEPT.
+ */
+export function activityOf(v: unknown): CrewActivity[] {
+  if (!Array.isArray(v)) return []
+  const roles: readonly string[] = Object.keys(ROLE_NAMES)
+  return v
+    .filter((a): a is CrewActivity => typeof a === 'object' && a !== null && Number.isFinite(a.t) && typeof a.day === 'string' && roles.includes(a.role) && typeof a.id === 'string' && typeof a.title === 'string')
+    .map(a => ({ t: a.t, day: a.day, role: a.role, id: a.id, title: a.title }))
+    .slice(-ACTIVITY_KEPT)
+}
+
+/**
+ * The finished items once a restart, or another copy's record, read the kept
+ * ones back: with what this session holds already, each once (by its time,
+ * role and id), oldest first, the newest ACTIVITY_KEPT.
+ */
+export function withActivity(mine: readonly CrewActivity[], kept: unknown): CrewActivity[] {
+  const seen = new Set<string>()
+  return [...activityOf(kept), ...mine]
+    .filter(a => {
+      const key = `${a.t}|${a.role}|${a.id}`
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+    .sort((a, b) => a.t - b.t)
+    .slice(-ACTIVITY_KEPT)
+}
 
 /** A team that has not started. */
 export const emptyLive = (): CrewLive => ({
@@ -71,6 +107,7 @@ const carryOf = (c: NonNullable<CrewLive['carry']>, now: number): NonNullable<Sn
   ...(c.setup === undefined ? {} : { setup: redact(c.setup) }),
   ...(now - c.at < CARRY_RECENT_MS ? { recent: true as const } : {}),
   ...(c.rebuild === true ? { rebuild: true as const } : {}),
+  ...(c.app === true ? { app: true as const } : {}),
 })
 
 /** A full-stack slot by name: the role's own agent is 全端, the others 全端 2 to 全端 8. */
@@ -92,6 +129,12 @@ const heldText = (live: CrewLive): string => {
 
 /** The answer that takes QA's proposed app settings as they are: the decision card's press. */
 export const APP_YES = '照這樣設，開始補圖'
+
+/**
+ * The answer that says the project has no app to start: the other press of crew's questions on the app. Its words are
+ * the flow's (the question before the first build offers them too), told here beside the press they stand next to.
+ */
+export { APP_NONE }
 
 /** How often crew looks after its work on its own, in code, with no model call. */
 export const HEARTBEAT_MS = 300_000
@@ -265,13 +308,13 @@ export const ageOf = (t: number, now: number): string => {
   return `${Math.floor(s / (DAY / 1000))} 天前`
 }
 
-/** The day of a time, as the activity log keys it. */
+/** The UTC day of a time, as crew's log files and the board's dates key it. */
 export const dayOf = (t: number): string => new Date(t).toISOString().slice(0, 10)
 
 const total = (u: CrewUsage | undefined): number => (u === undefined ? 0 : u.input + u.output + u.cacheRead + u.cacheWrite)
 
 /** A role's tokens on Codex, as the token tab lists them: Codex writes no cache, so it has none. */
-const codexRow = (role: RoleId, u: CrewUsage): UsageRow => ({ role, engine: 'codex', input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: 0, wakes: u.wakes, rotations: u.rotations })
+const codexRow = (role: RoleId, u: CrewUsage, engine: 'codex' | 'cursor' | 'agy' = 'codex'): UsageRow => ({ role, engine, input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: 0, wakes: u.wakes, rotations: u.rotations })
 
 const TESTING: readonly CrewLive['flow']['stage'][] = ['writing_tests', 'confirming', 'adding_tests', 'escalated']
 
@@ -448,7 +491,7 @@ export const roleRun = (live: CrewLive, role: RoleId): RoleRun | undefined => {
   const r = live.roles[role]
   const agentId = r.agentId ?? Object.entries(live.agents).filter(([, x]) => x === role).at(-1)?.[0]
   if (agentId === undefined) return undefined
-  return { agentId, ...(r.state === 'working' && r.agentId === agentId && !agentId.startsWith('codex:') ? { live: true as const } : {}) }
+  return { agentId, ...(r.state === 'working' && r.agentId === agentId && !/^(codex|cursor|agy):/.test(agentId) ? { live: true as const } : {}) }
 }
 
 const MEMORY_ROWS = 40
@@ -596,6 +639,8 @@ const requirementRows = (board: Tracker, requirements: readonly Requirement[]): 
   const features = board.prd_items.filter(i => i.crew_dropped === undefined)
   const covered = coveredCriteria(board)
   const dropped = droppedRequirements(board)
+  // Once for every row: which test cases this PRD holds is the same for each requirement, and telling it goes through the whole board.
+  const liveCases = liveCasesOf(board)
   return requirements.map(r => {
     const answering = features.filter(f => refsOf(f).includes(r.id))
     const criteria = answering.flatMap(criteriaOf)
@@ -613,7 +658,7 @@ const requirementRows = (board: Tracker, requirements: readonly Requirement[]): 
     const built = serving.filter(x => (x.crew_commits ?? []).length > 0).length
     const approved = serving.filter(approvedNow).length
     // The test cases of this requirement's criteria, and those that passed in crew's latest run on the newest commit.
-    const runCases = liveCasesOf(board).filter(c => (c.acceptance_criteria ?? []).some(a => ids.has(a)))
+    const runCases = liveCases.filter(c => (c.acceptance_criteria ?? []).some(a => ids.has(a)))
     const passed = runCases.filter(g6PassedNow).length
     const out = answering.length === 0 ? dropped.get(r.id) : undefined
     return {
@@ -801,7 +846,10 @@ const acceptRows = (board: Tracker | null, flow: CrewLive['flow']): { accepts?: 
   const auto = all
     .filter(([, a]) => a.auto === true)
     .sort(byOrder)
-    .map(([feature, a]) => ({ feature, ...titleOf(board, feature), mark: acceptMark(feature, a) }))
+    .map(([feature, a]) => {
+      const late = acceptCasesOf(board, feature).map(c => c.id)
+      return { feature, ...titleOf(board, feature), mark: acceptMark(feature, a), ...(late.length === 0 ? {} : { late }) }
+    })
   return { accepts: { rows, passed: all.length - rows.length - auto.length, ...(auto.length === 0 ? {} : { auto }) } }
 }
 
@@ -833,7 +881,9 @@ const checksIn = (board: Tracker | null, checks: NonNullable<CrewLive['flow']['c
       const seen = c.state === 'skipped' && c.unseen === true ? { unseen: true as const } : c.state === 'passed' && c.partial !== undefined ? { partial: c.partial } : {}
       // One crew stopped trying waits on the person's 接續 beside it; one the person said QA saw wrong, on QA's look again.
       const marks = c.redo?.stopped === true ? (plan === undefined || plan.has(feature) ? { stopped: true as const } : {}) : c.state === 'error' && c.recheck !== undefined ? { recheck: true as const } : {}
-      return { feature, ...titleOf(board, feature), round: c.round, state: c.state, ...(c.why === undefined ? {} : { why: c.why }), ...(waits === undefined ? {} : { waits }), ...seen, ...marks }
+      // One QA ran in a terminal (the project having no app, on the person's word) is said so, not as QA in the app.
+      const where = c.terminal === true ? { terminal: true as const } : {}
+      return { feature, ...titleOf(board, feature), round: c.round, state: c.state, ...(c.why === undefined ? {} : { why: c.why }), ...(waits === undefined ? {} : { waits }), ...seen, ...marks, ...where }
     })
 }
 
@@ -855,16 +905,22 @@ export const snapshotOf = ({
   web = false,
   stuck = [],
   appWaits = { tests: 0, merges: 0 },
+  brief = false,
+  offsetAt = machineOffset,
 }: {
   board: Tracker | null
   live: CrewLive
   now: number
+  /** Minutes ahead of UTC at a time, on the clock crew's day goes by: this computer's, or the zone a test sets. */
+  offsetAt?: (t: number) => number
+  /** For the line above the prompt and the pane's few lines, drawn each time crew's record changes: the threads and each requirement's row, which only the tabs show, are not worked out. */
+  brief?: boolean
   /** crew's test runs and merges waiting for the app kept up for acceptance to close. */
   appWaits?: { tests: number; merges: number }
   /** The tasks whose merge crew's prep stopped, while crew's question on them is open: the person is to see to them. */
   stuck?: readonly string[]
-  /** What the full-stack builds a task of this tier on, from its models as the person set them; absent, on crew's own. */
-  planned?: (tier: Tier) => Route
+  /** What the full-stack builds a task of this tier on, from its models as the person set them; absent, on crew's own. `item`, given only for a task not started, may go to Cursor first. */
+  planned?: (tier: Tier, item?: string) => Route
   memories?: readonly MemoryEntry[]
   /** The decide page is on crew's own web page: what it holds is one row there, never the claude.ai page's. */
   web?: boolean
@@ -888,6 +944,8 @@ export const snapshotOf = ({
   // The designs decided under this PRD: an earlier PRD's features keep theirs.
   const g2 = board === null ? { covered: 0, total: 0, gaps: [] } : gateG2(board, designFeatures(board))
   const cases = board === null ? [] : liveCasesOf(board)
+  // Whether any test case has a result yet, told once: each gap of G6 reads by it.
+  const anyResult = cases.some(x => resultOf(x) !== undefined)
   const built: GateResult = {
     covered: liveTasks.filter(x => (x.crew_commits ?? []).length > 0).length,
     total: liveTasks.length,
@@ -916,7 +974,8 @@ export const snapshotOf = ({
     }
   })
 
-  const days = Array.from({ length: 5 }, (_, i) => dayOf(now - (4 - i) * DAY))
+  // Today on this computer's clock, then back by the calendar: across daylight saving a day of 23 or 25 hours is still one day.
+  const days = lastDays(dayAt(now, offsetAt), 5)
   const progress =
     board === null
       ? null
@@ -942,7 +1001,8 @@ export const snapshotOf = ({
             stageOf('測試結果', g6, stage === 'testing'),
           ],
           features,
-          daily: days.map(d => ({ day: d.slice(5).replace('-', '/'), done: live.activity.filter(a => a.day === d).length })),
+          // Each finished item on this computer's day of its own time: an entry's `day` is the UTC one it was written with.
+          daily: days.map(d => ({ day: d.slice(5).replace('-', '/'), done: live.activity.filter(a => dayAt(a.t, offsetAt) === d).length })),
           recent: [...live.activity]
             .sort((a, b) => b.t - a.t)
             .slice(0, 3)
@@ -956,12 +1016,13 @@ export const snapshotOf = ({
     ...(r.tier !== undefined && r.label !== undefined && r.effort !== undefined ? { route: { tier: r.tier, model: r.label, effort: r.effort } } : {}),
     context: r.context,
     limit: r.limit ?? 60_000,
-    today: total(live.usage[id]) + total(live.codexUsage?.[id]),
-    ...(r.engine === 'codex' ? { engine: 'codex' as const } : {}),
+    today: total(live.usage[id]) + total(live.codexUsage?.[id]) + total(live.cursorUsage?.[id]) + total(live.agyUsage?.[id]),
+    ...(r.engine === undefined ? {} : { engine: r.engine }),
     ...(r.task === undefined ? {} : { task: r.task }),
     ...(r.report === undefined ? {} : { report: r.report }),
     ...(run === undefined ? {} : { run }),
-    ...(live.claude?.hold === undefined ? {} : r.state === 'working' && r.engine !== 'codex' ? { held: 'finishing' as const } : r.state === 'waiting' && r.doing.startsWith(RESET_WAIT) ? { held: 'paused' as const } : {}),
+    // A run at work when the hold came finishes its round, on Claude, on Cursor or on Antigravity (the hold opens no new work, on any); one on Codex is not Claude's usage.
+    ...(live.claude?.hold === undefined ? {} : r.state === 'working' && (r.engine === undefined || r.engine === 'cursor' || r.engine === 'agy') ? { held: 'finishing' as const } : r.state === 'waiting' && r.doing.startsWith(RESET_WAIT) ? { held: 'paused' as const } : {}),
   })
   const roleRow = (id: RoleId): RoleRow => rowOf(id, live.roles[id], roleRun(live, id))
   // The other builders at work, each a row of its own after the full-stack one; their tokens count on that row.
@@ -970,7 +1031,7 @@ export const snapshotOf = ({
     .filter(({ slot, r }) => Number.isInteger(slot) && slot > 1 && r.state !== 'idle')
     .sort((a, b) => a.slot - b.slot)
     .map(({ slot, r }) => ({
-      ...rowOf('fullstack', r, r.agentId === undefined ? undefined : { agentId: r.agentId, ...(r.state === 'working' && !r.agentId.startsWith('codex:') ? { live: true as const } : {}) }),
+      ...rowOf('fullstack', r, r.agentId === undefined ? undefined : { agentId: r.agentId, ...(r.state === 'working' && !/^(codex|cursor|agy):/.test(r.agentId) ? { live: true as const } : {}) }),
       today: 0,
       slot,
     }))
@@ -1032,7 +1093,10 @@ export const snapshotOf = ({
     const underReview = doing?.step === 'review'
     const taken = commits.length > 0 || onIt
     const owner = underReview ? 'techlead' : 'fullstack'
-    const own = planned(x.size ?? 'M')
+    // As crew builds and reviews it: at the least 難 where it touches money, sign-in or secrets.
+    const tier = hardTier(x.size ?? 'M', `${x.title}\n${x.detail ?? ''}`)
+    const own = planned(tier, taken ? undefined : x.id)
+    const lane = doing?.slot === undefined || doing.slot === 1 ? fs : live.slots?.[`fullstack-${doing.slot}`]
     const review = reviewNote(x, live.flow)
     const after = [
       ...(commits.length > 0 ? [`commit ${commits.map(c => c.slice(0, 7)).join('、')}`] : []),
@@ -1045,7 +1109,8 @@ export const snapshotOf = ({
       title: x.title,
       owner,
       status: approvedNow(x) && !unmerged ? 'done' : underReview || unmerged ? 'review' : taken ? 'doing' : 'todo',
-      route: underReview ? running(tl, { tier: x.size ?? 'M', model: labelOf('opus'), effort: 'high' }) : onIt && (doing?.slot ?? 1) === 1 ? running(fs, own) : own,
+      // The tech lead not yet at it: the review table's step for the task's tier. A builder at work: the place it is at, whichever.
+      route: underReview ? running(tl, (r => ({ tier, model: r.label, effort: r.effort }))(routeFor('review', tier))) : onIt && lane !== undefined ? running(lane, own) : own,
       note: [`對應 ${x.acceptance_criteria.join('、')}${x.size === undefined ? '' : `・${x.size}`}`, ...after].join(' · '),
       links: x.acceptance_criteria,
       rest: after.join(' · '),
@@ -1059,11 +1124,20 @@ export const snapshotOf = ({
       const u = live.usage[r] as CrewUsage
       return { role: r, input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite, wakes: u.wakes, rotations: u.rotations }
     })
-  // Codex's rows, each after its role's Claude one: its own account's tokens, not in today's count.
+  // Codex's and Cursor's rows, each after its role's Claude one: their own accounts' tokens, not in today's count.
   const codexBook = live.codexUsage ?? {}
-  const withCodex: UsageRow[] = usage.flatMap(u => (codexBook[u.role] === undefined ? [u] : [u, codexRow(u.role, codexBook[u.role] as CrewUsage)]))
-  const onlyCodex: UsageRow[] = crewRoles.filter(r => live.usage[r] === undefined && codexBook[r] !== undefined).map(r => codexRow(r, codexBook[r] as CrewUsage))
+  const cursorBook = live.cursorUsage ?? {}
+  const agyBook = live.agyUsage ?? {}
+  const outside = (r: RoleId): UsageRow[] => [
+    ...(codexBook[r] === undefined ? [] : [codexRow(r, codexBook[r] as CrewUsage)]),
+    ...(cursorBook[r] === undefined ? [] : [codexRow(r, cursorBook[r] as CrewUsage, 'cursor')]),
+    ...(agyBook[r] === undefined ? [] : [codexRow(r, agyBook[r] as CrewUsage, 'agy')]),
+  ]
+  const withCodex: UsageRow[] = usage.flatMap(u => [u, ...outside(u.role)])
+  const onlyCodex: UsageRow[] = crewRoles.filter(r => live.usage[r] === undefined).flatMap(outside)
   const codexToday = crewRoles.reduce((n, r) => n + total(codexBook[r]), 0)
+  const cursorToday = crewRoles.reduce((n, r) => n + total(cursorBook[r]), 0)
+  const agyToday = crewRoles.reduce((n, r) => n + total(agyBook[r]), 0)
   const today = crewRoles.reduce((n, r) => n + total(live.usage[r]), 0)
   const brain = total(live.usage.brain)
   const tiers = (['S', 'M', 'L', 'XL'] as const satisfies readonly Tier[])
@@ -1094,7 +1168,7 @@ export const snapshotOf = ({
             {
               ...gate('G6', g6, stage === 'testing', { name: 'test case 全部執行通過、附證據', fill: '全端修', confirm: 'crew 跑測試指令（crew 找到的和你設定的）' }, live.threads),
               ...g6Sources(cases),
-              gaps: cases.filter(c => !g6PassedNow(c)).map(c => ({ id: c.id, title: typeof c.title === 'string' ? c.title : c.id, status: runGap(c, live.flow, cases.some(x => resultOf(x) !== undefined)), ...(talkedOn(live.threads[c.id]) ? { thread: c.id } : {}) })),
+              gaps: cases.filter(c => !g6PassedNow(c)).map(c => ({ id: c.id, title: typeof c.title === 'string' ? c.title : c.id, status: runGap(c, live.flow, anyResult), ...(talkedOn(live.threads[c.id]) ? { thread: c.id } : {}) })),
             },
           ],
     decisions: reviewed(
@@ -1111,7 +1185,7 @@ export const snapshotOf = ({
           // The brain's proposal on usage is the person's to approve or not.
           ...(q.from === 'brain' && q.item === 'tune' ? { kind: 'proposal' as const } : {}),
           // crew's question on starting the app: its own presses, the proposal taken or the settings tab.
-          ...(q.app !== undefined ? { kind: 'app' as const, ...(q.app.proposal === undefined ? {} : { appYes: APP_YES }) } : {}),
+          ...(q.app !== undefined ? { kind: 'app' as const, ...(q.app.proposal === undefined ? {} : { appYes: APP_YES }), appNone: APP_NONE } : {}),
           // crew's card of QA's proposals on how test cases are verified: the person's presses, one test case at a time or all.
           ...(q.verify !== undefined && q.app === undefined ? { kind: 'verify' as const, verify: q.verify.cases.map(c => ({ id: c.id, title: c.title, way: `${c.method === 'command' ? '改回' : '改用'}「${METHOD_LABEL[c.method]}」`, reason: c.reason })) } : {}),
           // The choices the role gave, for the person to pick in the pane too.
@@ -1148,7 +1222,7 @@ export const snapshotOf = ({
     ...(live.carry === undefined || live.prdPath !== null || live.draft !== undefined ? {} : { carry: carryOf(live.carry, now) }),
     ...(live.twin === undefined || now - live.twin.at > TWIN_MS ? {} : { twin: live.twin.from }),
     ...(live.awake === undefined ? {} : { awake: { since: clockOf(live.awake.since) } }),
-    ...(live.checking === undefined ? {} : { checking: { feature: live.checking.feature, ...titleOf(board, live.checking.feature), round: live.checking.round, since: clockOf(live.checking.since), phase: live.checking.phase, ...(live.checking.find === true ? { find: true as const } : {}) } }),
+    ...(live.checking === undefined ? {} : { checking: { feature: live.checking.feature, ...titleOf(board, live.checking.feature), round: live.checking.round, since: clockOf(live.checking.since), phase: live.checking.phase, ...(live.checking.find === true ? { find: true as const } : {}), ...(live.checking.terminal === true ? { terminal: true as const } : {}) } }),
     ...(live.flow.checks === undefined || Object.keys(live.flow.checks).length === 0
       ? {}
       : { checks: checksIn(board, live.flow.checks, live.flow.checkOpen) }),
@@ -1156,10 +1230,11 @@ export const snapshotOf = ({
     ...(live.acceptApp === undefined ? {} : { acceptApp: acceptAppRow(live.acceptApp, now, appWaits) }),
     ...((live.fixes ?? []).length === 0 ? {} : { fixes: fixesView(live.fixes ?? [], live.questions, now) }),
     ...(live.resident === undefined ? {} : { resident: residentOf(live.resident, now) }),
-    ...(boardProblem === undefined ? {} : { boardProblem: { text: boardProblem, ...(live.prdPath === null ? {} : { prd: live.prdPath }) } }),
+    // A problem with a board crew read is one of writing it (too large to write, boardsize.ts): it is not called unreadable.
+    ...(boardProblem === undefined ? {} : { boardProblem: { text: boardProblem, ...(live.prdPath === null ? {} : { prd: live.prdPath }), ...(board === null ? {} : { write: true as const }) } }),
     ...(boardFile === undefined ? {} : { boardFile }),
     items: [...items, ...designItems, ...taskItems],
-    threads: threadsOf(live, factsOf(board, knownRequirements(requirements, baselineOf(board)), [...items, ...designItems, ...taskItems], memories), prefixes, now),
+    threads: brief ? [] : threadsOf(live, factsOf(board, knownRequirements(requirements, baselineOf(board)), [...items, ...designItems, ...taskItems], memories), prefixes, now),
     ...(prefixes.feature === 'PRD-' && prefixes.testCase === 'TC-' ? {} : { idPrefixes: prefixes }),
     memories: [...memories]
       .sort((a, b) => Number(a.supersededBy !== undefined) - Number(b.supersededBy !== undefined) || b.t - a.t)
@@ -1177,6 +1252,8 @@ export const snapshotOf = ({
     usage: [...withCodex, ...onlyCodex],
     tiers,
     ...(codexToday === 0 ? {} : { codexToday }),
+    ...(cursorToday === 0 ? {} : { cursorToday }),
+    ...(agyToday === 0 ? {} : { agyToday }),
     brainShare: today + brain === 0 ? 0 : brain / (today + brain),
     // What crew told the brain in the last hour, or before and not taken yet, and what the brain did about usage.
     alerts: (live.alerts ?? []).filter(a => now - a.at < HOUR || (live.brainDoneAt ?? 0) < a.at).map(a => ({ text: a.text, at: clockOf(a.at) })),
@@ -1191,7 +1268,7 @@ export const snapshotOf = ({
     ...(board === null || prd === undefined
       ? {}
       : {
-          ...(requirements === undefined ? {} : { requirements: requirementRows(board, requirements) }),
+          ...(requirements === undefined || brief ? {} : { requirements: requirementRows(board, requirements) }),
           alignment: {
             covered: g0?.covered ?? 0,
             total: g0?.total ?? 0,

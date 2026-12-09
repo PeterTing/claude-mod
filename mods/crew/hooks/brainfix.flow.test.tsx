@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
+import type { On } from 'claude-code'
 
 import { brainKeyOf } from './brainfix'
 import { UNRUN_FIX, UNRUN_GO } from './flow'
+import { HEARTBEAT_MS } from './live'
 import { agentOf, build, checked, command, designed, done, PLAN, ROOT, SPLIT, start, tested, world, write } from './world'
 
 /** A test command crew found that cannot run, while the brain leads: the brain finds one that runs, crew runs it, and the person is not asked. */
@@ -397,5 +399,107 @@ describe('the brain’s fix on a question on test cases with no result', () => {
     expect(taken).not.toMatch(/crew 沒有收下/)
     expect(taken).toMatch(/已記成 .* 修好/)
     expect(saved().questions.find(q => q.id === id)?.status).not.toBe('open')
+  })
+})
+
+/**
+ * A problem the load of crew before handed the brain and saved, whose note to
+ * the brain went with that load (crew reloaded, or Claude Code closed, before
+ * it went out): its record and its question held for it, put in crew's live
+ * state as crew reads it, till crew writes them there itself. Armed again with
+ * another change, it puts that in the same way (`kept` says crew wrote it).
+ */
+const carried = (on: On) => {
+  const s: { patch?: (l: any) => any; kept?: (l: any) => boolean } = {}
+  on('state.get', async (_$, e, next) => {
+    const x = e as unknown as { plugin: string; key: string }
+    const r = (await next(e)) as unknown as Record<string, any>
+    if (s.patch === undefined || x.plugin !== 'crew' || x.key !== 'live') return r as never
+    const read = typeof r.version === 'number' ? r : r.value
+    const l = read?.value
+    if (l === undefined || l === null || s.kept?.(l) === true) return r as never
+    const had = { ...read, value: s.patch(l) }
+    return (typeof r.version === 'number' ? had : { ...r, value: had }) as never
+  })
+  on('state.set', (_$, e, next) => {
+    const x = e as unknown as { plugin: string; key: string; value: unknown }
+    if (s.patch !== undefined && x.plugin === 'crew' && x.key === 'live' && s.kept?.(x.value) === true) {
+      s.patch = undefined
+      s.kept = undefined
+    }
+    return next(e)
+  })
+  return s
+}
+
+const LOST_ASKED = 'QA 開不了 app 截圖：準備指令 npm run db:setup 失敗（exit 1），輸出在 .crew/logs/prep.log'
+const lostRecord = (at: number) => ({ id: 'B-009', qs: ['Q-90'], from: 'crew', what: 'QA 開不了 app 截圖', asked: LOST_ASKED, t: at, state: 'working', key: 'k' })
+const lostQuestion = (at: number) => ({ id: 'Q-90', question: LOST_ASKED, status: 'open', from: 'crew', t: at, brain: { rec: 'B-009', at } })
+const hasLost = (l: any) => (l?.fixes ?? []).some((f: { id: string }) => f.id === 'B-009')
+const withLost = (at: number) => (l: any) => (hasLost(l) ? l : { ...l, fixes: [...(l.fixes ?? []), lostRecord(at)], questions: [...l.questions, lostQuestion(at)] })
+const reminders = (prompts: readonly string[]) => prompts.filter(p => /crew 重新載入後提醒/.test(p))
+
+describe('a problem handed to the brain whose note a reload of crew lost', () => {
+  test('is told to the brain once on the heartbeat after, in short; one told in this load is not told again', { timeoutMs: 60_000 }, async ($, on) => {
+    const w = world($, on)
+    const lost = carried(on)
+    w.tests.stdout = 'Tests  5 passed (5)'
+    await start($)
+    await brainPlanned($)
+    await build($)
+    await tested()
+    await w.clock.advance(60_000)
+    type Q = { id: string; status: string; brain?: { rec: string } }
+    const saved = () => w.store.get(`state:${ROOT}`) as { questions: Q[]; fixes?: { id: string; state: string }[] }
+    // A problem handed to the brain in this load, told as it was taken: no reminder of it, heartbeat after heartbeat.
+    const held = saved().questions.find(q => q.status === 'open' && q.brain !== undefined)
+    expect(held).toBeDefined()
+    const told = held?.brain?.rec ?? ''
+    expect(w.prompts.filter(p => p.includes(told)).length).toBeGreaterThan(0)
+    await w.clock.advance(3 * HEARTBEAT_MS)
+    expect(reminders(w.prompts)).toEqual([])
+
+    // One the load before took, its note lost: the next heartbeat tells the brain of it, once, with what was asked.
+    const at = w.clock.now()
+    lost.kept = hasLost
+    lost.patch = withLost(at)
+    await w.clock.advance(HEARTBEAT_MS + 61_000)
+    expect(reminders(w.prompts)).toHaveLength(1)
+    const said = reminders(w.prompts)[0] ?? ''
+    expect(said).toMatch(/B-009/)
+    expect(said).toMatch(/Q-90/)
+    expect(said).toContain('npm run db:setup 失敗')
+    expect(said).toMatch(/已經在處理就繼續/)
+    expect(said).toMatch(/action=fix/)
+    // Not the whole hand-over again (the brain may be at it already), and not the one this load told.
+    expect(said).not.toMatch(/crew 把一個系統問題先交給你處理/)
+    expect(said).not.toContain(told)
+    await w.clock.advance(3 * HEARTBEAT_MS)
+    expect(reminders(w.prompts)).toHaveLength(1)
+    // Still the brain's: not handed to the person.
+    expect(w.toasts.some(t => /B-009|Q-90/.test(t))).toBe(false)
+  })
+
+  test('waits while the flow waits for 接續, and is told once the person goes on', { timeoutMs: 60_000 }, async ($, on) => {
+    const w = world($, on)
+    const lost = carried(on)
+    await start($)
+    // As the load before left it: the brain leading the PRD it started, the flow held for 接續 (a restart's offer).
+    const at = w.clock.now()
+    lost.kept = (l: any) => hasLost(l) && l.lead === 'brain' && l.paused === 'offer'
+    lost.patch = (l: any) => ({ ...withLost(at)(l), lead: 'brain', paused: 'offer' })
+    await w.clock.advance(3 * HEARTBEAT_MS)
+    expect(reminders(w.prompts)).toEqual([])
+    // The person goes on: crew is free to spend on the brain again.
+    lost.kept = (l: any) => hasLost(l) && l.lead === 'brain' && l.paused === undefined
+    lost.patch = (l: any) => {
+      const { paused: _, ...going } = withLost(at)(l)
+      return { ...going, lead: 'brain' }
+    }
+    await w.clock.advance(HEARTBEAT_MS + 61_000)
+    expect(reminders(w.prompts)).toHaveLength(1)
+    expect(reminders(w.prompts)[0]).toMatch(/B-009/)
+    // Still the brain's meanwhile: not handed to the person.
+    expect(w.toasts.some(t => /B-009|Q-90/.test(t))).toBe(false)
   })
 })

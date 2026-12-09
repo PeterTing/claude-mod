@@ -112,7 +112,7 @@ describe('the Codex module off', () => {
     expect(codexRuns(w)).toEqual([])
     // The models tab says the module is off, each role's Claude start, and none of Codex's.
     const models = await paneText($, 'models')
-    expect(models).toMatch(/Codex 模組：已停用，角色都在 Claude 上/)
+    expect(models).toMatch(/Codex 模組：已停用，沒有角色用 Codex/)
     expect(models).toMatch(/起點/)
     expect(models).not.toMatch(/gpt-|6\.1 |6\.2 |（讀 codex 的清單）/)
     // Opening the tab asks Codex nothing either.
@@ -145,12 +145,12 @@ describe('the Codex module off', () => {
     expect(seen.live()?.tuned).toEqual({ pm: { limit: 120_000 }, techlead: { limit: 150_000 } })
     // A move to Codex cannot be made again.
     const said = String((await crew($, { action: 'tune', role: 'fullstack', engine: 'codex', text: '全端寫不進 worktree' })).result)
-    expect(said).toMatch(/Codex 模組已停用，角色都在 Claude 上，不能把角色換到 Codex/)
+    expect(said).toMatch(/Codex 模組已停用，沒有角色用 Codex，不能把角色換到 Codex/)
     // It says where the person turns it on, so the brain can tell them.
     expect(said).toMatch(/crew 網頁的「模型」分頁按［打開 Codex］/)
     expect(seen.live()?.tuned).toEqual({ pm: { limit: 120_000 }, techlead: { limit: 150_000 } })
     await w.clock.advance(30 * 60_000)
-    expect(digests(w)).toMatch(/Codex 模組已停用，角色都在 Claude 上：你換到 Codex 的角色回到 Claude/)
+    expect(digests(w)).toMatch(/Codex 模組已停用，沒有角色用 Codex：你換到 Codex 的角色回到 Claude/)
     expect(codexRuns(w)).toEqual([])
   })
 
@@ -205,7 +205,7 @@ describe('the Codex module off', () => {
     await w.clock.advance(HEARTBEAT_MS)
     await settle(w)
     expect(seen.live()?.modelAsks ?? []).toEqual([])
-    expect(seen.found.join('\n')).toMatch(/Codex 模組已停用，角色都在 Claude 上：UI\/UX 回到 Claude/)
+    expect(seen.found.join('\n')).toMatch(/Codex 模組已停用，沒有角色用 Codex：UI\/UX 回到 Claude/)
     // Started from the heartbeat, the work waits for a frame of the engine's, and then goes on on Claude at the pick the question offered.
     expect(w.spawned).toEqual([])
     await frame($)
@@ -214,7 +214,7 @@ describe('the Codex module off', () => {
     expect(uiux?.model).toBe('sonnet')
     expect(seen.live()?.roles?.uiux?.state).toBe('working')
     await w.clock.advance(30 * 60_000)
-    expect(digests(w)).toMatch(/你的建議 M-2 沒有執行：Codex 模組已停用，角色都在 Claude 上/)
+    expect(digests(w)).toMatch(/你的建議 M-2 沒有執行：Codex 模組已停用，沒有角色用 Codex/)
     expect(codexRuns(w)).toEqual([])
   })
 
@@ -235,7 +235,7 @@ describe('the Codex module off', () => {
     await w.clock.advance(HEARTBEAT_MS)
     await settle(w)
     expect(carry.patch).toBeUndefined()
-    expect(seen.found.join('\n')).toMatch(/Codex 模組已停用，角色都在 Claude 上：PM 回到 Claude → 接續 docs\/PRD\.md/)
+    expect(seen.found.join('\n')).toMatch(/Codex 模組已停用，沒有角色用 Codex：PM 回到 Claude → 接續 docs\/PRD\.md/)
     // Started from the heartbeat, the PM waits for a frame of the engine's.
     expect(w.spawned.filter(s => s.subagentType === 'crew:pm')).toHaveLength(1)
     await frame($)
@@ -303,7 +303,7 @@ describe('the Codex module off', () => {
     expect(uiux?.model).toMatch(/^(haiku|sonnet|opus|fable)/)
     expect(seen.live()?.modelAsks ?? []).toEqual([])
     await w.clock.advance(30 * 60_000)
-    expect(digests(w)).toMatch(/你的建議 M-2 沒有執行：Codex 模組已停用，角色都在 Claude 上/)
+    expect(digests(w)).toMatch(/你的建議 M-2 沒有執行：Codex 模組已停用，沒有角色用 Codex/)
     expect(codexRuns(w)).toEqual([])
   })
 
@@ -349,7 +349,7 @@ describe('the Codex module off', () => {
     // Both questions went and the PM is free, with nothing started while crew was stopped.
     expect(seen.live()?.modelAsks ?? []).toEqual([])
     expect(seen.live()?.roles?.pm).toMatchObject({ state: 'idle' })
-    expect(seen.found.join('\n')).toMatch(/Codex 模組已停用，角色都在 Claude 上：PM 回到 Claude/)
+    expect(seen.found.join('\n')).toMatch(/Codex 模組已停用，沒有角色用 Codex：PM 回到 Claude/)
     expect(w.spawned.filter(s => s.subagentType === 'crew:pm')).toHaveLength(1)
     // 接續 gives the PM's work again, on Claude.
     await $.command.run(command('resume'))
@@ -358,7 +358,7 @@ describe('the Codex module off', () => {
     expect(pms).toHaveLength(2)
     expect(pms[1]?.model).toMatch(/^(haiku|sonnet|opus|fable)/)
     await w.clock.advance(30 * 60_000)
-    expect(digests(w)).toMatch(/你的建議 M-2 沒有執行：Codex 模組已停用，角色都在 Claude 上/)
+    expect(digests(w)).toMatch(/你的建議 M-2 沒有執行：Codex 模組已停用，沒有角色用 Codex/)
     expect(codexRuns(w)).toEqual([])
   })
 
@@ -392,10 +392,10 @@ describe('the Codex module off', () => {
     expect(w.disk.get(`${ROOT}/.crew/memory/memories.jsonl`) ?? '').not.toMatch(/Codex/)
     const told = w.toasts.join('\n')
     expect(told).toMatch(/已執行大腦的建議（DEC-\d+）：全端的輪替門檻改成 120K/)
-    expect(told).toMatch(/沒有執行大腦的建議：Codex 模組已停用，角色都在 Claude 上/)
+    expect(told).toMatch(/沒有執行大腦的建議：Codex 模組已停用，沒有角色用 Codex/)
     expect(told).not.toMatch(/改用 Codex/)
     await w.clock.advance(30 * 60_000)
-    expect(digests(w)).toMatch(/你的建議 Q-02 沒有執行：Codex 模組已停用，角色都在 Claude 上/)
+    expect(digests(w)).toMatch(/你的建議 Q-02 沒有執行：Codex 模組已停用，沒有角色用 Codex/)
     expect(codexRuns(w)).toEqual([])
   })
 
@@ -421,12 +421,12 @@ describe('the Codex module off', () => {
     await ui.unmount()
     await settle(w)
     expect(w.store.get(CODEX_MODULE)).toEqual({ on: false })
-    expect(w.toasts.join('\n')).toMatch(/已停用 Codex 模組：角色都在 Claude 上跑；你在 Codex 的設定都留著/)
+    expect(w.toasts.join('\n')).toMatch(/已停用 Codex 模組：沒有角色用 Codex；你在 Codex 的設定都留著/)
     // What the person set on Codex stays in the store as they set it.
     expect((w.store.get(`settings:${ROOT}`) as { engines: unknown }).engines).toEqual(engines)
     const ran = codexRuns(w).length
     const off = await paneText($, 'models')
-    expect(off).toMatch(/Codex 模組：已停用，角色都在 Claude 上/)
+    expect(off).toMatch(/Codex 模組：已停用，沒有角色用 Codex/)
     expect(off).not.toMatch(/固定 6\.1 Terra|Codex ✓/)
     // The flow runs all on Claude, the PM fixed on Codex included, and crew runs no codex.
     await $.command.run(command('start docs/PRD.md'))
@@ -438,7 +438,7 @@ describe('the Codex module off', () => {
     expect(codexRuns(w)).toHaveLength(ran)
     // A role's Codex choices cannot be picked while it is off.
     const said = String((await crew($, { action: 'tune', role: 'qa', engine: 'codex', text: 'x' })).result)
-    expect(said).toMatch(/Codex 模組已停用，角色都在 Claude 上，不能把角色換到 Codex/)
+    expect(said).toMatch(/Codex 模組已停用，沒有角色用 Codex，不能把角色換到 Codex/)
     // Turned on again: Codex is checked at once, and the person's settings on it are back.
     const ui2 = await paneUi($)
     await ui2.press({ key: 'tab-models' })

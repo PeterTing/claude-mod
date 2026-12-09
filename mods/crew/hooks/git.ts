@@ -360,12 +360,14 @@ export const stuckMoveSaid = (branch: string, dir: string, base: string): string
 /**
  * git fetch of one branch for startOf: no hooks, no gc, no tags or
  * submodules, no credential helper's login window, and ssh in BatchMode (no
- * passphrase asked on a terminal nobody reads) unless the person set their
- * own (core.sshCommand, GIT_SSH): theirs is left to work as they set it.
+ * passphrase asked on a terminal nobody reads) that gives up on a host that
+ * does not answer, as crew's reads for going live do (readArgv), unless the
+ * person set their own (core.sshCommand, GIT_SSH): theirs is left to work as
+ * they set it.
  */
 export const fetchArgv = (root: string, remote: string, branch: string, ownSsh: boolean): string[] =>
   // Named both ends, the remote's own fetch refspecs set aside (--refmap=): this one ref moves, whatever the remote keeps.
-  ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'credential.interactive=false', ...(ownSsh ? [] : ['-c', 'core.sshCommand=ssh -o BatchMode=yes']), '-C', root, 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--refmap=', remote, `+refs/heads/${branch}:refs/remotes/${remote}/${branch}`]
+  ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'credential.interactive=false', ...(ownSsh ? [] : ['-c', 'core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=15']), '-C', root, 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--refmap=', remote, `+refs/heads/${branch}:refs/remotes/${remote}/${branch}`]
 
 /** Where the remote is said to be in a toast: fetched now, or as git last fetched it. */
 export const remoteSaid = (fetched: boolean, sha: string): string => `遠端${fetched ? '最新' : '（上次抓到）'}的 ${sha.slice(0, 7)}`

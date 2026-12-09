@@ -6,7 +6,7 @@ import type { Op, Tracker } from './board'
 import { emptyLive, metricsOf, runGap, snapshotOf, stopKey, usageSignals } from './live'
 import { barCells, percent } from './model'
 import type { Snapshot } from './model'
-import { bandText, bar, paneFailure } from './views'
+import { bandText, bar, paneFailure, statusWords, waitingAll } from './views'
 import { withCommits, withResults, withReviews } from './git'
 import { withDecisions } from './designs'
 import { itemPageOf } from './details'
@@ -111,7 +111,7 @@ describe('snapshotOf', () => {
   })
 
   test('counts items finished per day and lists the latest first', () => {
-    const s = snapshotOf({ board: BOARD, live: LIVE, now: NOW })
+    const s = snapshotOf({ board: BOARD, live: LIVE, now: NOW, offsetAt: () => 0 })
     expect(s.progress?.daily.at(-1)).toEqual({ day: '10/15', done: 2 })
     expect(s.progress?.daily.find(d => d.day === '10/13')).toEqual({ day: '10/13', done: 1 })
     expect(s.progress?.recent[0]).toMatchObject({ id: 'TC-002', role: 'qa', age: '2 分鐘前' })
@@ -122,6 +122,17 @@ describe('snapshotOf', () => {
     expect(s.roles.map(r => r.id)).toEqual(['pm', 'uiux', 'fullstack', 'qa', 'techlead'])
     expect(s.roles.find(r => r.id === 'pm')).toMatchObject({ state: 'working', doing: '確認 AC-003', context: 8_000, limit: 60_000, route: { tier: 'S', model: 'Sonnet 5.5', effort: 'high' } })
     expect(s.roles.find(r => r.id === 'uiux')).toMatchObject({ state: 'idle', doing: '—' })
+  })
+
+  test('says a run on Cursor at work when Claude’s usage holds new work finishes this round, as a run on Claude does', () => {
+    const held: CrewLive = {
+      ...LIVE,
+      claude: { windows: [], hold: { kind: 'session', percent: 95 } },
+      roles: { ...LIVE.roles, fullstack: { state: 'working', doing: 'TASK-001', context: 0, label: 'Composer 2.5', effort: '', tier: 'M', engine: 'cursor' } },
+    }
+    const s = snapshotOf({ board: BOARD, live: held, now: NOW })
+    expect(s.roles.find(r => r.id === 'fullstack')?.held).toBe('finishing')
+    expect(s.roles.find(r => r.id === 'pm')?.held).toBe('finishing')
   })
 
   test('lists open questions only, and threads with who wrote to whom', () => {
@@ -155,6 +166,30 @@ describe('snapshotOf', () => {
     expect(s.progress).toBeNull()
     expect(s.gates).toEqual([])
     expect(s.today).toBe(0)
+  })
+
+  test('leaves out, when brief, only what the tabs alone show: the line above the prompt and the pane’s few lines read the same', () => {
+    const reqs = requirementsOf('## 訂閱\n- 可以選月繳方案\n- 可以取消訂閱')
+    const prd = { requirements: reqs }
+    for (const live of [LIVE, { ...LIVE, flow: { stage: 'testing' as const, round: 1, retries: 0 } }, { ...LIVE, questions: [] }, emptyLive()]) {
+      for (const board of [BOARD, null]) {
+        const whole = snapshotOf({ board, live, now: NOW, prd, boardProblem: board === null ? '.crew/prd-tracker.json 讀不懂' : undefined })
+        const brief = snapshotOf({ board, live, now: NOW, prd, boardProblem: board === null ? '.crew/prd-tracker.json 讀不懂' : undefined, brief: true })
+        expect(bandText(brief, 'crew')).toBe(bandText(whole, 'crew'))
+        expect(waitingAll(brief)).toBe(waitingAll(whole))
+        expect(statusWords(brief)).toEqual(statusWords(whole))
+        // The threads and each requirement's row are the tabs' own: not worked out, and nothing else differs.
+        expect(brief.threads).toEqual([])
+        expect(brief.requirements).toBeUndefined()
+        const { threads: _threads, requirements: _rows, ...rest } = whole
+        const { threads: _none, requirements: _unset, ...same } = brief
+        expect(same).toEqual(rest)
+      }
+    }
+    // The whole one does hold them: the thread on AC-003 and a row for each requirement.
+    const whole = snapshotOf({ board: BOARD, live: LIVE, now: NOW, prd })
+    expect(whole.threads.map(t => t.item)).toEqual(['AC-003'])
+    expect(whole.requirements).toHaveLength(2)
   })
 })
 
@@ -443,6 +478,39 @@ describe('the full-stack’s commits', () => {
       const idle: CrewLive = { ...emptyLive(), prdPath: 'docs/PRD.md', flow: { stage: 'planning', round: 0, retries: 0 } }
       const onCodex = (tier: 'S' | 'M' | 'L' | 'XL') => ({ tier, model: '6.1 Sol', effort: 'xhigh' })
       expect(row(planned, idle, 'TASK-002', onCodex)?.route).toEqual({ tier: 'M', model: '6.1 Sol', effort: 'xhigh' })
+    })
+
+    test('show a task that touches sign-in at least 難, as crew builds it, and one waiting for review on the review table', () => {
+      const idle: CrewLive = { ...emptyLive(), prdPath: 'docs/PRD.md', flow: { stage: 'planning', round: 0, retries: 0 } }
+      const signIn = apply(tested, [{ op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '登入 API', detail: '', size: 'S' }], 'techlead')
+      expect(row(signIn, idle, 'TASK-001')?.route).toEqual({ tier: 'L', model: labelOf('fable'), effort: 'high' })
+      // The tech lead not yet at it: the review table's step for the task's tier, not Opus.
+      const both = withCommits(planned, new Map([['TASK-002', ['def5678abc']]])) ?? planned
+      const queued: CrewLive = { ...emptyLive(), prdPath: 'docs/PRD.md', flow: { stage: 'reviewing', round: 0, retries: 0, building: 'TASK-002', reviewing: { task: 'TASK-002', sha: 'def5678abc' } } }
+      expect(row(both, queued, 'TASK-002')?.route).toEqual({ tier: 'M', model: labelOf('sonnet'), effort: 'high' })
+    })
+
+    test('show a task under way at a builder’s place past the first on what that place runs now', () => {
+      const second: CrewLive = {
+        ...building,
+        roles: ran,
+        slots: { 'fullstack-2': { state: 'working', doing: 'TASK-002', context: 0, tier: 'M', label: 'Composer 2.5', effort: '', engine: 'cursor' } },
+        flow: { stage: 'building', round: 0, retries: 0, jobs: { 'TASK-002': { slot: 2, home: 2, retries: 0, reviews: 0 } } },
+      }
+      expect(row(planned, second, 'TASK-002')?.route).toEqual({ tier: 'M', model: 'Composer 2.5', effort: '' })
+    })
+
+    test('give the planned models the task when it is not started, and none once it is', () => {
+      const idle: CrewLive = { ...emptyLive(), prdPath: 'docs/PRD.md', flow: { stage: 'planning', round: 0, retries: 0 } }
+      const asked: (string | undefined)[] = []
+      const plan = (tier: 'S' | 'M' | 'L' | 'XL', item?: string) => {
+        asked.push(item)
+        return { tier, model: item === undefined ? labelOf('sonnet') : 'Composer 2.5', effort: item === undefined ? 'high' : '' }
+      }
+      expect(row(half, idle, 'TASK-002', plan)?.route).toEqual({ tier: 'M', model: 'Composer 2.5', effort: '' })
+      expect(row(half, idle, 'TASK-001', plan)?.route).toEqual({ tier: 'S', model: labelOf('sonnet'), effort: 'high' })
+      expect(asked).toContain('TASK-002')
+      expect(asked).not.toContain('TASK-001')
     })
   })
 
@@ -817,5 +885,28 @@ describe('why a test case is not through G6, as the person reads it', () => {
     expect(runGap(none({ why: 'missing', run: 'r1' }, 'TC-003'), { unrun: { ok: ['TC-003'] } }, true)).toBe('找不到測試：crew 分支上沒有測試檔寫這個編號（你回答過照現在繼續，不算通過）')
     // A mark crew could not have written is none.
     expect(runGap(none({ why: 'gone', run: 'r1' }), {}, true)).toBe('沒有結果（測試指令的輸出裡找不到）')
+  })
+})
+
+describe('a design’s page, where its mockup is seen', () => {
+  const drawn = apply(BOARD, [{ op: 'add_design', feature: 'PRD-001', title: '方案選擇頁', kind: 'screen', body: '版面：方案卡片三張。', html: '<p>mockup</p>' } as Op], 'uiux')
+  const live: CrewLive = { ...emptyLive(), prdPath: 'docs/PRD.md' }
+  const mockupLines = (web?: boolean) => {
+    const page = itemPageOf({ board: drawn, live, snap: snapshotOf({ board: drawn, live, now: NOW }), requirements: [], now: NOW, ...(web === undefined ? {} : { web }) }, 'SCR-001')
+    return { url: (page as { url?: string }).url, lines: page.sections.find(s => s.title === '可以點的畫面')?.lines ?? [] }
+  }
+
+  test('on crew’s web page points to the decide tab’s designs there, with no link and no word of the brain publishing', () => {
+    const { url, lines } = mockupLines(true)
+    expect(lines).toEqual(['第 1 版，在 crew 網頁「待你決定」的「設計稿」看'])
+    expect(url).toBeUndefined()
+    // A claude.ai page once published leaves no link either: the web page is the one place.
+    const published = itemPageOf({ board: drawn, live: { ...live, review: { path: 'docs/PRD.md', url: 'https://claude.ai/x' } } as CrewLive, snap: snapshotOf({ board: drawn, live, now: NOW }), requirements: [], now: NOW, web: true }, 'SCR-001')
+    expect((published as { url?: string }).url).toBeUndefined()
+    expect(lines.join('')).not.toMatch(/請大腦重新發佈/)
+  })
+
+  test('elsewhere still says to ask the brain to publish the page when none is open', () => {
+    expect(mockupLines().lines).toEqual(['第 1 版，在待你決定頁上看。現在沒有開著的待你決定頁，要看的話請大腦重新發佈'])
   })
 })

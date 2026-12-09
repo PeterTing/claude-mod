@@ -120,7 +120,7 @@ export type CodexEnd = {
   steps?: RunStep[]
 }
 
-const isOutput = (v: unknown): v is CodexOutput => {
+export const isOutput = (v: unknown): v is CodexOutput => {
   const o = v as CodexOutput
   return typeof o === 'object' && o !== null && typeof o.report === 'string' && Array.isArray(o.actions) && o.actions.every(a => typeof a?.tool === 'string' && typeof a?.input === 'string') && (o.commit === undefined || typeof o.commit === 'string')
 }

@@ -47,6 +47,20 @@ describe('crew from its pane', () => {
     await ui.unmount()
   })
 
+  test('a start pressed on crew’s web page says the PM splits the PRD, with no empty brackets where its model is not yet known', async ($, on) => {
+    const w = world($, on, { web: true })
+    await start($)
+    for (let n = 0; n < 10 && w.web.started === 0; n++) await w.clock.advance(1_000)
+    expect(w.web.started).toBeGreaterThan(0)
+    w.web.say({ t: 'hello', client: 'c-local-0001', tab: 'overview', via: 'local' })
+    await w.clock.advance(1_000)
+    w.web.say({ t: 'press', client: 'c-local-0001', key: 'start', kind: 'press', id: 'p-1', via: 'local' })
+    const toasts = () => w.web.posts.flatMap(p => (JSON.parse(p.body) as { frame?: { toasts?: { text: string }[] } }).frame?.toasts ?? []).map(t => t.text)
+    for (let n = 0; n < 10 && !toasts().some(t => /crew 開始/.test(t)); n++) await w.clock.advance(1_000)
+    // The press is done before the engine starts the PM: its model is not known yet, and the sentence names none.
+    expect(toasts().filter(t => /crew 開始/.test(t))).toEqual(['crew：crew 開始：PM 正在拆 docs/PRD.md。進度在 crew 網頁。'])
+  })
+
   test('a control whose work fails says so, as crew’s own answer to the press', async ($, on) => {
     const w = world($, on)
     await start($)

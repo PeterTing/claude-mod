@@ -101,6 +101,14 @@
     // The number of what the page last said of itself (the events stream's address, then each /vis): the server passes on none older
     // than what crew heard last (a /vis given up on that still arrives). It counts on from when the page loaded, so a page reloaded does too.
     visSeq: Date.now(),
+    // The words of the last frame this tab showed, by the frame's mark, time and words' numbers: the frame the server gives a page that
+    // connects again is that one, and its words are not shown twice. Kept in the tab too, for a reload.
+    toastsSeen: '',
+    // When the events stream was last heard from (opened, a frame, the server's ping): a stream silent too long is taken as lost.
+    heard: 0,
+    // Whether this stream has sent a named ping: a server of an earlier version (still running until crew reloads) sends only
+    // comments the page cannot see, so its stream is never taken as lost for being silent.
+    pinged: false,
   }
 
   const clientId = () => {
@@ -137,7 +145,16 @@
     t.append(p, x)
     ui.toasts.append(t)
     while (ui.toasts.children.length > 4) ui.toasts.firstElementChild.remove()
-    setTimeout(() => t.remove(), TOAST_MS)
+    const fade = () => setTimeout(() => t.remove(), TOAST_MS)
+    if (document.visibilityState !== 'hidden') return fade()
+    // A word that comes while the tab is in the background (crew's late end of a press or a decision) waits for the person:
+    // its time starts once the tab is shown again.
+    const shown = () => {
+      if (document.visibilityState === 'hidden') return
+      document.removeEventListener('visibilitychange', shown)
+      fade()
+    }
+    document.addEventListener('visibilitychange', shown)
   }
 
   let savedTimer = 0
@@ -745,8 +762,14 @@
     const path = typeof d.path === 'string' ? d.path : ''
     const mark = typeof d.mark === 'string' ? d.mark : ''
     const over = d.over === true
+    // How many wait in this page's own column above the frame: the decide page counts them with its own.
+    const others = typeof d.others === 'number' && Number.isFinite(d.others) ? Math.max(0, Math.min(999, Math.floor(d.others))) : 0
     if (was && was.src === d.src && was.path === path) {
       was.over = over
+      if (was.others !== others) {
+        was.others = others
+        if (was.ready) tellDecide({ crew: 'others', n: others })
+      }
       // The same page with something new on it: it fetches its data again and keeps what the person was typing.
       if (was.mark !== mark) {
         was.mark = mark
@@ -754,7 +777,7 @@
       }
     } else {
       ui.decide.replaceChildren()
-      state.decide = { src: d.src, path, mark, over, frame: null, ready: false, show: null }
+      state.decide = { src: d.src, path, mark, over, others, frame: null, ready: false, show: null }
     }
     showDecide()
   }
@@ -847,6 +870,7 @@
     if (!m || typeof m !== 'object') return
     if (m.crew === 'ready') {
       tellDecide({ crew: 'live', on: state.live })
+      tellDecide({ crew: 'others', n: d.others || 0 })
       viewport()
       // A thing a press on crew's pane named, waiting for the decide page to be there.
       d.ready = true
@@ -1042,7 +1066,16 @@
     if (f.body !== undefined) drawMain(f.body)
     if (f.decide !== undefined) drawDecide(f.decide)
     if (f.go !== undefined) applyGo(f.go)
-    for (const t of Array.isArray(f.toasts) ? f.toasts : []) if (t && typeof t.text === 'string') toast(t.text)
+    const words = (Array.isArray(f.toasts) ? f.toasts : []).filter(t => t && typeof t.text === 'string')
+    if (words.length > 0) {
+      // The mark too: the time is to the minute, and crew numbers its words from 1 again when it reloads.
+      const seen = `${f.mark}|${f.at}|${words.map(t => t.id).join(',')}`
+      if (seen !== (kept.get('sessionStorage', 'crew.toasts') ?? state.toastsSeen)) {
+        state.toastsSeen = seen
+        kept.set('sessionStorage', 'crew.toasts', seen)
+        for (const t of words) toast(t.text)
+      }
+    }
     // crew's end of a decision it was still working on: the decide page finds its item by the send's id.
     for (const x of Array.isArray(f.decided) ? f.decided : []) {
       if (x && typeof x.id === 'string' && DECIDE_ID.test(x.id) && typeof x.ok === 'boolean') tellDecide({ crew: 'late', id: x.id, ok: x.ok, text: typeof x.text === 'string' ? x.text.slice(0, 400) : '' })
@@ -1183,9 +1216,11 @@
   const VIS_AGAIN_MS = 8000
   const VIS_MAX_MS = 60000
   const VIS_WAIT_MS = 10000
+  const HELLO_WAIT_MS = 10000
   const hidden = () => document.visibilityState === 'hidden'
+  const deadline = ms => (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? { signal: AbortSignal.timeout(ms) } : {})
   // A /vis with no answer (a phone that changed networks) is given up after VIS_WAIT_MS, so it holds up none after it.
-  const visDeadline = () => (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? { signal: AbortSignal.timeout(VIS_WAIT_MS) } : {})
+  const visDeadline = () => deadline(VIS_WAIT_MS)
   const sayShown = () => {
     clearTimeout(state.visTimer)
     const es = state.es
@@ -1233,7 +1268,16 @@
     const url = `/events?client=${encodeURIComponent(state.client)}&tab=${encodeURIComponent(state.tab)}&t=${encodeURIComponent(state.token || '')}${state.go ? `&go=${encodeURIComponent(state.go)}` : ''}${state.told ? '' : '&v=0'}&vs=${state.visSeq}`
     const es = new EventSource(url)
     state.es = es
+    state.heard = Date.now()
+    state.pinged = false
+    // The server's ping, every 15 seconds: the stream is still there.
+    es.addEventListener('ping', () => {
+      if (state.es !== es) return
+      state.heard = Date.now()
+      state.pinged = true
+    })
     es.onopen = () => {
+      state.heard = Date.now()
       state.retry = 0
       // crew has the place: a reconnect later does not take the page there again.
       state.go = ''
@@ -1242,6 +1286,7 @@
       sayShown()
     }
     es.onmessage = ev => {
+      state.heard = Date.now()
       let f
       try {
         f = JSON.parse(ev.data)
@@ -1255,11 +1300,21 @@
     }
   }
 
+  // A stream that goes silent with no error (the Mac asleep, the network gone quietly) is lost: the server pings every 15 seconds,
+  // so three missed say so, and the page connects again instead of showing an old drawing as live. Only once this stream has
+  // pinged: a page newer than the server it talks to (crew not yet reloaded) would otherwise drop a quiet stream every 45 seconds.
+  const SILENT_MS = 45000
+  setInterval(() => {
+    const es = state.es
+    if (es && es.readyState === 1 && state.pinged && Date.now() - state.heard > SILENT_MS) lose()
+  }, 5000)
+
   async function hello() {
     if (state.stopped) return
     let r
     try {
-      r = await post('/hello', {})
+      // An answer that never comes (the Mac asleep) is given up, and tried again.
+      r = await post('/hello', {}, deadline(HELLO_WAIT_MS))
     } catch (e) {
       return lose()
     }

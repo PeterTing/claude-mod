@@ -142,8 +142,9 @@ export async function claudeCatalog($: any, where: Where): Promise<void> {
     if (kept.unread?.version === version && now - kept.unread.at < CATALOG_RETRY_MS) return
     if (kept.asking?.version === version && now - kept.asking.at < CATALOG_ASKING_MS) return
     await $.store.set(CATALOG_KEY, { ...kept, asking: { version, at: now } })
-    const home = String($.env.get('HOME') ?? '')
-    const bins = [...new Set([String($.env.get('CLAUDE_CODE_EXECPATH') ?? ''), 'claude', home === '' ? '' : `${home}/.local/bin/claude`].filter(b => b !== ''))]
+    // The host answers env reads as a promise. Only claude on PATH or a full path is run: a relative one would be a file in the repo crew runs in.
+    const home = String((await $.env.get('HOME')) ?? '')
+    const bins = [...new Set([String((await $.env.get('CLAUDE_CODE_EXECPATH')) ?? ''), 'claude', home === '' ? '' : `${home}/.local/bin/claude`].filter(b => b === 'claude' || b.startsWith('/')))]
     for (const alias of ALIASES.filter(a => had?.latest[a] === undefined)) {
       // Each alias asked under a fresh hold, so a slow one does not let another session start the same questions.
       if (alias !== ALIASES.find(a => had?.latest[a] === undefined)) await $.store.set(CATALOG_KEY, { ...(await readCatalog($)), asking: { version, at: await $.clock.now() } })

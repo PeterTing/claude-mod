@@ -4,6 +4,7 @@ import {
   addMemory,
   estimateTokens,
   idsIn,
+  leaks,
   nextMemoryId,
   packMemories,
   parseMemories,
@@ -11,6 +12,7 @@ import {
   searchMemories,
   serializeMemories,
   tokensOf,
+  unreadLines,
 } from './memory'
 import type { MemoryEntry } from './memory'
 import { resultsOf } from './runs'
@@ -428,6 +430,241 @@ describe('redact', () => {
     const line = redact(JSON.stringify({ t: 1, text: 'password=hunter2x', from: 'pm' }))
     expect((JSON.parse(line) as { from: string }).from).toBe('pm')
   })
+
+  test('masks an OAuth response, a key inside a longer name and a quoted key with a prefix', () => {
+    expect(redact('{"access_token":"ya29.a0AfH6SMBx1234abcd","refresh_token":"1//0gAbCdEf123456","token_type":"Bearer"}')).toBe(
+      '{"access_token":"[已遮罩]","refresh_token":"[已遮罩]","token_type":"Bearer"}',
+    )
+    expect(redact('{"accessToken":"abc123def456ghi"}')).toBe('{"accessToken":"[已遮罩]"}')
+    expect(redact('{"id_token":"abc.123.def456"}')).toBe('{"id_token":"[已遮罩]"}')
+    expect(redact('"userPassword":"Hunter2024!"')).toBe('"userPassword":"[已遮罩]"')
+    expect(redact('dbPassword: "Hunter2024"')).toBe('dbPassword: "[已遮罩]"')
+    expect(redact("accessToken: 'abc123def456'")).toBe("accessToken: '[已遮罩]'")
+    expect(redact('authToken=abc123def456')).toBe('authToken=[已遮罩]')
+    expect(redact('PGPASSWORD=Hunter2024')).toBe('PGPASSWORD=[已遮罩]')
+  })
+
+  test('masks a framework\'s secret key, a private key and the other key names a settings file prints', () => {
+    for (const key of ['SECRET_KEY', 'SECRET_KEY_BASE', 'DJANGO_SECRET_KEY', 'RAILS_MASTER_KEY', 'APP_KEY', 'ENCRYPTION_KEY', 'SIGNING_KEY', 'secretKey']) {
+      expect(redact(`${key}=django-insecure-abc123xyz`)).toBe(`${key}=[已遮罩]`)
+    }
+    expect(redact('PRIVATE_KEY=0x4c0883a69102937d6231471b5dbb6204fe512961708279f2')).toBe('PRIVATE_KEY=[已遮罩]')
+    expect(redact('private_key: RSA-2048')).toBe('private_key: [已遮罩]')
+  })
+
+  test('masks a connection string with no account, a Token header and more kinds of keys', () => {
+    expect(redact('redis://:pw12345@cache:6379/0')).toBe('redis://:[已遮罩]@cache:6379/0')
+    expect(redact('rediss://:Hunter2024@cache:6380')).toBe('rediss://:[已遮罩]@cache:6380')
+    expect(redact('Authorization: Token 0123456789abcdef0123')).toBe('Authorization: Token [已遮罩]')
+    for (const key of [
+      'whsec_AbCdEf0123456789AbCd',
+      'rk_live_AbCdEf0123456789',
+      'npm_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789',
+      'glpat-' + 'AbCdEf0123456789_xyZ',
+      'xapp-1-A0123456789-abcdef',
+      'hf_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789',
+      'sbp_' + '0123456789abcdef0123456789abcdef01234567',
+      'ASIAABCDEFGHIJKLMNOP',
+    ]) {
+      expect(redact(`用 ${key} 呼叫`)).toBe('用 [已遮罩] 呼叫')
+    }
+  })
+
+  test('leaves alone a key name in code, a word after it, a path, a commit and an image', () => {
+    const plain = [
+      'accessToken: string',
+      'nextPageToken: undefined',
+      'refreshToken: props.refreshToken',
+      '{"confirmPassword":"確認密碼","newPassword":"新密碼"}',
+      'maxTokens: 4096',
+      'total_tokens=1234567',
+      'tokenizer: "cl100k_base"',
+      'primary_key: user_id',
+      'Authorization: token required',
+      '密碼：至少 8 個字元',
+      'secret key: required',
+      'private key: RSA-2048',
+      '加密金鑰長度 256',
+      'spin: 1234567',
+      'npm_config_registry=https://registry.npmjs.org/',
+      '--- PASS: TestLogin (0.00s)',
+      'src/auth/accessToken.ts:42:7 and src/secret_key.py',
+      'commit 45e06f9b3c1d2e4f5a6b7c8d9e0f1a2b3c4d5e6f',
+      'merged 3e88fcf into main',
+      '<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==">',
+      'The password field must not be empty.',
+    ]
+    for (const text of plain) {
+      expect(redact(text)).toBe(text)
+      expect(leaks(text)).toBe(false)
+    }
+  })
+
+  test('masks a password of letters alone after a Chinese key, whatever stands before the key', () => {
+    // Only a key of Latin letters is read as part of a longer name (`accessToken`): `DB密碼` is the key 密碼 after a word.
+    const said: [string, string][] = [
+      ['DB密碼：postgres', 'DB密碼：[已遮罩]'],
+      ['root密碼是 changeme', 'root密碼是 [已遮罩]'],
+      ['admin密碼: letmein', 'admin密碼: [已遮罩]'],
+      ['QA密碼：password', 'QA密碼：[已遮罩]'],
+      ['MySQL密碼為 secretpass', 'MySQL密碼為 [已遮罩]'],
+      ['請用 DB密碼：postgres 登入', '請用 DB密碼：[已遮罩] 登入'],
+      ['root口令：changeme', 'root口令：[已遮罩]'],
+      ['DB密码=postgres', 'DB密码=[已遮罩]'],
+      ['密碼：postgres', '密碼：[已遮罩]'],
+      ['資料庫密碼：postgres', '資料庫密碼：[已遮罩]'],
+    ]
+    for (const [text, masked] of said) {
+      expect(redact(text)).toBe(masked)
+      expect(leaks(text)).toBe(true)
+    }
+    for (const text of ['accessToken: string', '密碼：至少 8 個字元', 'DB密碼：required', 'nextPageToken: undefined']) {
+      expect(redact(text)).toBe(text)
+      expect(leaks(text)).toBe(false)
+    }
+  })
+
+  test('leaves alone what code writes after a key inside a longer name: a toggle, a route, a colour, a value read from another, a call', () => {
+    const code = [
+      // A login screen's own script.
+      'showPassword = !showPassword',
+      'this.showPassword=!this.showPassword',
+      '@click="showPassword = !showPassword"',
+      'hasToken = !!user.auth_token',
+      'forgotPassword: "/auth/forgot-password"',
+      'resetPassword: "/auth/reset-password/:token"',
+      'iconToken: "./img/lock-icon.svg"',
+      'apiToken: "/api/v1/token"',
+      '"colorToken": "#0055ff"',
+      'colorToken: #0055ff',
+      'accessToken = response.data.access_token',
+      'accessToken: user?.access_token',
+      'nextToken = res2.data.next_token',
+      'firstToken = rows[0].access_token',
+      'call(accessToken = response.data.access_token)',
+      'apiToken = process.env.API_TOKEN',
+      'resetToken = crypto.randomBytes(32).toString("hex")',
+      'apiToken: z.string().min(1)',
+      'sessionToken = sessionStorage.getItem(TOKEN_KEY)',
+      'colorToken: "var(--token-color)"',
+      'colorToken: "--token-color"',
+      'spaceToken: "--space-4"',
+      'PGPASSWORD=$DB_PASSWORD',
+      'PGPASSWORD=${DB_PASSWORD}',
+      '<PasswordField showPassword={!showPassword} accessToken={session.access_token} />',
+      '"primaryToken":"rgb(0,85,255)"',
+      'gradientToken: "linear-gradient(90deg,#0055ff,#00aaff)"',
+      'appSecret = "{{APP_SECRET}}"',
+      '"authToken": "{{ auth_token }}"',
+      '"x_api_key": "<your-key>"',
+      'strongPassword = /^(?=.*[A-Z])(?=.*\\d).{8,}$/',
+      // Words of a screen under a quoted key: more than one word, or Chinese.
+      '"invalidPassword": "密碼至少 8 個字元"',
+      '"weakPassword": "Password must be at least 8 characters"',
+      '"shadowToken": "0 1px 2px rgba(0,0,0,.2)"',
+      // As before.
+      'accessToken: string',
+      'const [showPassword, setShowPassword] = useState(false)',
+      'setPassword(e.target.value)',
+      'type={showPassword ? "text" : "password"}',
+      'isTokenValid = checkToken(token)',
+      'hasPassword = Boolean(user.passwordHash)',
+    ]
+    for (const text of code) {
+      expect(redact(text)).toBe(text)
+      expect(leaks(text)).toBe(false)
+    }
+  })
+
+  test('still masks a secret after a key inside a longer name, one that only starts like code with it', () => {
+    const secrets: [string, string][] = [
+      ['PGPASSWORD=hunter2hunter2', 'PGPASSWORD=[已遮罩]'],
+      ['DB_PASSWORD=hunter2hunter2', 'DB_PASSWORD=[已遮罩]'],
+      ['dbPassword: "Tr0ub4dor&3xyz"', 'dbPassword: "[已遮罩]"'],
+      ['accessToken: "eyJhbGciOiJIUzI1NiJ9.e30.abc123def456"', 'accessToken: "[已遮罩]"'],
+      ['"userPassword":"Hunter2024!"', '"userPassword":"[已遮罩]"'],
+      ['{"access_token":"ya29.a0AfH6SMBx1234abcd"}', '{"access_token":"[已遮罩]"}'],
+      // `!` before what is no name.
+      ['dbPassword=!Secret1', 'dbPassword=[已遮罩]'],
+      ['dbPassword: "!Tr0ub4dor"', 'dbPassword: "[已遮罩]"'],
+      // A `/` or a `#` before what is no route and no colour.
+      ['dbPassword=/Tr0ub4dor&3', 'dbPassword=[已遮罩]'],
+      ['dbPassword: "/x9Kq2mZ"', 'dbPassword: "[已遮罩]"'],
+      ['"colorToken": "#c0ffee1"', '"colorToken": "[已遮罩]"'],
+      ['apiToken=#0055ffaa11', 'apiToken=[已遮罩]'],
+      // `$`, `--`, `{{…}}` and `<…>` around what is no name.
+      ['dbPassword=$ecret12', 'dbPassword=[已遮罩]'],
+      ['dbPassword=--Tr0ub4dor', 'dbPassword=[已遮罩]'],
+      ['"authToken": "{{Tr0ub4dor&3}}"', '"authToken": "[已遮罩]"'],
+      ['"x_api_key": "<Tr0ub4dor3>"', '"x_api_key": "[已遮罩]"'],
+      // Dots between what are no names: a name and a number as people make a password, digits among letters.
+      ['adminPassword=peter.ting88', 'adminPassword=[已遮罩]'],
+      ['{"id_token":"abc.123.def456"}', '{"id_token":"[已遮罩]"}'],
+      ['authToken=abc123def456', 'authToken=[已遮罩]'],
+      ['userToken = token_1234', 'userToken = [已遮罩]'],
+      ['userPassword=$uperman', 'userPassword=[已遮罩]'],
+      // A bracket after what is no name, braces around what is none.
+      ['dbPassword: "Tr0ub4dor(3)"', 'dbPassword: "[已遮罩]"'],
+      ['dbPassword={Tr0ub4dor3}', 'dbPassword=[已遮罩]'],
+      // In quotes a value is text: no name negated, no chain of names, no call of a script's.
+      ['adminPassword: "!changeme"', 'adminPassword: "[已遮罩]"'],
+      ['adminPassword: "peter.ting_x"', 'adminPassword: "[已遮罩]"'],
+      ['"userPassword":"get_Secret()"', '"userPassword":"[已遮罩]"'],
+    ]
+    for (const [text, masked] of secrets) {
+      expect(redact(text)).toBe(masked)
+      expect(leaks(text)).toBe(true)
+    }
+  })
+
+  test('masks what follows a key that stands alone as it always did, code or not', () => {
+    const alone: [string, string][] = [
+      ['password = !visible', 'password = [已遮罩]'],
+      ['token: "#0055ff"', 'token: "[已遮罩]"'],
+      ['password: "/auth/forgot-password"', 'password: "[已遮罩]"'],
+      ['token = response.data.access_token', 'token = [已遮罩]'],
+      ['{"token": "#0055ff"}', '{"token": "[已遮罩]"}'],
+    ]
+    for (const [text, masked] of alone) {
+      expect(redact(text)).toBe(masked)
+      expect(leaks(text)).toBe(true)
+    }
+  })
+
+  test('a client secret key standing alone is read as a key of its own: a value that looks like code is masked as it was before', () => {
+    const alone: [string, string][] = [
+      ['clientSecret=!Changeme', 'clientSecret=[已遮罩]'],
+      ['clientSecret: Hunter2.Hunter', 'clientSecret: [已遮罩]'],
+      ['CLIENTSECRET=pass.word_x', 'CLIENTSECRET=[已遮罩]'],
+      ['clientSecret=Pa(ss)w0rd!', 'clientSecret=[已遮罩]'],
+      ['client_secret=Tr0ub4dor3xyz', 'client_secret=[已遮罩]'],
+      ['client-secret: Tr0ub4dor3xyz', 'client-secret: [已遮罩]'],
+    ]
+    for (const [text, masked] of alone) {
+      expect(redact(text)).toBe(masked)
+      expect(leaks(text)).toBe(true)
+    }
+    // Inside a longer name it is read as any key there is: code after it stays.
+    for (const code of ['myClientSecret = !myClientSecret', 'showClientSecret = !showClientSecret']) {
+      expect(redact(code)).toBe(code)
+      expect(leaks(code)).toBe(false)
+    }
+  })
+
+  test('reads a long value after a key inside a longer name once', () => {
+    for (const long of [`accessToken=${'a.b_'.repeat(100_000)}`, `accessToken=${'!'.repeat(400_000)}`, `accessToken=${'/a-'.repeat(130_000)}`, `"x_token": "${'a) '.repeat(130_000)}"`, `"x_token": "${'))))'.repeat(100_000)}"`]) {
+      const t = Date.now()
+      redact(long)
+      expect(Date.now() - t).toBeLessThan(2_000)
+    }
+  })
+
+  test('reads a long run of letters and digits once, with the new key names', () => {
+    const long = 'aB3'.repeat(150_000)
+    const t = Date.now()
+    expect(redact(long)).toBe(long)
+    expect(Date.now() - t).toBeLessThan(2_000)
+  })
 })
 
 describe('nextMemoryId', () => {
@@ -670,5 +907,26 @@ describe('parseMemories and serializeMemories', () => {
     const text = serializeMemories(list)
     expect(text.split('\n').filter(Boolean).length).toBe(2)
     expect(parseMemories(`${text}not json\n{"id":1}\n`)).toEqual(list)
+  })
+})
+
+describe('unreadLines', () => {
+  const good = JSON.stringify(entry({ id: 'MEM-001', text: 'a' }))
+  test('keeps a line that does not parse and an entry of a kind this crew does not know, as written', () => {
+    const broken = '{"id":"DEC-004","type":"DEC","text":"只做月'
+    const newer = JSON.stringify({ ...entry({ id: 'DEC-005', text: 'b' }), type: 'RULE' })
+    expect(unreadLines(`${good}\n${broken}\n\n${newer}\n`)).toEqual([broken, newer])
+  })
+
+  test('leaves out git’s conflict markers, so a merge’s markers are not written back', () => {
+    const text = ['<<<<<<< HEAD', good, '||||||| base', '=======', good.replace('MEM-001', 'MEM-002'), '>>>>>>> other', ''].join('\n')
+    expect(unreadLines(text)).toEqual([])
+  })
+
+  test('writes them back after the entries', () => {
+    const list = [entry({ id: 'MEM-001', text: 'a' })]
+    expect(serializeMemories(list, ['oops'])).toBe(`${good}\noops\n`)
+    expect(serializeMemories([], ['oops'])).toBe('oops\n')
+    expect(serializeMemories(list, [])).toBe(`${good}\n`)
   })
 })

@@ -124,12 +124,13 @@ export function BrainTab({ el, fixes, view, act }: { el: El; fixes: FixesView | 
 export function BrainLine({ el, fixes, act }: { el: El; fixes: FixesView | undefined; act: Act }) {
   const { Box, Text, Button } = el
   const working = (fixes?.rows ?? []).filter(r => r.state === 'working')
-  const bugs = (fixes?.rows ?? []).filter(r => r.state === 'bug')
+  // crew's bugs with a question still held: one whose questions the flow closed waits on nothing.
+  const bugs = (fixes?.rows ?? []).filter(r => r.state === 'bug' && r.reopen)
   if (working.length === 0 && bugs.length === 0) return null
   return (
     <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
       <Text color="suggestion" wrap="wrap">
-        大腦正在處理 crew 的系統問題 {working.length} 件{bugs.length > 0 ? `，${bugs.length} 件是 crew 的 bug 等修` : ''}：不用你處理。
+        {working.length === 0 ? `crew 的 bug ${bugs.length} 件等 crew 修好：不用你處理。` : `大腦正在處理 crew 的系統問題 ${working.length} 件${bugs.length > 0 ? `，${bugs.length} 件是 crew 的 bug 等修` : ''}：不用你處理。`}
       </Text>
       <Button key="fix-see" label="看紀錄" plain onPress={() => act.tab('brain')} />
     </Box>

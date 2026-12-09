@@ -1,10 +1,10 @@
-import { describe, expect, test } from 'claude-code/testing'
-import type { Engine } from 'claude-code/testing'
+import { describe, expect, test as kitTest } from 'claude-code/testing'
+import type { Engine, TestRest } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { UNRUN_FIX } from './flow'
 import { HEARTBEAT_MS } from './live'
-import { agentOf, APP_CMD, APP_URL, approve, build, checked, command, designed, done, paneText, PLAN, ROOT, SPLIT, start, tested, world, write } from './world'
+import { agentOf, APP_CMD, APP_URL, approve, build, checked, command, designed, done, paneText, PLAN, ROOT, SPLIT, start, termChecked, tested, world, write } from './world'
 
 /**
  * Each feature the person passed goes live on their own press: crew brings
@@ -16,6 +16,15 @@ import { agentOf, APP_CMD, APP_URL, approve, build, checked, command, designed, 
  * the ones the PM says go first; one only production has goes live before
  * the person accepts it there.
  */
+
+/**
+ * Every test here runs crew's whole flow up to a ship, the page open, many
+ * heartbeats long: the kit's 5 s ends them on a busy machine before any check
+ * fails, hiding a real failure among the timeouts. A test given its own
+ * options keeps them, its own time over this one.
+ */
+const test = (name: string, ...rest: TestRest) =>
+  rest.length === 1 ? kitTest(name, { timeoutMs: 60_000 }, rest[0]) : kitTest(name, { timeoutMs: 60_000, ...rest[0] }, rest[1])
 
 type W = ReturnType<typeof world>
 
@@ -518,14 +527,14 @@ describe('each feature goes live on the person’s press', () => {
     const w = world($, on, { split: true, web: true })
     lay(w)
     const hub = github(w)
-    // 登入 is shared (station base), built first; 正式金流設定 is PRD-001's, for going live only (station launch).
+    // 共用版面 is shared (station base), built first; 正式環境設定 is PRD-001's, for going live only (station launch).
     await handed($, w, {
       tasks: ['TASK-001', 'TASK-002', 'TASK-003', 'TASK-004'],
       plan: [
-        { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '登入', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base' },
+        { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '共用版面', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base' },
         { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '方案頁', detail: '', size: 'S', touches: ['src/plan.ts'], after: ['TASK-001'] },
         { op: 'add_task', feature: 'PRD-002', criteria: ['AC-002'], title: '取消流程', detail: '', size: 'S', touches: ['src/cancel.ts'], after: ['TASK-001'] },
-        { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '正式金流設定', detail: '', size: 'S', touches: ['src/pay.ts'], station: 'launch', after: ['TASK-002'] },
+        { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '正式環境設定', detail: '', size: 'S', touches: ['src/pay.ts'], station: 'launch', after: ['TASK-002'] },
       ],
     })
     expect(await pass(w, 'PRD-001')).toBe('crew 記下了：PRD-001 通過。')
@@ -958,7 +967,7 @@ describe('each feature goes live on the person’s press', () => {
     expect(hub.merges).toHaveLength(2)
   })
 
-  test('a clash held is tried again every ten minutes while the page is open, three times in all, then waits for ［重試］', async ($, on) => {
+  test('a clash held is tried again every ten minutes while the page is open, three times in all, then waits for ［重試］', { timeoutMs: 150_000 }, async ($, on) => {
     const w = world($, on, { split: true, web: true })
     lay(w)
     github(w)
@@ -976,7 +985,7 @@ describe('each feature goes live on the person’s press', () => {
     expect(recOf(w, 'PRD-001')).toMatchObject({ state: 'held', tries: 3 })
   })
 
-  test('a commit that came onto the branch after QA’s check and the person’s pass holds the feature for good: crew never ships a version nobody accepted', async ($, on) => {
+  test('a commit that came onto the branch after QA’s check and the person’s pass holds the feature for good: crew never ships a version nobody accepted', { timeoutMs: 150_000 }, async ($, on) => {
     const w = world($, on, { split: true, web: true })
     lay(w)
     const hub = github(w)
@@ -1296,6 +1305,33 @@ describe('each feature goes live on the person’s press', () => {
     await awaitShip(w, () => shipOf(w, 'PRD-001')?.state === 'ready', 60)
     expect(shipOf(w, 'PRD-001')).toMatchObject({ state: 'ready', pr: 12, note: `測試通過；${QA_UNKNOWN}` })
     expect(prBody(w)).not.toContain('crew 找不到 QA')
+  })
+
+  test('a feature checked in a terminal as the project has no app: the version QA ran its commands on is tied to the card, with no note of a QA look missing', async ($, on) => {
+    const w = world($, on, { split: true, web: true })
+    lay(w)
+    github(w)
+    // The terminal QA runs its commands in: each prints a greeting.
+    on('tool.call', { tool: 'Bash' }, (_$, e: any) => ({ result: { stdout: `Hello, ${String(e.command).split(' ').pop() ?? ''}`, stderr: '', interrupted: false } }))
+    await start($)
+    await $.command.run(command('no-app'))
+    await planned($)
+    for (const task of ['TASK-001', 'TASK-002']) {
+      for (let n = 0; n < 10 && (taskBranch(w, task) === undefined || builderOf(w, task) === ''); n++) await frame($)
+      w.commit(`${task}: 做好了`, taskBranch(w, task) ?? '')
+      await done($, builderOf(w, task))
+      await approve($, task)
+      await drain($)
+    }
+    await termChecked($)
+    await until(w, () => cardOf(w, 'PRD-001') !== undefined && cardOf(w, 'PRD-002') !== undefined, 30)
+    expect((await press(w, 'crew staging：沒有'))?.ok).toBe(true)
+    await pass(w, 'PRD-001')
+    await awaitShip(w, () => shipOf(w, 'PRD-001')?.state === 'ready', 60)
+    // As after a check in the app: the version QA checked is known, so the card has nothing to add.
+    expect(shipOf(w, 'PRD-001')).toMatchObject({ state: 'ready', pr: 12 })
+    expect(shipOf(w, 'PRD-001')?.note).toBeUndefined()
+    expect(prBody(w)).not.toContain('這個專案沒有 app')
   })
 
   test('a pull request merged on GitHub before the press is taken as merged: crew merges nothing and watches its deploy', async ($, on) => {
@@ -2251,5 +2287,226 @@ describe('each feature goes live on the person’s press', () => {
     await awaitShip(w, () => told(w, '回滾後 CI 部署沒有成功'), 20)
     expect(told(w, `回滾後 CI 部署沒有成功（Deploy）。CI 的紀錄：${RUN}。請查出原因並修好，讓這個功能能重新上線。`)).toBe(true)
     expect(told(w, '這個功能上線後回滾了（回滾的 PR 已經合併到主幹）：只修這個功能，不要動其他功能。')).toBe(true)
+  })
+
+  test('a feature merged by its pull request has its test case steps moved to .crew/archive/ on a heartbeat after, the person told once, and the board read whole', async ($, on) => {
+    const w = world($, on, { split: true, web: true })
+    lay(w)
+    const hub = github(w)
+    await handed($, w)
+    const board = () => JSON.parse(w.disk.get(`${ROOT}/.crew/prd-tracker.json`) ?? '{}') as { prd_items: { id: string; test_cases: Record<string, unknown>[] }[] }
+    const archived = () => [...w.disk.keys()].filter(p => p.startsWith(`${ROOT}/.crew/archive/`))
+    const moves = () => w.toasts.filter(t => t.includes('搬到了 .crew/archive/'))
+    // Heartbeats before it goes live: nothing live, nothing moved.
+    await passing(w, HEARTBEAT_MS * 2)
+    expect(archived()).toEqual([])
+    expect(await pass(w, 'PRD-001')).toBe('crew 記下了：PRD-001 通過。')
+    await shipped(w, hub, 'PRD-001')
+    await passing(w, HEARTBEAT_MS * 2)
+    expect(archived()).toEqual([expect.stringMatching(/\/\.crew\/archive\/PRD-001-[0-9a-f]{6}\.json$/)])
+    const name = archived()[0]?.split('/').at(-1)
+    expect(board().prd_items.find(i => i.id === 'PRD-001')?.test_cases[0]).toMatchObject({ steps: [], expected: '', crew_archived: name })
+    // PRD-002 waits for the person: its cases stay on the board.
+    expect(board().prd_items.find(i => i.id === 'PRD-002')?.test_cases[0]).toMatchObject({ steps: ['s'], expected: 'e' })
+    expect(board().prd_items.find(i => i.id === 'PRD-002')?.test_cases[0]?.crew_archived).toBeUndefined()
+    expect(moves()).toHaveLength(1)
+    expect(moves()[0]).toContain('crew 把 1 個已上線功能的設計稿、test case 步驟和任務細節搬到了 .crew/archive/')
+    // PRD-002 is done and waits its turn to go live: not one crew could not confirm.
+    expect(moves()[0]).not.toContain('另外有')
+    // Its card and record read the same as before the move.
+    expect(shipOf(w, 'PRD-001')?.merged).toBe((hub.prs[0]?.merge ?? '').slice(0, 7))
+    await passing(w, HEARTBEAT_MS * 2)
+    expect(moves()).toHaveLength(1)
+  })
+
+  test("a feature whose version is on the mainline already (the person merged it themselves) has its test case steps moved to .crew/archive/ on a heartbeat after", async ($, on) => {
+    const w = world($, on, { split: true, web: true })
+    lay(w)
+    github(w)
+    await handed($, w)
+    const board = () => JSON.parse(w.disk.get(`${ROOT}/.crew/prd-tracker.json`) ?? '{}') as { prd_items: { id: string; test_cases: Record<string, unknown>[] }[] }
+    const archived = () => [...w.disk.keys()].filter(p => p.startsWith(`${ROOT}/.crew/archive/`))
+    const moves = () => w.toasts.filter(t => t.includes('搬到了 .crew/archive/'))
+    await passing(w, HEARTBEAT_MS * 2)
+    expect(archived()).toEqual([])
+    // The person merged PRD-001's branch into main on their own, before passing it.
+    const branch = (w.store.get(`work:${ROOT}:docs/PRD.md`) as { features?: Record<string, { branch: string }> } | undefined)?.features?.['PRD-001']?.branch ?? ''
+    expect(w.git.branches.get(branch)?.length ?? 0).toBeGreaterThan(0)
+    w.git.remote.set('main', [...(w.git.branches.get(branch) ?? [])])
+    expect(await pass(w, 'PRD-001')).toBe('crew 記下了：PRD-001 通過。')
+    await awaitShip(w, () => recOf(w, 'PRD-001')?.state === 'merged')
+    expect(recOf(w, 'PRD-001')).toMatchObject({ state: 'merged', deploy: { state: 'unknown', why: '主幹 main 上已經有這個版本：crew 沒有開 PR，部署的狀態請到 CI 看' } })
+    await passing(w, HEARTBEAT_MS * 2)
+    expect(archived()).toEqual([expect.stringMatching(/\/\.crew\/archive\/PRD-001-[0-9a-f]{6}\.json$/)])
+    const name = archived()[0]?.split('/').at(-1)
+    expect(board().prd_items.find(i => i.id === 'PRD-001')?.test_cases[0]).toMatchObject({ steps: [], expected: '', crew_archived: name })
+    expect(board().prd_items.find(i => i.id === 'PRD-002')?.test_cases[0]?.crew_archived).toBeUndefined()
+    expect(moves()).toHaveLength(1)
+  })
+
+  /** The person's repo on a remote that is not GitHub: crew ships nothing itself, and the card asks the person to take a passed feature live their own way. */
+  const notGithub = (w: W) => {
+    lay(w)
+    w.git.config.set('remote.origin.url', 'git@gitlab.example.com:acme/shop.git')
+  }
+  const NOT_GITHUB = '遠端 origin 不在 GitHub：crew 只會用 GitHub 的 PR 上線，這個功能請照你們平常的方式上線。合進主幹之後，請在這台電腦更新主幹（git fetch 或 git pull），crew 下一次例行檢查就會把它記成已上線'
+  const NO_REMOTE = '這個 repo 沒有遠端（remote）：crew 只會用 GitHub 的 PR 上線，請照你們平常的方式上線。crew 要從遠端的主幹才看得出功能有沒有上線，所以沒有遠端時，你們上線之後這張卡片也不會改成已上線'
+  const BY_HAND = '主幹 main 上已經有這個功能的修改：是你們自己合進去的，crew 沒有開 PR，部署的狀態請照你們平常的方式確認'
+  const pageText = (w: W): string => [...w.disk.entries()].filter(([p]) => p.includes('/designs/') && p.endsWith('.html')).map(([, t]) => t).join('\n')
+  /**
+   * The bar above a feature's card, as the page's own script has it (the test kit runs no page script): a card whose ship is
+   * live in the page's shipLive (deploying, live, failed, unknown) says its work is on the mainline, through mainCap, before
+   * any word of crew's branch. Holds for the page crew wrote; the card's ship, as crew hands it, is checked beside it.
+   */
+  const mainBar = (w: W): void => {
+    const page = pageText(w)
+    expect(page).toContain("function shipLive(s) { return !!s && (s.state === 'deploying' || s.state === 'live' || s.state === 'failed' || s.state === 'unknown'); }")
+    expect(page).toContain("function mainCap(s, run, none) { return shipLive(s) && !(s.back && s.back.state === 'merged') ? '這個功能的修改已經合進主幹' + (s.main ? ' ' + s.main : '') + '，在主幹上' + run + (none ? '' : ' ') + '就看得到。' : ''; }")
+    expect(page).toContain("var onMain = mainCap(a.ship, run, none);\n    box.append(el('p', { class: 'cap', text: onMain || ((mine ? ")
+  }
+
+  test('a feature held as its remote is not on GitHub stays as it is while its work is not on the mainline: the card still asks the person to take it live, and nothing is moved', async ($, on) => {
+    const w = world($, on, { split: true, web: true })
+    notGithub(w)
+    await handed($, w)
+    expect(await pass(w, 'PRD-001')).toBe('crew 記下了：PRD-001 通過。')
+    await awaitShip(w, () => recOf(w, 'PRD-001')?.state === 'held')
+    expect(recOf(w, 'PRD-001')).toMatchObject({ state: 'held', why: NOT_GITHUB })
+    await passing(w, HEARTBEAT_MS * 3)
+    expect(recOf(w, 'PRD-001')).toMatchObject({ state: 'held', why: NOT_GITHUB })
+    expect(shipOf(w, 'PRD-001')).toMatchObject({ state: 'held', why: NOT_GITHUB })
+    expect([...w.disk.keys()].filter(p => p.startsWith(`${ROOT}/.crew/archive/`))).toEqual([])
+    expect(w.toasts.some(t => t.includes('.crew/archive/'))).toBe(false)
+  })
+
+  test('a feature held as its remote is not on GitHub, its work then merged into the mainline by the person as the card asked: taken as live on a heartbeat, its card says so, and its big fields are moved with no word of features without a record', async ($, on) => {
+    const w = world($, on, { split: true, web: true })
+    notGithub(w)
+    await handed($, w)
+    const board = () => JSON.parse(w.disk.get(`${ROOT}/.crew/prd-tracker.json`) ?? '{}') as { prd_items: { id: string; test_cases: Record<string, unknown>[] }[] }
+    const archived = () => [...w.disk.keys()].filter(p => p.startsWith(`${ROOT}/.crew/archive/`))
+    const moves = () => w.toasts.filter(t => t.includes('搬到了 .crew/archive/'))
+    expect(await pass(w, 'PRD-001')).toBe('crew 記下了：PRD-001 通過。')
+    await awaitShip(w, () => recOf(w, 'PRD-001')?.state === 'held')
+    expect(shipOf(w, 'PRD-001')).toMatchObject({ state: 'held', why: NOT_GITHUB })
+    // The person merges PRD-001's branch into main and pushes it: the tracking ref moves with the push.
+    const work = w.store.get(`work:${ROOT}:docs/PRD.md`) as { features?: Record<string, { branch: string }>; tasks?: Record<string, { branch: string }> } | undefined
+    const line = [...(w.git.branches.get(work?.features?.['PRD-001']?.branch ?? '') ?? [])]
+    for (const c of w.git.branches.get(work?.tasks?.['TASK-001']?.branch ?? '') ?? []) if (!line.some(x => x.sha === c.sha)) line.push(c)
+    expect(line.length).toBeGreaterThan(0)
+    w.git.remote.set('main', [...line])
+    w.git.branches.set('refs/remotes/origin/main', [...line])
+    await passing(w, HEARTBEAT_MS * 3)
+    expect(recOf(w, 'PRD-001')).toMatchObject({ state: 'merged', sha: line[0]?.sha, deploy: { state: 'unknown', why: BY_HAND } })
+    // The card: gone live, no longer one to take live, nor one waiting for the person.
+    expect(shipOf(w, 'PRD-001')).toMatchObject({ state: 'unknown', main: 'main', deploy: { state: 'unknown', why: BY_HAND } })
+    expect(shipOf(w, 'PRD-001')?.why).toBeUndefined()
+    // The card's bar: the page's shipLive takes unknown as live, so it reads 這個功能的修改已經合進主幹 main，在主幹上就看得到。
+    mainBar(w)
+    // Moved, said once, with no word of features without a record (PRD-002 waits for the person on its own branch).
+    expect(archived()).toEqual([expect.stringMatching(/\/\.crew\/archive\/PRD-001-[0-9a-f]{6}\.json$/)])
+    expect(board().prd_items.find(i => i.id === 'PRD-001')?.test_cases[0]).toMatchObject({ steps: [], expected: '' })
+    expect(board().prd_items.find(i => i.id === 'PRD-002')?.test_cases[0]?.crew_archived).toBeUndefined()
+    expect(moves()).toHaveLength(1)
+    expect(moves()[0]).not.toContain('另外有')
+    // PRD-002, not merged, stays as it was.
+    await pass(w, 'PRD-002')
+    await awaitShip(w, () => recOf(w, 'PRD-002')?.state === 'held')
+    await passing(w, HEARTBEAT_MS * 2)
+    expect(recOf(w, 'PRD-002')).toMatchObject({ state: 'held', why: NOT_GITHUB })
+    expect(moves()).toHaveLength(1)
+  })
+
+  test('a feature merged into the mainline by hand while this session stops leading (decision 4): the session that follows by then writes nothing of it; once it leads again, it is taken as live', async ($, on) => {
+    const w = world($, on, { split: true, web: true })
+    notGithub(w)
+    await handed($, w)
+    expect(await pass(w, 'PRD-001')).toBe('crew 記下了：PRD-001 通過。')
+    await awaitShip(w, () => recOf(w, 'PRD-001')?.state === 'held')
+    const work = w.store.get(`work:${ROOT}:docs/PRD.md`) as { features?: Record<string, { branch: string }>; tasks?: Record<string, { branch: string }> } | undefined
+    const line = [...(w.git.branches.get(work?.features?.['PRD-001']?.branch ?? '') ?? [])]
+    for (const c of w.git.branches.get(work?.tasks?.['TASK-001']?.branch ?? '') ?? []) if (!line.some(x => x.sha === c.sha)) line.push(c)
+    // git's look whether the feature's work is on the mainline takes a minute: meanwhile another session takes the lead.
+    w.slow.git = { has: 'merge-base --is-ancestor', ms: 60_000, held: 0, after: 'shipped:' }
+    w.git.remote.set('main', [...line])
+    w.git.branches.set('refs/remotes/origin/main', [...line])
+    for (let n = 0; n < 40 && w.slow.git.held === 0; n++) {
+      await w.clock.advance(10_000)
+      await settle()
+    }
+    expect(w.slow.git.held).toBe(1)
+    const key = `helm:${ROOT}`
+    const other = { v: 1, seat: 'other-seat', name: '桌面版（~/repo）', since: w.clock.now(), gen: 2, why: 'takeover' }
+    const otherLeads = async (ms: number) => {
+      for (let t = 0; t < ms; t += 30_000) {
+        w.store.set(key, { ...other, at: w.clock.now() })
+        await w.clock.advance(30_000)
+        await settle()
+      }
+    }
+    await otherLeads(90_000)
+    expect((w.store.get(key) as { seat?: string }).seat).toBe('other-seat')
+    // The look ended once this session followed: the record stays as it was, and stays so at the heartbeats that follow.
+    expect(recOf(w, 'PRD-001')).toMatchObject({ state: 'held', why: NOT_GITHUB })
+    await otherLeads(HEARTBEAT_MS * 2)
+    expect(recOf(w, 'PRD-001')).toMatchObject({ state: 'held', why: NOT_GITHUB })
+    expect(w.prompts.some(p => p.includes('使用者自己合進去的'))).toBe(false)
+    // The other session ends: this one leads again, and its own heartbeat takes the feature as live.
+    w.store.delete(key)
+    await w.clock.advance(5_000)
+    await settle()
+    expect((w.store.get(key) as { seat?: string } | undefined)?.seat).not.toBe('other-seat')
+    for (let n = 0; n < 4 && recOf(w, 'PRD-001')?.state !== 'merged'; n++) await passing(w, HEARTBEAT_MS)
+    expect(recOf(w, 'PRD-001')).toMatchObject({ state: 'merged', sha: line[0]?.sha, deploy: { state: 'unknown', why: BY_HAND } })
+  })
+
+  test('a feature held as its remote is not on GitHub, merged on the remote’s own page: crew does not fetch on its heartbeats, so it stays held, its card asking the person to update the mainline here; once the tracking ref moves (the person fetched), the next heartbeat takes it as live', async ($, on) => {
+    const w = world($, on, { split: true, web: true })
+    notGithub(w)
+    await handed($, w)
+    expect(await pass(w, 'PRD-001')).toBe('crew 記下了：PRD-001 通過。')
+    await awaitShip(w, () => recOf(w, 'PRD-001')?.state === 'held')
+    const work = w.store.get(`work:${ROOT}:docs/PRD.md`) as { features?: Record<string, { branch: string }>; tasks?: Record<string, { branch: string }> } | undefined
+    const line = [...(w.git.branches.get(work?.features?.['PRD-001']?.branch ?? '') ?? [])]
+    for (const c of w.git.branches.get(work?.tasks?.['TASK-001']?.branch ?? '') ?? []) if (!line.some(x => x.sha === c.sha)) line.push(c)
+    expect(line.length).toBeGreaterThan(0)
+    const fetched = w.git.fetches.length
+    // Merged on the remote's web page: only the remote moves, not this machine's tracking ref.
+    w.git.remote.set('main', [...line])
+    await passing(w, HEARTBEAT_MS * 3)
+    expect(w.git.fetches.length).toBe(fetched)
+    expect(recOf(w, 'PRD-001')).toMatchObject({ state: 'held', why: NOT_GITHUB })
+    expect(shipOf(w, 'PRD-001')).toMatchObject({ state: 'held', why: NOT_GITHUB })
+    // The person runs git fetch here, as the card says: only the tracking ref moves.
+    w.git.branches.set('refs/remotes/origin/main', [...line])
+    await passing(w, HEARTBEAT_MS * 2)
+    expect(recOf(w, 'PRD-001')).toMatchObject({ state: 'merged', sha: line[0]?.sha, deploy: { state: 'unknown', why: BY_HAND } })
+    expect(shipOf(w, 'PRD-001')).toMatchObject({ state: 'unknown', main: 'main' })
+  })
+
+  test('a feature held as the repo has no remote: its card says crew cannot see the mainline, so the card stays as it is after the person takes it live', async ($, on) => {
+    const w = world($, on, { split: true, web: true })
+    await handed($, w)
+    expect(await pass(w, 'PRD-001')).toBe('crew 記下了：PRD-001 通過。')
+    await awaitShip(w, () => recOf(w, 'PRD-001')?.state === 'held')
+    expect(recOf(w, 'PRD-001')).toMatchObject({ state: 'held', why: NO_REMOTE })
+    await passing(w, HEARTBEAT_MS * 3)
+    expect(shipOf(w, 'PRD-001')).toMatchObject({ state: 'held', why: NO_REMOTE })
+  })
+
+  test('a feature gone live whose rollback then merged: the bar above its card no longer says its work is on the mainline, as the rollback took it off; one not rolled back still says so', async ($, on) => {
+    const w = world($, on, { split: true, web: true })
+    lay(w)
+    const hub = github(w)
+    await handed($, w)
+    await rolledBack(w, hub)
+    // The card crew hands the page: live as the page's shipLive reads it (failed), its rollback merged.
+    expect(shipOf(w, 'PRD-001')).toMatchObject({ state: 'failed', main: 'main', back: { state: 'merged', deploy: { state: 'success' } } })
+    // The page's mainCap (the test kit runs no page script, nor code made from text): a ship whose rollback merged gets no
+    // mainline words, so the bar says crew's branch as before; any other live one still says its work is on the mainline.
+    const page = pageText(w)
+    expect(page).toContain("function mainCap(s, run, none) { return shipLive(s) && !(s.back && s.back.state === 'merged') ? '這個功能的修改已經合進主幹'")
+    expect(page).not.toContain("function mainCap(s, run, none) { return shipLive(s) ? ")
+    expect(page).toContain("var onMain = mainCap(a.ship, run, none);\n    box.append(el('p', { class: 'cap', text: onMain || ((mine ? '這個功能在 crew 的分支 ' + br.name")
   })
 })

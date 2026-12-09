@@ -629,7 +629,7 @@ const handedInBackground = async ($: Engine, w: W) => {
 }
 
 describe('the app kept for acceptance, left in the background by its start command (docker compose up -d)', () => {
-  test('stays up past a decision on another feature and the heartbeat, and the card says it runs in the background', async ($, on) => {
+  test('stays up past a decision on another feature and the heartbeat, and the card says it runs in the background', { timeoutMs: 60_000 }, async ($, on) => {
     const w = world($, on, { web: true })
     await handedInBackground($, w)
     const stops = w.app.stops.length
@@ -869,7 +869,7 @@ describe('the app kept for acceptance, each feature on a branch of its own', () 
 })
 
 describe('the app kept for acceptance, as crew moves the PRD to a branch per feature', () => {
-  test('the move waits for the app to go down; a feature QA checked before says the app runs that version', async ($, on) => {
+  test('the move waits for the app to go down; a feature QA checked before says the app runs that version', { timeoutMs: 60_000 }, async ($, on) => {
     const w = world($, on, { web: true })
     await handed($, w)
     await press(w, 'crew 驗收 app：開 PRD-001')
@@ -892,7 +892,7 @@ describe('the app kept for acceptance, as crew moves the PRD to a branch per fea
     expect((cardOf(w, 'PRD-001') as { branch?: unknown } | undefined)?.branch).toMatchObject({ name: 'crew/prd', own: false, why: expect.stringMatching(/QA 檢查的是它搬到自己的分支（crew\/prd-prd-001）之前、在 crew\/prd 上的版本/) })
   })
 
-  test('the move’s tests hold it: pressed while they run, it starts once they are done', async ($, on) => {
+  test('the move’s tests hold it: pressed while they run, it starts once they are done', { timeoutMs: 60_000 }, async ($, on) => {
     const w = world($, on, { web: true })
     await handed($, w)
     w.tests.ms = 60_000

@@ -255,6 +255,22 @@ describe('applyOps errors', () => {
     }
   })
 
+  test('takes no source of a new feature that is not a PRD requirement’s id, as link_requirements takes none, and changes nothing', () => {
+    const t = withTwoFeatures()
+    for (const sources of [['需求 3'], ['R-1'], ['R-abc123', 'R-ABC12G'], ['']]) {
+      const r = run(t, [{ op: 'add_criterion', feature: 'PRD-001', text: '同一批的另一筆' }, { op: 'add_feature', title: '匯出', summary: '', sources }])
+      expect(r.ok).toBe(false)
+      if (!r.ok) expect(r.errors).toEqual([`add_feature：${sources.find(s => !/^R-[0-9a-f]{6}$/.test(s))} 不是 PRD 需求編號（R-…）`])
+    }
+    // The board is as it was: the batch's other op did not go in either.
+    expect(t.prd_items.map(i => i.title)).toEqual(['方案選擇', '取消訂閱'])
+    expect(criteriaOf(t.prd_items[0]!).map(c => c.text)).toEqual(['可以選月繳方案'])
+    // Ids of the right form go in as before, whether or not a PRD holds them; so does a feature with no source.
+    const ok = run(t, [{ op: 'add_feature', title: '匯出', summary: '', sources: ['R-abc123', 'R-def456', 'R-abc123'] }, { op: 'add_feature', title: '匯入', summary: '' }])
+    expect(ok.ok).toBe(true)
+    if (ok.ok) expect(ok.tracker.prd_items.slice(2).map(i => i.source_refs)).toEqual([['R-abc123', 'R-def456'], []])
+  })
+
   test('lets only the PM link or drop PRD requirements', () => {
     for (const op of [
       { op: 'link_requirements', feature: 'PRD-001', requirements: ['R-abc123'] },
@@ -969,6 +985,13 @@ describe('the review of a task', () => {
   const mark = (t: Tracker, id: string, fields: Record<string, unknown>): Tracker => ({
     ...t,
     prd_items: t.prd_items.map(i => ({ ...i, tasks: i.tasks.map(x => ((x as { id?: string }).id === id ? { ...(x as object), ...fields } : x)) })),
+  })
+
+  test('lists the tasks in the plan by their numbers, TASK-2 before TASK-10', () => {
+    const b = planned()
+    const renumbered = { ...b, prd_items: b.prd_items.map((i, n) => ({ ...i, tasks: i.tasks.map(x => ({ ...(x as object), id: n === 0 ? 'TASK-10' : 'TASK-2' })) })) } as Tracker
+    expect(liveTasksOf(renumbered).map(x => x.id)).toEqual(['TASK-2', 'TASK-10'])
+    expect(liveTasksOf(b).map(x => x.id)).toEqual(['TASK-001', 'TASK-002'])
   })
 
   test('counts toward G5 only once the tech lead approved the task’s newest commit', () => {

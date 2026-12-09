@@ -2,7 +2,7 @@ import { describe, expect, test } from 'claude-code/testing'
 
 import { applyOps, designsOf, newTracker } from './board'
 import type { NoneMark, Op, Task, Tracker } from './board'
-import { acceptsOf, acceptStand, blockedChoice, buildPrompt, CHECK_ACCEPT, CHECK_RETRY, checkPrompt, INITIAL, proposeToQa, reviewPrompt, step, untaskedChoice, untoldOf, UNRUN_FIX, UNRUN_GO, UNRUN_QA, withWords } from './flow'
+import { acceptsOf, acceptStand, blockedChoice, buildPrompt, CHECK_ACCEPT, CHECK_RETRY, checkPrompt, INITIAL, MERGE_FIX, MERGE_STAND, MERGE_TESTS_REFUSED_BY, mergeHoldQuestion, proposeToQa, reviewPrompt, step, TESTS_REFUSED_BY, untaskedChoice, untoldOf, UNRUN_FIX, UNRUN_GO, UNRUN_QA, withWords } from './flow'
 import { imagesSaid, saidCut } from './attach'
 import { brainOptions, goOnOnly, unreachedIn } from './brainops'
 import { withCommits, withNones, withResults, withReviews } from './git'
@@ -147,7 +147,8 @@ describe('step', () => {
       { type: 'role_done', role: 'qa', board: board(SPLIT, [tc(['AC-001', 'AC-002'])]) },
     ])
     expect(state.stage).toBe('planning')
-    expect(actions.at(-1)).toMatchObject({ type: 'spawn', role: 'techlead', route: { label: 'Opus 5.5', effort: 'high' } })
+    // Breaking a PRD into tasks is ordinary work: Sonnet did it as well as Opus in the 2026-12-02 evaluation.
+    expect(actions.at(-1)).toMatchObject({ type: 'spawn', role: 'techlead', route: { label: 'Sonnet 5.5', effort: 'high' } })
     expect((actions.at(-1) as { prompt: string }).prompt).toMatch(/2 條驗收條件[\s\S]*add_task/)
   })
 
@@ -189,6 +190,31 @@ describe('step', () => {
     const going = step(held.state, { type: 'look', board: b, room: { limit: 1 } })
     expect(going.actions).toEqual([{ type: 'find_app', feature: 'PRD-001' }])
     expect(step(going.state, { type: 'look', board: b, room: { limit: 1 } }).actions).toEqual([])
+  })
+
+  test('with no app, under the usage guard’s pause, a feature through its tests waits for QA in the terminal and the PRD is not done', () => {
+    const b = passedOf(builtOf(planned(SPLIT, [tc(['AC-001', 'AC-002'])], [{ feature: 'PRD-001', criteria: ['AC-001', 'AC-002'] }])))
+    const paused = { limit: 1, usage: 'pause' as const }
+    const noApp = (e: FlowEvent): FlowEvent => ({ ...e, noApp: true }) as FlowEvent
+    const r = step({ stage: 'testing', round: 0, retries: 0 }, noApp({ type: 'tests_ran', board: b, room: paused }))
+    expect(r.actions.some(a => a.type === 'done' || a.type === 'check')).toBe(false)
+    expect(r.state.stage).toBe('building')
+    // Still paused: still nothing. The pause over: QA checks it in the terminal.
+    expect(step(r.state, noApp({ type: 'look', board: b, room: paused })).actions.some(a => a.type === 'done' || a.type === 'check')).toBe(false)
+    const going = step(r.state, noApp({ type: 'look', board: b, room: { limit: 1 } }))
+    expect(going.actions.filter(a => a.type === 'check')).toMatchObject([{ type: 'check', feature: 'PRD-001', round: 1 }])
+    expect(going.state.checks?.['PRD-001']).toMatchObject({ state: 'running', terminal: true })
+  })
+
+  test('a terminal check lost to the pause does not finish the PRD', () => {
+    const b = passedOf(builtOf(planned(SPLIT, [tc(['AC-001', 'AC-002'])], [{ feature: 'PRD-001', criteria: ['AC-001', 'AC-002'] }])))
+    const noApp = (e: FlowEvent): FlowEvent => ({ ...e, noApp: true }) as FlowEvent
+    const r = step({ stage: 'building', round: 0, retries: 0 }, noApp({ type: 'look', board: b }))
+    expect(r.state.checks?.['PRD-001']).toMatchObject({ state: 'running', terminal: true })
+    const lost = step(r.state, noApp({ type: 'checked', feature: 'PRD-001', lost: true, board: b, room: { limit: 1, usage: 'pause' } }))
+    expect(lost.actions.some(a => a.type === 'done' || a.type === 'check')).toBe(false)
+    expect(lost.state.stage).toBe('building')
+    expect(lost.state.checks?.['PRD-001']).toBeUndefined()
   })
 
   test('hands nothing again to a flow finished before crew checked features, once the app is set', () => {
@@ -1083,7 +1109,7 @@ describe('the PRD as the flow holds the board to it', () => {
       const built = committed(plannedTwo(), ['TASK-001'])
       const toReview = step(s, { type: 'role_done', role: 'fullstack', board: built })
       expect(toReview.state).toMatchObject({ stage: 'building', reviewing: { task: 'TASK-001', sha: 'abc0000' } })
-      expect(toReview.actions[0]).toMatchObject({ type: 'review', task: 'TASK-001', sha: 'abc0000', route: { label: 'Opus 5.5' } })
+      expect(toReview.actions[0]).toMatchObject({ type: 'review', task: 'TASK-001', sha: 'abc0000', route: { label: 'Sonnet 5.5', review: true } })
       expect((toReview.actions[0] as { text: string }).text).toMatch(/review_submit/)
       const next = step(toReview.state, { type: 'role_done', role: 'techlead', board: reviewed(built, 'TASK-001', 'abc0000', 'approve') })
       expect(next.state).toMatchObject({ stage: 'building', jobs: { 'TASK-002': { slot: 1, retries: 0 } } })
@@ -1392,6 +1418,102 @@ describe('the PRD as the flow holds the board to it', () => {
       expect(stages).toEqual(['building', 'building', 'building', 'asked'])
     })
 
+    test('a task the tech lead sent back twice climbs a step for its next round: an ordinary one to Fable, a hard one to Opus', () => {
+      const shas = ['aaaaaa1', 'aaaaaa2', 'aaaaaa3']
+      const at = (b: Tracker, n: number, reviewedAt: string) => reviewed(withCommits(b, new Map([['TASK-001', shas.slice(0, n).reverse()]])) ?? b, 'TASK-001', reviewedAt, 'changes', '再改')
+      // The route each send-back's fix goes out on.
+      const fixes = (b: Tracker): string[] => {
+        let s: FlowState = { stage: 'reviewing', round: 0, retries: 0, building: 'TASK-001', reviewing: { task: 'TASK-001', sha: shas[0] ?? '' } }
+        const out: string[] = []
+        for (let i = 1; i <= 2; i++) {
+          const r = step(s, { type: 'role_done', role: 'techlead', board: at(b, i, shas[i - 1] ?? '') })
+          const fix = r.actions.find(a => (a.type === 'message' || a.type === 'spawn') && a.role === 'fullstack') as { route: { label: string; effort: string; beyond?: true } } | undefined
+          out.push(`${fix?.route.label} ${fix?.route.effort}${fix?.route.beyond === true ? ' 升一級' : ''}`)
+          s = step(r.state, { type: 'role_done', role: 'fullstack', board: at(b, i + 1, shas[i - 1] ?? '') }).state
+        }
+        return out
+      }
+      expect(fixes(plannedTwo())).toEqual(['Sonnet 5.5 high', 'Fable 5.2 high 升一級'])
+      const big = plannedTwo()
+      const xl: Tracker = { ...big, prd_items: big.prd_items.map(i => ({ ...i, tasks: (i.tasks ?? []).map(t => ({ ...(t as object), size: 'XL' })) })) }
+      expect(fixes(xl)).toEqual(['Fable 5.2 xhigh', 'Opus 5.5 xhigh 升一級'])
+    })
+
+    test('the person’s answer on a task sent back past three times keeps its builder a step up, on the same model and context: the count of rounds starts afresh, the climb does not', () => {
+      const shas = ['aaaaaa1', 'aaaaaa2', 'aaaaaa3', 'aaaaaa4', 'aaaaaa5', 'aaaaaa6', 'aaaaaa7', 'aaaaaa8']
+      const at = (b: Tracker, n: number, reviewedAt: string) => reviewed(withCommits(b, new Map([['TASK-001', shas.slice(0, n).reverse()]])) ?? b, 'TASK-001', reviewedAt, 'changes', '再改')
+      const routeOf = (r: { actions: readonly FlowAction[] }): string => {
+        const a = r.actions.find(x => (x.type === 'message' || x.type === 'spawn') && x.role === 'fullstack') as { route: { label: string; effort: string; beyond?: true } } | undefined
+        return a === undefined ? '' : `${a.route.label} ${a.route.effort}${a.route.beyond === true ? ' 升一級' : ''}`
+      }
+      for (const [size, up] of [['S', 'Fable 5.2 high 升一級'], ['XL', 'Opus 5.5 xhigh 升一級']] as const) {
+        const two = plannedTwo()
+        const b: Tracker = { ...two, prd_items: two.prd_items.map(i => ({ ...i, tasks: (i.tasks ?? []).map(t => ({ ...(t as object), size })) })) }
+        // One builder; TASK-002 waits for the person on its builder's own question, so the slot stays TASK-001's.
+        let s: FlowState = { stage: 'building', round: 0, retries: 0, reviewing: { task: 'TASK-001', sha: shas[0] ?? '' }, jobs: { 'TASK-002': { retries: 0, reviews: 0, wait: { at: 'building', by: 'fullstack' } } } }
+        // Sent back three times, each fixed with a new commit; the fourth asks the person.
+        for (let i = 1; i <= 3; i++) {
+          s = step(s, { type: 'role_done', role: 'techlead', board: at(b, i, shas[i - 1] ?? '') }).state
+          s = step(s, { type: 'role_done', role: 'fullstack', board: at(b, i + 1, shas[i - 1] ?? '') }).state
+        }
+        const fourth = step(s, { type: 'role_done', role: 'techlead', board: at(b, 4, shas[3] ?? '') })
+        expect(fourth.state.jobs?.['TASK-001']).toMatchObject({ wait: { at: 'building', by: 'crew' }, reviews: 4 })
+        // Their answer goes to the builder a step up still: the model that made the last two rounds, not the table's for a first try.
+        const answered = step(fourth.state, { type: 'answered', question: 'q', answer: '改用另一種做法', escalation: true, item: 'TASK-001', board: at(b, 4, shas[3] ?? '') })
+        expect(routeOf(answered)).toBe(up)
+        expect(answered.state.jobs?.['TASK-001']).toMatchObject({ slot: 1, climbed: true, reviews: 1 })
+        // A run that brings no commit is asked again a step up too.
+        const none = step(answered.state, { type: 'role_done', role: 'fullstack', board: at(b, 4, shas[3] ?? '') })
+        expect((none.actions[0] as { text: string }).text).toMatch(/TASK-001 還沒有新的 commit/)
+        expect(routeOf(none)).toBe(up)
+        // The rounds count afresh from the answer: the person is asked again only once the review sent it back past three times more.
+        s = step(answered.state, { type: 'role_done', role: 'fullstack', board: at(b, 5, shas[3] ?? '') }).state
+        const rounds: string[] = []
+        for (let i = 5; i <= 7; i++) {
+          const r = step(s, { type: 'role_done', role: 'techlead', board: at(b, i, shas[i - 1] ?? '') })
+          rounds.push(r.state.jobs?.['TASK-001']?.wait !== undefined ? 'asked' : routeOf(r))
+          if (r.state.jobs?.['TASK-001']?.wait !== undefined) break
+          s = step(r.state, { type: 'role_done', role: 'fullstack', board: at(b, i + 1, shas[i - 1] ?? '') }).state
+        }
+        expect(rounds).toEqual([up, up, 'asked'])
+      }
+    })
+
+    test('with one builder and no branch of its own, a task crew’s test runs sent back twice climbs a step, as one the tech lead sent back does', () => {
+      // No room given: one agent, the tasks in crew's own worktree. A task is done once approved, so its job (and the reviews it counted) is gone
+      // by the time crew's test run sends its commit back: the times are in `backs`.
+      const base = plannedTwo()
+      const shas = ['bbbbbb1', 'bbbbbb2', 'bbbbbb3', 'bbbbbb4', 'bbbbbb5']
+      const tip = (n: number) => withCommits(base, new Map([['TASK-001', shas.slice(0, n).reverse()]])) ?? base
+      const notes = `（${TESTS_REFUSED_BY}）TC-001 原本通過，現在失敗`
+      const routeOf = (r: { actions: readonly FlowAction[] }): string => {
+        const a = r.actions.find(x => (x.type === 'message' || x.type === 'spawn') && x.role === 'fullstack' && x.item === 'TASK-001') as { route: { label: string; effort: string; beyond?: true } } | undefined
+        return a === undefined ? '' : `${a.route.label} ${a.route.effort}${a.route.beyond === true ? ' 升一級' : ''}`
+      }
+      // TASK-002 waits for the person on its builder's own question, so the flow stays building.
+      let s: FlowState = { stage: 'building', round: 0, retries: 0, reviewing: { task: 'TASK-001', sha: shas[0] ?? '' }, jobs: { 'TASK-002': { retries: 0, reviews: 0, wait: { at: 'building', by: 'fullstack' } } } }
+      const rounds: string[] = []
+      for (let i = 1; i <= 4; i++) {
+        const ok = step(s, { type: 'role_done', role: 'techlead', board: reviewed(tip(i), 'TASK-001', shas[i - 1] ?? '', 'approve') })
+        const back = reviewed(tip(i), 'TASK-001', shas[i - 1] ?? '', 'changes', notes)
+        const r = step(ok.state, { type: 'merged', board: back, task: 'TASK-001', sha: shas[i - 1] ?? '', ok: false, tested: true })
+        if (r.state.jobs?.['TASK-001']?.wait !== undefined) {
+          rounds.push('asked')
+          break
+        }
+        rounds.push(routeOf(r))
+        if (i === 2) {
+          // The same round, its run ending with no commit: asked again a step up, not back on the table's model with a new context.
+          const none = step(r.state, { type: 'role_done', role: 'fullstack', slot: 1, board: back })
+          expect((none.actions[0] as { text: string }).text).toMatch(/TASK-001 還沒有新的 commit/)
+          expect(routeOf(none)).toBe('Fable 5.2 high 升一級')
+        }
+        s = step(r.state, { type: 'role_done', role: 'fullstack', slot: 1, board: reviewed(tip(i + 1), 'TASK-001', shas[i - 1] ?? '', 'changes', notes) }).state
+        expect(s.reviewing).toMatchObject({ task: 'TASK-001', sha: shas[i] })
+      }
+      expect(rounds).toEqual(['Sonnet 5.5 high', 'Fable 5.2 high 升一級', 'Fable 5.2 high 升一級', 'asked'])
+    })
+
     test('reviews a task again once a commit lands after its approval', () => {
       const approved = reviewed(committed(plannedTwo(), ['TASK-001', 'TASK-002']), 'TASK-001', 'abc0000', 'approve')
       const later = withCommits(approved, new Map([['TASK-001', ['fed0002', 'abc0000']], ['TASK-002', ['abc0001']]])) ?? approved
@@ -1405,6 +1527,8 @@ describe('the PRD as the flow holds the board to it', () => {
       const again = step(s, { type: 'role_done', role: 'techlead', board: built })
       expect(again.actions[0]).toMatchObject({ type: 'review', task: 'TASK-001', sha: 'abc0000' })
       expect(again.state.reviewing?.retries).toBe(1)
+      // Asked again for the verdict it did not send, the review climbs a step: an ordinary task's to Fable (a hard one's to Opus).
+      expect(again.actions[0]).toMatchObject({ route: { review: true, beyond: true, label: 'Fable 5.2', effort: 'high' } })
       expect(step(again.state, { type: 'role_done', role: 'techlead', board: built }).state).toMatchObject({ stage: 'building', jobs: { 'TASK-001': { wait: { at: 'reviewing', by: 'crew' } } } })
       // A verdict on an older commit is not this review's.
       expect(step(s, { type: 'role_done', role: 'techlead', board: reviewed(built, 'TASK-001', 'old0001', 'approve') }).state.reviewing?.retries).toBe(1)
@@ -1425,6 +1549,65 @@ describe('the PRD as the flow holds the board to it', () => {
       expect(read.actions.some(a => a.type === 'review')).toBe(false)
     })
 
+    describe('what is posted on the thread of a task whose newest commit waits for its review', () => {
+      const toTl = (r: { actions: readonly FlowAction[] }) => r.actions.filter((a): a is Extract<FlowAction, { type: 'message' }> => a.type === 'message' && a.role === 'techlead')
+      const toFs = (r: { actions: readonly FlowAction[] }) => r.actions.filter(a => (a.type === 'message' || a.type === 'spawn') && a.role === 'fullstack')
+
+      test('the full-stack’s note for the tech lead, left with its commit, is read with the review: no thread round first', () => {
+        const built = committed(plannedTwo(), ['TASK-001'])
+        const r = step(on('TASK-001'), { type: 'role_done', role: 'fullstack', board: built, inbox: { techlead: ['TASK-001'] } })
+        expect(r.actions[0]).toMatchObject({ type: 'review', task: 'TASK-001', sha: 'abc0000' })
+        expect(toTl(r)).toEqual([])
+        expect(r.state.talking).toBeUndefined()
+        expect(r.state.reviewing).toEqual({ task: 'TASK-001', sha: 'abc0000' })
+      })
+
+      test('with something else posted for the tech lead too, it hears of that alone, and the review comes right after with no builder woken between', () => {
+        const built = committed(plannedTwo(), ['TASK-001'])
+        const r = step(on('TASK-001'), { type: 'role_done', role: 'fullstack', board: built, inbox: { techlead: ['TASK-001', 'AC-002'] } })
+        expect(toTl(r)).toHaveLength(1)
+        expect(toTl(r)[0]).toMatchObject({ item: 'AC-002' })
+        expect(toTl(r)[0]?.text).toContain('討論串留言給你：AC-002。')
+        expect(toTl(r)[0]?.text).not.toContain('TASK-001')
+        expect(r.state.talking).toBe(true)
+        // Its thread round over (TASK-001's thread still not read): the review, with no round on that thread and no builder woken.
+        const next = step(r.state, { type: 'role_done', role: 'techlead', board: built, inbox: { techlead: ['TASK-001'] } })
+        expect(next.actions).toMatchObject([{ type: 'review', task: 'TASK-001', sha: 'abc0000' }])
+        expect(next.state.talking).toBeUndefined()
+      })
+
+      test('posted while the tech lead reviews another task: its review comes next, not a thread round', () => {
+        const both = reviewed(committed(plannedTwo(), ['TASK-001', 'TASK-002']), 'TASK-002', 'abc0001', 'approve')
+        const s = under('TASK-002', 'abc0001', { jobs: { 'TASK-001': { home: 1, retries: 0, reviews: 0 } } })
+        const r = step(s, { type: 'role_done', role: 'techlead', board: both, inbox: { techlead: ['TASK-001'] } })
+        expect(toTl(r)).toEqual([])
+        expect(r.actions).toMatchObject([{ type: 'review', task: 'TASK-001', sha: 'abc0000' }])
+      })
+
+      test('a note for its builder (the tech lead’s, on a thread) waits for the review: the builder is not woken to go on with a commit nobody read, and hears it with the changes', () => {
+        const built = committed(plannedTwo(), ['TASK-001'])
+        const s: FlowState = { stage: 'building', round: 1, retries: 0, talking: true, jobs: { 'TASK-001': { home: 1, retries: 0, reviews: 0 } } }
+        const r = step(s, { type: 'role_done', role: 'techlead', board: built, inbox: { fullstack: ['TASK-001'] } })
+        expect(toFs(r)).toEqual([])
+        expect(r.actions).toMatchObject([{ type: 'review', task: 'TASK-001', sha: 'abc0000' }])
+        expect(r.state.jobs?.['TASK-001']?.say).toMatch(/Tech lead 在這些項目的討論串留言給你：TASK-001/)
+        // The review asks for changes: the fix goes out with the notice.
+        const fix = step(r.state, { type: 'role_done', role: 'techlead', board: reviewed(built, 'TASK-001', 'abc0000', 'changes', '缺錯誤處理') })
+        expect(toFs(fix)).toHaveLength(1)
+        expect((toFs(fix)[0] as { text: string }).text).toMatch(/「缺錯誤處理」[\s\S]*Tech lead 在這些項目的討論串留言給你：TASK-001/)
+        expect(fix.state.jobs?.['TASK-001']?.say).toBeUndefined()
+      })
+
+      test('the person’s answer for its builder does not wait for the review: the builder goes on with it first, as before', () => {
+        const built = committed(plannedTwo(), ['TASK-001'])
+        const s: FlowState = { stage: 'building', round: 1, retries: 0, talking: true, jobs: { 'TASK-001': { home: 1, retries: 0, reviews: 0, say: '使用者的決定：不退款' } } }
+        const r = step(s, { type: 'role_done', role: 'techlead', board: built, inbox: { fullstack: ['TASK-001'] } })
+        expect(toFs(r)).toHaveLength(1)
+        expect((toFs(r)[0] as { text: string }).text).toMatch(/使用者的決定：不退款[\s\S]*Tech lead 在這些項目的討論串留言給你：TASK-001/)
+        expect(r.actions.some(a => a.type === 'review')).toBe(false)
+      })
+    })
+
     test('goes back to the review once the person answers an escalated one', () => {
       const s: FlowState = { stage: 'escalated', round: 0, retries: 2, resumeAt: 'reviewing', held: 'TASK-001' }
       const r = step(s, { type: 'answered', question: 'q', answer: '照規格', escalation: true, board: committed(plannedTwo(), ['TASK-001']) })
@@ -1434,13 +1617,15 @@ describe('the PRD as the flow holds the board to it', () => {
       // One stored before builds ran side by side holds the review it asked about.
       const stored = step({ stage: 'escalated', round: 0, retries: 2, resumeAt: 'reviewing', reviewing: { task: 'TASK-001', sha: 'abc0000' } }, { type: 'answered', question: 'q', answer: '照規格', escalation: true, board: committed(plannedTwo(), ['TASK-001']) })
       expect(stored.actions[0]).toMatchObject({ type: 'message', role: 'techlead', item: 'TASK-001' })
-      // On the route a review of that task takes, by its size, not a plan's.
+      // On the route a first review of that task takes, by its size, not a plan's: the person's answer starts it afresh, no climb.
       const big = committed(plannedTwo(), ['TASK-001'])
       const xl: Tracker = { ...big, prd_items: big.prd_items.map(i => ({ ...i, tasks: (i.tasks ?? []).map(t => ({ ...(t as object), size: 'XL' })) })) }
       const back = step(s, { type: 'answered', question: 'q', answer: '照規格', escalation: true, board: xl })
-      const asked = step(under('TASK-001', 'abc0000'), { type: 'role_done', role: 'techlead', board: xl })
-      expect((back.actions[0] as { route: unknown }).route).toEqual((asked.actions[0] as { route: unknown }).route)
-      expect((back.actions[0] as { route: { label: string } }).route.label).toBe('Opus 5.5')
+      const first = step(on('TASK-001'), { type: 'role_done', role: 'fullstack', board: xl }).actions.find(a => a.type === 'review') as { route: unknown } | undefined
+      expect(first).toBeDefined()
+      expect((back.actions[0] as { route: unknown }).route).toEqual(first?.route)
+      // A hard task's review is Fable's: it caught every hole in the evaluation's security review, sooner than Opus.
+      expect((back.actions[0] as { route: { label: string } }).route.label).toBe('Fable 5.2')
     })
 
     test('sends the full-stack back to a task with no commit, has the tech lead look, then asks the person, whose answer goes to the full-stack', () => {
@@ -1472,10 +1657,10 @@ describe('the PRD as the flow holds the board to it', () => {
       const xl: Tracker = { ...big, prd_items: big.prd_items.map(i => ({ ...i, tasks: (i.tasks ?? []).map(t => ({ ...(t as object), size: 'XL' })) })) }
       const stuck = { stage: 'escalated' as const, round: 0, retries: 0, building: 'TASK-001', resumeAt: 'building' as const }
       const r = step(stuck, { type: 'answered', question: 'q', answer: '先用假資料', escalation: true, board: xl })
-      expect(r.actions[0]).toMatchObject({ type: 'message', role: 'fullstack', item: 'TASK-001', route: { label: 'Opus 5.5', effort: 'xhigh' } })
+      expect(r.actions[0]).toMatchObject({ type: 'message', role: 'fullstack', item: 'TASK-001', route: { label: 'Fable 5.2', effort: 'xhigh' } })
       // The full-stack's own question, answered while it builds: the same model, so its context is kept.
       const own = step({ stage: 'building', round: 0, retries: 0, building: 'TASK-001' }, { type: 'answered', question: 'q', answer: 'a', role: 'fullstack', board: xl })
-      expect(own.actions[0]).toMatchObject({ type: 'message', role: 'fullstack', route: { label: 'Opus 5.5', effort: 'xhigh' } })
+      expect(own.actions[0]).toMatchObject({ type: 'message', role: 'fullstack', route: { label: 'Fable 5.2', effort: 'xhigh' } })
     })
 
     test('sends new criteria to QA and the tech lead before building on', () => {
@@ -1661,6 +1846,135 @@ describe('building side by side', () => {
     expect(r.actions[0]).toMatchObject({ type: 'message', role: 'fullstack', item: 'TASK-001', slot: 1, own: true })
     expect((r.actions[0] as { text: string }).text).toMatch(/TC-002 失敗/)
     expect(r.state.jobs?.['TASK-001']).toMatchObject({ slot: 1, fixing: 'aaa0001', reviews: 1 })
+  })
+
+  describe('crew’s commit for a builder that its run did not get, said by the engine that run was on', () => {
+    const textOf = (a: FlowAction | undefined): string => (a?.type === 'spawn' ? a.prompt : a?.type === 'message' ? a.text : '')
+    const toBuilder = (r: { actions: readonly FlowAction[] }) => r.actions.find(a => (a.type === 'spawn' || a.type === 'message') && a.role === 'fullstack' && a.item === 'TASK-001')
+    const asked = (r: { actions: readonly FlowAction[] }) => r.actions.find((a): a is Extract<FlowAction, { type: 'ask_person' }> => a.type === 'ask_person')
+    /** TASK-001's builder at work in slot 1, on a branch of its own. */
+    const AT: FlowState = { stage: 'building', round: 0, retries: 0, room: ROOM, seats: { 1: 'TASK-001' }, jobs: { 'TASK-001': { slot: 1, home: 1, retries: 0, reviews: 0, own: true } } }
+    const end = (commit: NonNullable<Extract<FlowEvent, { type: 'role_done' }>['commit']>, unclean = false) => step(AT, { type: 'role_done', role: 'fullstack', slot: 1, board: three(SPREAD), room: ROOM, report: '做到一半，測試還沒過', ...(unclean ? { unclean: true } : {}), commit })
+
+    test('a run on Cursor that gave no commit message: the builder that goes on (on Claude) is told to read what Cursor left and to commit itself, not to fill a commit field', () => {
+      const cursor = textOf(toBuilder(end({ state: 'unready', cursor: true }, true)))
+      expect(cursor).toContain('Cursor')
+      expect(cursor).toMatch(/git status[\s\S]*git diff/)
+      expect(cursor).toContain('TASK-001 還沒有 commit')
+      expect(cursor).not.toContain('commit 欄位')
+      expect(cursor).not.toContain('Codex')
+      // On Codex the same builder goes on, and crew commits for it again: it is told of the commit field, as before.
+      const codex = textOf(toBuilder(end({ state: 'unready' }, true)))
+      expect(codex).toContain('你最後交回的 commit 欄位是空的')
+      expect(codex).not.toContain('Cursor')
+    })
+
+    test('a run on Cursor that changed nothing: said as Cursor’s run, not as the builder’s own worktree found empty', () => {
+      const cursor = textOf(toBuilder(end({ state: 'nothing', cursor: true })))
+      expect(cursor).toMatch(/Cursor[\s\S]*找不到任何修改/)
+      expect(cursor).not.toContain('commit 欄位')
+      expect(textOf(toBuilder(end({ state: 'nothing' })))).toContain('crew 在你的工作目錄找不到任何修改，所以這一輪沒有東西可以替你 commit。')
+    })
+
+    test('crew’s commit for a run on Cursor failed for what the builder can fix: it fixes that and commits itself', () => {
+      const cursor = textOf(toBuilder(end({ state: 'failed', why: '這些檔案還有衝突標記：src/a.ts', builder: true, cursor: true }, true)))
+      expect(cursor).toMatch(/Cursor[\s\S]*這些檔案還有衝突標記：src\/a\.ts/)
+      expect(cursor).toMatch(/git status[\s\S]*git diff/)
+      expect(cursor).not.toContain('commit 欄位')
+      const codex = textOf(toBuilder(end({ state: 'failed', why: '這些檔案還有衝突標記：src/a.ts', builder: true }, true)))
+      expect(codex).toContain('commit 欄位寫以「TASK-001: 」開頭的訊息，crew 會再替你 commit')
+    })
+
+    test('crew’s commit for a run on Cursor failed for what only the person can fix: the question says Cursor and what comes next on Claude, with the two answers that fit', () => {
+      const cursor = asked(end({ state: 'failed', why: 'git status 沒有成功：exit 128', builder: false, cursor: true }, true))
+      expect(cursor?.question).toMatch(/全端這次在 Cursor 上做/)
+      expect(cursor?.question).toContain('git status 沒有成功：exit 128')
+      expect(cursor?.question).toContain('Claude')
+      expect(cursor?.question).not.toContain('Codex')
+      expect(cursor?.question).not.toContain('「模型」分頁')
+      // Two answers, each what the person did first: the task goes on with the builder on Claude on either.
+      expect(cursor?.options).toEqual(['修好了，請 Claude 上的全端接著做', '還沒修好，先請 Claude 上的全端接著做'])
+      // On Codex the question and its two answers are as they were.
+      const codex = asked(end({ state: 'failed', why: 'git status 沒有成功：exit 128', builder: false }, true))
+      expect(codex?.question).toMatch(/全端這次在 Codex 上做/)
+      expect(codex?.options).toEqual(['修好了，請再替全端 commit 一次', '已經在「模型」分頁把全端改成 Claude，請它接著做'])
+    })
+  })
+
+  describe('a merge crew took back for its tests, its builder finding nothing to change', () => {
+    const NOTES = `（${MERGE_TESTS_REFUSED_BY}）TC-002 原本通過，合回後失敗。請修改後 commit。`
+    const back = verdict(commits(three(SPREAD), { 'TASK-001': ['aaa0001'] }, ['TASK-001']), 'TASK-001', 'aaa0001', 'changes', NOTES)
+    /** TASK-001's builder at work on the fix of the merge crew took back, once. */
+    const fixing = (job: Partial<Job> = {}): FlowState => ({ stage: 'building', round: 0, retries: 0, room: ROOM, seats: { 1: 'TASK-001' }, jobs: { 'TASK-001': { slot: 1, home: 1, retries: 0, reviews: 1, own: true, fixing: 'aaa0001', ...job } } })
+    const textOf = (a: FlowAction | undefined): string => (a?.type === 'spawn' ? a.prompt : a?.type === 'message' ? a.text : '')
+    const toBuilder = (r: { actions: readonly FlowAction[] }) => r.actions.find(a => (a.type === 'spawn' || a.type === 'message') && a.role === 'fullstack' && a.item === 'TASK-001')
+    const asked = (r: { actions: readonly FlowAction[] }) => r.actions.find((a): a is Extract<FlowAction, { type: 'ask_person' }> => a.type === 'ask_person')
+
+    test('the first time, a run with no commit and a clean worktree asks the person at once, with the builder’s words: the fix after all, or the commit as it is', () => {
+      const r = step(fixing(), { type: 'role_done', role: 'fullstack', slot: 1, board: back, room: ROOM, report: '查過了：是測試資料庫 deadlock，不是 TASK-001 造成的，不用改' })
+      const q = asked(r)
+      expect(q).toMatchObject({ item: 'TASK-001', alone: true, options: [MERGE_FIX, MERGE_STAND] })
+      expect(q?.question).toMatch(/TASK-001「任務 1」已經寫好[\s\S]*到現在已經 1 次/)
+      // What crew saw, not what the builder did: a commit whose message does not start with the task's id is one crew does not know.
+      expect(q?.question).toMatch(/全端這一輪結束後，crew 在它的分支上沒有找到以「TASK-001: 」開頭的新 commit，工作目錄也沒有留下修改。它的回報：「查過了：是測試資料庫 deadlock，不是 TASK-001 造成的，不用改」/)
+      expect(q?.question).toContain(`- 全端的回報說它已經 commit：多半是 commit 訊息沒有以「TASK-001: 」開頭，crew 認不出來。選「${MERGE_FIX}」，crew 會請它照這個開頭 commit。`)
+      expect(q?.question).not.toContain('沒有改程式，也沒有新的 commit')
+      expect(q?.question).toContain('TC-002')
+      // The task waits for the answer alone; its builder is not asked for a commit it said it has no cause to make.
+      expect(r.state.jobs?.['TASK-001']).toMatchObject({ wait: { at: 'building', by: 'crew' }, backed: 'aaa0001', fixing: 'aaa0001', say: NOTES })
+      expect(r.state.jobs?.['TASK-001']?.slot).toBeUndefined()
+      expect(toBuilder(r)).toBeUndefined()
+      expect(r.actions.map(textOf).join('\n')).not.toContain('還沒有新的 commit')
+      expect(r.state.jobs?.['TASK-001']?.look).toBeUndefined()
+    })
+
+    test('answered 不用改, the builder told so and committing nothing again: the commit stands, and crew merges it as it is', () => {
+      const r = step(fixing(), { type: 'role_done', role: 'fullstack', slot: 1, board: back, room: ROOM, report: '不用改' })
+      const answered = step(r.state, { type: 'answered', question: asked(r)?.question ?? '', answer: MERGE_STAND, escalation: true, item: 'TASK-001', board: back, room: ROOM })
+      const told = toBuilder(answered)
+      expect(told).toMatchObject({ type: 'message', slot: 1, own: true })
+      expect(textOf(told)).toMatch(/TC-002 原本通過，合回後失敗[\s\S]*不用改，照現在的樣子併進去[\s\S]*就不要 commit，直接結束這一輪/)
+      expect(answered.state.jobs?.['TASK-001']).toMatchObject({ slot: 1, heard: true, backed: 'aaa0001', fixing: 'aaa0001' })
+      const end = step(answered.state, { type: 'role_done', role: 'fullstack', slot: 1, board: back, room: ROOM, report: '照使用者的決定，沒有改' })
+      expect(end.actions).toContainEqual({ type: 'waive', task: 'TASK-001', sha: 'aaa0001' })
+      expect(end.state.jobs?.['TASK-001']).toMatchObject({ waive: { sha: 'aaa0001' } })
+      expect(asked(end)).toBeUndefined()
+    })
+
+    test('answered 請全端再修一次, a new commit goes to review as any fix does', () => {
+      const r = step(fixing(), { type: 'role_done', role: 'fullstack', slot: 1, board: back, room: ROOM, report: '不用改' })
+      const answered = step(r.state, { type: 'answered', question: asked(r)?.question ?? '', answer: MERGE_FIX, escalation: true, item: 'TASK-001', board: back, room: ROOM })
+      expect(toBuilder(answered)).toMatchObject({ type: 'message', slot: 1 })
+      // Told how crew knows its commit: a commit it made with another message is one crew cannot see.
+      expect(textOf(toBuilder(answered))).toContain('要改的話，改完照規則 commit；上一輪如果已經 commit、但訊息不是以「TASK-001: 」開頭，crew 認不出來：請再 commit 一次或改掉那個 commit 的訊息，讓它以「TASK-001: 」開頭。')
+      const fixed = verdict(commits(three(SPREAD), { 'TASK-001': ['aaa0002', 'aaa0001'] }, ['TASK-001']), 'TASK-001', 'aaa0001', 'changes', NOTES)
+      const end = step(answered.state, { type: 'role_done', role: 'fullstack', slot: 1, board: fixed, room: ROOM })
+      expect(end.state.reviewing).toEqual({ task: 'TASK-001', sha: 'aaa0002' })
+      expect(end.actions.some(a => a.type === 'waive')).toBe(false)
+    })
+
+    test('changes left in the worktree are work under way, not 不用改: the builder is asked for the commit, said as the fix of crew’s merge tests', () => {
+      const r = step(fixing(), { type: 'role_done', role: 'fullstack', slot: 1, board: back, room: ROOM, unclean: true, report: '改到一半' })
+      expect(asked(r)).toBeUndefined()
+      expect(textOf(toBuilder(r))).toContain('TASK-001 還沒有新的 commit：合回測試退回的修改請 commit')
+      expect(r.state.jobs?.['TASK-001']).toMatchObject({ slot: 1, retries: 1 })
+      expect(r.state.jobs?.['TASK-001']?.backed).toBeUndefined()
+    })
+
+    test('the question asked past the rounds (no run of the builder’s to tell of) says neither what crew saw of its commit nor how crew knows one', () => {
+      const q = mergeHoldQuestion(back, { id: 'TASK-001', title: '任務 1' } as never, 4, NOTES)
+      expect(q).toContain('到現在已經 4 次')
+      expect(q).not.toContain('沒有找到以「TASK-001: 」開頭的新 commit')
+      expect(q).not.toContain('全端的回報說它已經 commit')
+    })
+
+    test('the tech lead’s own changes with no commit go back to the builder as before', () => {
+      const tl = verdict(commits(three(SPREAD), { 'TASK-001': ['aaa0001'] }, ['TASK-001']), 'TASK-001', 'aaa0001', 'changes', '缺錯誤處理')
+      const r = step(fixing(), { type: 'role_done', role: 'fullstack', slot: 1, board: tl, room: ROOM, report: '我覺得不用改' })
+      expect(asked(r)).toBeUndefined()
+      expect(textOf(toBuilder(r))).toContain('TASK-001 還沒有新的 commit：Tech lead 要求的修改請 commit')
+      expect(r.state.jobs?.['TASK-001']).toMatchObject({ slot: 1, retries: 1 })
+    })
   })
 
   test('gives a fix to a fresh builder when the slot that built the task is busy', () => {
@@ -2377,9 +2691,10 @@ describe('building side by side', () => {
   })
 
   test('starts a fresh builder, told the whole task, for a follow-up on a task whose builder moved on to another', () => {
-    const b = commits(three(SPREAD), { 'TASK-001': ['aaa0001'], 'TASK-003': ['ccc0001'] }, ['TASK-001', 'TASK-003'])
+    // TASK-001 has no commit yet: with one waiting for its review, a post on its thread waits for that review (the tests of that are with the building's).
+    const b = commits(three(SPREAD), { 'TASK-003': ['ccc0001'] }, ['TASK-003'])
     const job = (home: number): Job => ({ home, retries: 0, reviews: 0, own: true })
-    // Slot 2 built TASK-001, then TASK-003: its builder sits in TASK-003's worktree.
+    // Slot 2 was on TASK-001, then built TASK-003: its builder sits in TASK-003's worktree.
     const s: FlowState = { stage: 'building', round: 0, retries: 0, room: ROOM, talking: true, seats: { 2: 'TASK-003' }, jobs: { 'TASK-001': job(2), 'TASK-003': job(2) } }
     const r = step(s, { type: 'role_done', role: 'techlead', board: b, inbox: { fullstack: ['TASK-001'] } })
     const told = r.actions.find(a => a.type === 'spawn' && a.item === 'TASK-001')
@@ -2648,7 +2963,8 @@ describe('designs', () => {
   test('are made for every feature once its test cases are in, and approved by the person before the plan', () => {
     const toDesign = step({ stage: 'confirming', round: 0, retries: 0 }, { type: 'role_done', role: 'pm', board: tested() })
     expect(toDesign.state).toMatchObject({ stage: 'designing' })
-    expect(toDesign.actions[0]).toMatchObject({ type: 'spawn', role: 'uiux', route: { label: 'Sonnet 5.5' } })
+    // Fable drew the best screens in the evaluation.
+    expect(toDesign.actions[0]).toMatchObject({ type: 'spawn', role: 'uiux', route: { label: 'Fable 5.2' } })
     expect((toDesign.actions[0] as { prompt: string }).prompt).toMatch(/2 個功能[\s\S]*PRD-001 方案選擇：AC-001 可以選月繳方案[\s\S]*PRD-002 取消訂閱[\s\S]*add_design[\s\S]*kind 填 none/)
     const drawn = both(tested())
     const toApprove = step(toDesign.state, { type: 'role_done', role: 'uiux', board: drawn })
@@ -2700,6 +3016,22 @@ describe('designs', () => {
     expect(asked.actions[0]).toMatchObject({ type: 'message', role: 'pm', item: 'PRD-001' })
     const back = step(asked.state, { type: 'role_done', role: 'pm', board: tested(), inbox: { uiux: ['PRD-001'] } })
     expect(back.actions[0]).toMatchObject({ type: 'message', role: 'uiux', item: 'PRD-001' })
+  })
+
+  test('take no other role’s end of run for an answer to the designer: only what it posted to the designer is passed on', () => {
+    // Back at the designs from the build: the tech lead (saying the files of tasks) or a full-stack ends its run while the designer is idle.
+    const s = { stage: 'designing' as const, round: 0, retries: 0, drawing: { ids: ['PRD-001', 'PRD-002'], after: 0 } }
+    for (const role of ['techlead', 'fullstack'] as const) {
+      const r = step(s, { type: 'role_done', role, board: tested(), report: 'TASK-001、TASK-002 的 touches 補好了。' })
+      expect(r.actions).toEqual([])
+      // What the designer was asked to draw stays as asked: the count of what it missed once is not started over.
+      expect(r.state.drawing).toEqual(s.drawing)
+      // What the role posted on a thread for the designer still reaches it.
+      const posted = step(s, { type: 'role_done', role, board: tested(), report: '補好了。', inbox: { uiux: ['PRD-001'] } })
+      expect(posted.actions).toHaveLength(1)
+      expect(posted.actions[0]).toMatchObject({ type: 'message', role: 'uiux', item: 'PRD-001' })
+      expect((posted.actions[0] as { text: string }).text).not.toMatch(/回覆了你的問題/)
+    }
   })
 
   test('pick up after a restart: the designer goes on, or the person is asked again', () => {
@@ -2835,6 +3167,51 @@ describe('a design sent back after the work is done', () => {
 
   test('changes nothing when a decision leaves every feature with an approved design', () => {
     expect(step({ stage: 'done', round: 0, retries: 0 }, { type: 'designs_decided', board: planned2() })).toEqual({ state: { stage: 'done', round: 0, retries: 0 }, actions: [] })
+  })
+
+  /** PRD-001 with a second design (SCR-003) beside its first, every design approved. */
+  const twoDesigns = (): Tracker => {
+    const r = applyOps(planned2(), [{ op: 'add_design', feature: 'PRD-001', title: '比較表', kind: 'screen', body: '表格', html: '<p>mockup</p>' } as Op], ctx('uiux'))
+    if (!r.ok) throw new Error(r.errors.join())
+    return withDecisions(r.tracker, new Map(r.tracker.prd_items.flatMap(i => designsOf(i)).map(d => [d.id, { verdict: 'approved' as const }]))) ?? r.tracker
+  }
+  const ACCEPTING: FlowState = { stage: 'accepting', round: 0, retries: 0, accepts: { 'PRD-001': { state: 'waiting', round: 1 } } }
+
+  test('has the designer draw it again at once while the person accepts features, the flow staying where it is', () => {
+    expect(designsOf(twoDesigns().prd_items[0] as Tracker['prd_items'][number]).map(d => d.id)).toEqual(['SCR-001', 'SCR-003'])
+    const back = reject(twoDesigns(), 'SCR-003', '要有比較表')
+    const r = step(ACCEPTING, { type: 'designs_decided', board: back, decided: { ids: ['SCR-003'], verdict: 'rejected' } })
+    expect(r.state.stage).toBe('accepting')
+    expect(r.state.redraws?.['SCR-003']).toMatchObject({ asked: true })
+    expect(r.state.accepts).toEqual(ACCEPTING.accepts)
+    const asked = r.actions.filter(a => a.type === 'message' && a.role === 'uiux')
+    expect(asked).toHaveLength(1)
+    expect(asked[0]).toMatchObject({ item: 'PRD-001' })
+    expect((asked[0] as { text: string }).text).toMatch(/PRD-001 方案選擇（你的 SCR-003 被使用者退回，原因：要有比較表）/)
+    // Asked once: a look, or the person's decision told again, asks no second time.
+    expect(step(r.state, { type: 'look', board: back }).actions.filter(a => a.type === 'message' && a.role === 'uiux')).toEqual([])
+    expect(step(r.state, { type: 'designs_decided', board: back }).actions.filter(a => a.type === 'message' && a.role === 'uiux')).toEqual([])
+  })
+
+  test('asks the designer nothing while the person accepts features and no design is sent back', () => {
+    const b = twoDesigns()
+    expect(step(ACCEPTING, { type: 'designs_decided', board: b })).toEqual({ state: ACCEPTING, actions: [] })
+    expect(step(ACCEPTING, { type: 'designs_decided', board: b, decided: { ids: ['SCR-003'], verdict: 'approved' } })).toEqual({ state: ACCEPTING, actions: [] })
+    expect(step(ACCEPTING, { type: 'look', board: b }).actions.filter(a => a.type === 'message' && a.role === 'uiux')).toEqual([])
+  })
+
+  test('has the tech lead check the feature’s tasks once the design drawn again is approved while the person accepts features', () => {
+    const back = reject(twoDesigns(), 'SCR-003', '要有比較表')
+    const r = step(ACCEPTING, { type: 'designs_decided', board: back, decided: { ids: ['SCR-003'], verdict: 'rejected' } })
+    const drawn = applyOps(back, [{ op: 'add_design', feature: 'PRD-001', title: '比較表二版', kind: 'screen', body: '表格', html: '<p>mockup</p>' } as Op], ctx('uiux'))
+    if (!drawn.ok) throw new Error(drawn.errors.join())
+    const approved = withDecisions(drawn.tracker, new Map(drawn.tracker.prd_items.flatMap(i => designsOf(i)).map(d => [d.id, d.id === 'SCR-003' ? { verdict: 'rejected' as const, reason: '要有比較表' } : { verdict: 'approved' as const }]))) ?? drawn.tracker
+    const replan = step(r.state, { type: 'designs_decided', board: approved, decided: { ids: ['SCR-004'], verdict: 'approved' } })
+    expect(replan.state.stage).toBe('planning')
+    expect(replan.state.redraws).toBeUndefined()
+    expect(replan.state.accepts).toEqual(ACCEPTING.accepts)
+    expect(replan.actions[0]).toMatchObject({ type: 'message', role: 'techlead', item: 'PRD-001' })
+    expect((replan.actions[0] as { text: string }).text).toMatch(/PRD-001 方案選擇[\s\S]*新的設計稿/)
   })
 })
 

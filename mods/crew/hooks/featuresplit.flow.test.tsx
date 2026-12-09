@@ -144,12 +144,12 @@ describe('each feature on a branch of its own', () => {
     const w = world($, on, { split: true })
     await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as never)
     await planned($, [
-      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '登入', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base' },
+      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '共用版面', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base' },
       { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '方案頁', detail: '', size: 'S', touches: ['src/plan.ts'], after: ['TASK-001'] },
       { op: 'add_task', feature: 'PRD-002', criteria: ['AC-002'], title: '取消流程', detail: '', size: 'S', touches: ['src/cancel.ts'], after: ['TASK-002'] },
     ])
     expect(kept(w).tasks?.['TASK-001']?.into).toBe('crew/prd-base')
-    const auth = w.commit('TASK-001: 登入', 'crew/prd-task-001')
+    const auth = w.commit('TASK-001: 共用版面', 'crew/prd-task-001')
     await done($, 'a-fullstack-5')
     await approve($, 'TASK-001')
     await settle()
@@ -166,7 +166,7 @@ describe('each feature on a branch of its own', () => {
     await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as never)
     await planned($, [
       { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '方案頁', detail: '', size: 'S', touches: ['src/plan.ts'] },
-      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '登入', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base', after: ['TASK-001'] },
+      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '共用版面', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base', after: ['TASK-001'] },
       { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '方案 API', detail: '', size: 'S', touches: ['src/api.ts'], after: ['TASK-002'] },
       { op: 'add_task', feature: 'PRD-002', criteria: ['AC-002'], title: '取消流程', detail: '', size: 'S', touches: ['src/cancel.ts'], after: ['TASK-003'] },
     ])
@@ -178,7 +178,7 @@ describe('each feature on a branch of its own', () => {
     expect(kept(w).tasks?.['TASK-002']?.into).toBe('crew/prd-base')
     expect((w.git.branches.get('crew/prd-task-002') ?? []).some(c => c.sha === plan)).toBe(false)
     const agent = builderOf(w, 'TASK-002')
-    const auth = w.commit('TASK-002: 登入', 'crew/prd-task-002')
+    const auth = w.commit('TASK-002: 共用版面', 'crew/prd-task-002')
     await done($, agent)
     await approve($, 'TASK-002')
     await drain($)
@@ -282,14 +282,14 @@ describe('each feature on a branch of its own', () => {
     await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as never)
     await planned($, [
       { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '方案頁', detail: '', size: 'S', touches: ['src/plan.ts'] },
-      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '登入', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base', after: ['TASK-001'] },
+      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '共用版面', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base', after: ['TASK-001'] },
       { op: 'add_task', feature: 'PRD-002', criteria: ['AC-002'], title: '取消流程', detail: '', size: 'S', touches: ['src/cancel.ts'], after: ['TASK-002'] },
     ])
     const plan = w.commit('TASK-001: 方案頁', 'crew/prd-task-001')
     await done($, 'a-fullstack-5')
     await approve($, 'TASK-001')
     await drain($)
-    const auth = w.commit('TASK-002: 登入', 'crew/prd-task-002')
+    const auth = w.commit('TASK-002: 共用版面', 'crew/prd-task-002')
     await done($, builderOf(w, 'TASK-002'))
     await approve($, 'TASK-002')
     await drain($)
@@ -302,10 +302,10 @@ describe('each feature on a branch of its own', () => {
     const w = world($, on, { split: true })
     await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as never)
     await planned($, [
-      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '登入', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base' },
+      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '共用版面', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base' },
       { op: 'add_task', feature: 'PRD-002', criteria: ['AC-002'], title: '取消流程', detail: '', size: 'S', touches: ['src/cancel.ts'], after: ['TASK-001'] },
     ])
-    w.commit('TASK-001: 登入', 'crew/prd-task-001')
+    w.commit('TASK-001: 共用版面', 'crew/prd-task-001')
     await done($, 'a-fullstack-5')
     await approve($, 'TASK-001')
     await drain($)
@@ -432,14 +432,14 @@ describe('each feature on a branch of its own', () => {
     await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as never)
     await planned($, [
       { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '方案頁', detail: '', size: 'S', touches: ['src/plan.ts'] },
-      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '登入', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base', after: ['TASK-001'] },
+      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '共用版面', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base', after: ['TASK-001'] },
       { op: 'add_task', feature: 'PRD-002', criteria: ['AC-002'], title: '取消流程', detail: '', size: 'S', touches: ['src/cancel.ts'], after: ['TASK-002'] },
     ])
     w.commit('TASK-001: 方案頁', 'crew/prd-task-001')
     await done($, 'a-fullstack-5')
     await approve($, 'TASK-001')
     await drain($)
-    w.commit('TASK-002: 登入', 'crew/prd-task-002')
+    w.commit('TASK-002: 共用版面', 'crew/prd-task-002')
     await done($, builderOf(w, 'TASK-002'))
     await approve($, 'TASK-002')
     await drain($)
@@ -554,19 +554,19 @@ describe('each feature on a branch of its own', () => {
     await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as never)
     await planned($, [
       { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '方案頁', detail: '', size: 'S', touches: ['src/plan.ts'] },
-      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '登入', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base', after: ['TASK-001'] },
-      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '權限', detail: '', size: 'S', touches: ['src/role.ts'], station: 'base', after: ['TASK-002'] },
+      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '共用版面', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base', after: ['TASK-001'] },
+      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '角色', detail: '', size: 'S', touches: ['src/role.ts'], station: 'base', after: ['TASK-002'] },
       { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '方案 API', detail: '', size: 'S', touches: ['src/api.ts'], after: ['TASK-003'] },
       { op: 'add_task', feature: 'PRD-002', criteria: ['AC-002'], title: '取消流程', detail: '', size: 'S', touches: ['src/cancel.ts'], after: ['TASK-004'] },
     ])
-    for (const [task, title] of [['TASK-001', '方案頁'], ['TASK-002', '登入']] as const) {
+    for (const [task, title] of [['TASK-001', '方案頁'], ['TASK-002', '共用版面']] as const) {
       w.commit(`${task}: ${title}`, `crew/prd-${task.toLowerCase()}`)
       await done($, builderOf(w, task))
       await approve($, task)
       await drain($)
     }
     // The second shared task's tests give no result: it goes in marked on the shared tasks' branch, and the feature takes its work.
-    w.commit('TASK-003: 權限', 'crew/prd-task-003')
+    w.commit('TASK-003: 角色', 'crew/prd-task-003')
     await done($, builderOf(w, 'TASK-003'))
     w.tests.fails = 'spawn npm ENOENT'
     await approve($, 'TASK-003')

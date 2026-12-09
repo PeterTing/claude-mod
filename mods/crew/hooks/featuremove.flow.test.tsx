@@ -238,7 +238,7 @@ describe('a PRD begun on its branch alone, moved to a branch per feature', () =>
     await planned($, [
       ...THREE.slice(0, 2),
       { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '方案 API', detail: '', size: 'S', touches: ['src/plan-api.ts'], after: ['TASK-002'] },
-      { op: 'add_task', feature: 'PRD-002', criteria: ['AC-002'], title: '登入', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base', after: ['TASK-003'] },
+      { op: 'add_task', feature: 'PRD-002', criteria: ['AC-002'], title: '共用版面', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base', after: ['TASK-003'] },
     ])
     w.commit('TASK-001: 方案頁')
     await done($, builderOf(w, 'TASK-001'))
@@ -260,7 +260,7 @@ describe('a PRD begun on its branch alone, moved to a branch per feature', () =>
     await drain($)
     // The shared task, built after the move, merges into the shared tasks' branch: the PRD's branch takes it in too.
     expect(kept(w).tasks?.['TASK-004']?.into).toBe('crew/prd-base')
-    const auth = w.commit('TASK-004: 登入', 'crew/prd-task-004')
+    const auth = w.commit('TASK-004: 共用版面', 'crew/prd-task-004')
     await done($, builderOf(w, 'TASK-004'))
     await approve($, 'TASK-004')
     await drain($)
@@ -275,7 +275,7 @@ describe('a PRD begun on its branch alone, moved to a branch per feature', () =>
     await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as never)
     await planned($, [
       THREE[0],
-      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '登入', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base', after: ['TASK-001'] },
+      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '共用版面', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base', after: ['TASK-001'] },
       { op: 'add_task', feature: 'PRD-002', criteria: ['AC-002'], title: '取消流程', detail: '', size: 'S', touches: ['src/cancel.ts'], after: ['TASK-002'] },
       { op: 'add_task', feature: 'PRD-002', criteria: ['AC-002'], title: '共用 API', detail: '', size: 'S', touches: ['src/api.ts'], station: 'base', after: ['TASK-003'] },
     ])
@@ -285,7 +285,7 @@ describe('a PRD begun on its branch alone, moved to a branch per feature', () =>
     await drain($)
     // The shared task at work in crew's worktree itself, the old way: nothing moves while it is.
     await newWay($, w)
-    w.commit('TASK-002: 登入')
+    w.commit('TASK-002: 共用版面')
     await done($, builderOf(w, 'TASK-002'))
     await approve($, 'TASK-002')
     await drain($)
@@ -517,7 +517,7 @@ describe('a PRD begun on its branch alone, moved to a branch per feature', () =>
     await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true } as never)
     await planned($, [
       THREE[0],
-      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '登入', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base', after: ['TASK-001'] },
+      { op: 'add_task', feature: 'PRD-001', criteria: ['AC-001'], title: '共用版面', detail: '', size: 'S', touches: ['src/auth.ts'], station: 'base', after: ['TASK-001'] },
       { op: 'add_task', feature: 'PRD-002', criteria: ['AC-002'], title: '取消流程', detail: '', size: 'S', touches: ['src/cancel.ts'], after: ['TASK-002'] },
       { op: 'add_task', feature: 'PRD-002', criteria: ['AC-002'], title: '共用 API', detail: '', size: 'S', touches: ['src/api.ts'], station: 'base', after: ['TASK-003'] },
     ])
@@ -527,7 +527,7 @@ describe('a PRD begun on its branch alone, moved to a branch per feature', () =>
     await drain($)
     // The shared task at work in crew's worktree itself, the old way: nothing moves while it is.
     await newWay($, w)
-    w.commit('TASK-002: 登入')
+    w.commit('TASK-002: 共用版面')
     await done($, builderOf(w, 'TASK-002'))
     await approve($, 'TASK-002')
     await drain($)

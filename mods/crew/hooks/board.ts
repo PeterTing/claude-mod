@@ -407,13 +407,16 @@ export const decisionOf = (d: Design): DesignDecision | undefined => {
 /** A feature's designs still in play: not dropped, not sent back. */
 export const liveDesignsOf = (item: PrdItem): Design[] => designsOf(item).filter(d => d.crew_dropped === undefined && decisionOf(d)?.verdict !== 'rejected')
 
+/** Ids in the order of their numbers (TASK-2 before TASK-10). One for every sort: localeCompare with options makes a collator of its own each time it compares. */
+const BY_ID = new Intl.Collator(undefined, { numeric: true })
+
 /** The tasks in the plan: in a feature in scope, not dropped, in the order the tech lead numbered them. */
 export const liveTasksOf = (board: Tracker): Task[] =>
   board.prd_items
     .filter(i => i.crew_dropped === undefined)
     .flatMap(tasksOf)
     .filter(t => t.crew_dropped === undefined)
-    .sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }))
+    .sort((a, b) => BY_ID.compare(a.id, b.id))
 
 /**
  * The tasks crew builds under the PRD under way: those in the plan of its own
@@ -568,6 +571,9 @@ const allCriteria = (t: Tracker): Criterion[] => t.prd_items.flatMap(criteriaOf)
  */
 const inScope = (t: Tracker): PrdItem[] => designFeatures(t)
 
+/** The first of these that is not a PRD requirement's id as crew numbers them (R-…), if any: by its form alone. */
+const notRequirement = (ids: readonly string[]): string | undefined => ids.find(r => !REQUIREMENT_ID.test(r))
+
 const next = (ids: readonly string[], prefix: string): string => {
   const re = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\d+)$`)
   const most = ids.reduce((n, id) => Math.max(n, Number(re.exec(id)?.[1] ?? 0)), 0)
@@ -674,6 +680,9 @@ const apply = (t: Tracker, op: Op, ctx: OpContext): string | OpResult => {
       if (op.title.trim() === '') return 'add_feature：標題是空白的'
       const gain = op.gain?.trim() ?? ''
       if (gain.length > GAIN_MAX) return `add_feature：gain 最多 ${GAIN_MAX} 字`
+      // Its form alone, as link_requirements checks it: whether the PRD holds the id is G0's to say, as a PRD read later may.
+      const bad = notRequirement(op.sources ?? [])
+      if (bad !== undefined) return `add_feature：${bad} 不是 PRD 需求編號（R-…）`
       const id = next(t.prd_items.map(i => i.id), ctx.prefixes.feature)
       t.prd_items.push({
         id,
@@ -695,7 +704,7 @@ const apply = (t: Tracker, op: Op, ctx: OpContext): string | OpResult => {
       const item = feature(op.feature)
       if (item === undefined) return `link_requirements：找不到功能 ${op.feature}`
       if (op.requirements.length === 0) return `link_requirements：${op.feature} 沒有指定 PRD 需求編號`
-      const bad = op.requirements.find(r => !REQUIREMENT_ID.test(r))
+      const bad = notRequirement(op.requirements)
       if (bad !== undefined) return `link_requirements：${bad} 不是 PRD 需求編號（R-…）`
       const had = Array.isArray(item.source_refs) ? (item.source_refs as unknown[]).filter((r): r is string => typeof r === 'string') : []
       item.source_refs = [...new Set([...had, ...op.requirements])]

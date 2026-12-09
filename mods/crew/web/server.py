@@ -387,6 +387,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Connection", "keep-alive")
             self.end_headers()
             self.wfile.write(b"retry: 3000\n\n")
+            # A ping at once: the page's watchdog starts only once it heard one from this server, and the next comes after
+            # 15 idle seconds (never while crew keeps drawing), so a stream lost early or on a busy crew would go unseen.
+            self.wfile.write(b"event: ping\ndata: {}\n\n")
             if last is not None:
                 self.wfile.write(b"data: " + last + b"\n\n")
             self.wfile.flush()
@@ -405,7 +408,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     break
                 idle += 1.0
                 if idle >= PING_S:
-                    self.wfile.write(b": ping\n\n")
+                    # A named event the page listens for (not a comment, which a page cannot see): a page that hears
+                    # none for long takes the stream as lost. A page of an earlier version passes it by.
+                    self.wfile.write(b"event: ping\ndata: {}\n\n")
                     self.wfile.flush()
                     idle = 0.0
         except (BrokenPipeError, ConnectionResetError, OSError):

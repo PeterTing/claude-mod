@@ -8,6 +8,7 @@ import { stampOf } from './live'
 import { ROLE_NAMES } from './model'
 import type { LogEntry, RoleId, RunStep } from './model'
 import { cut } from './prd'
+import { sweptOf, sweptSaid } from './oldworksaid'
 import { exitWords, prepWhere, tookWords } from './prep'
 import type { PrepExit } from './prep'
 import { untestedSaid } from './untested'
@@ -78,6 +79,29 @@ const wordsOf = (e: Line): Words | undefined => {
       const count = typeof e.commands === 'number' ? e.commands : 0
       return { word: 'Codex 跑完', who: byOf(e), text: failed === '' ? `跑了 ${count} 個指令` : `失敗：${failed}`, ...roleField(e.role), ...(failed === '' ? {} : { failed: true as const }) }
     }
+    case 'cursor': {
+      // A tool outside the project stops the run whatever else it says, as the run's record has it (external.ts).
+      const outside = stringOf(e.outside)
+      const failed = outside === '' ? stringOf(e.failed) : ''
+      const count = typeof e.commands === 'number' ? e.commands : 0
+      const text = outside !== '' ? `crew 停掉了這一輪：它用了 ${outside}` : failed !== '' ? `失敗：${failed}` : `跑了 ${count} 個指令`
+      return { word: 'Cursor 跑完', who: byOf(e), text, ...roleField(e.role), ...(outside === '' && failed === '' ? {} : { failed: true as const }) }
+    }
+    case 'agy': {
+      // A tool no role may use stops the run whatever else it says, as Cursor's (agyrun.ts).
+      const outside = stringOf(e.outside)
+      const failed = outside === '' ? stringOf(e.failed) : ''
+      const count = typeof e.commands === 'number' ? e.commands : 0
+      const text = outside !== '' ? `crew 停掉了這一輪：它用了 ${outside}` : failed !== '' ? `失敗：${failed}` : `跑了 ${count} 個指令`
+      return { word: 'Antigravity 跑完', who: byOf(e), text, ...roleField(e.role), ...(outside === '' && failed === '' ? {} : { failed: true as const }) }
+    }
+    case 'cursor-fallback': {
+      const why = stringOf(e.why)
+      const to = stringOf(e.to)
+      return { word: '改用 Claude', who: byOf(e), text: `${why === '' ? '' : `${why}，`}改用 Claude${to === '' ? '' : ` ${to}`}`, ...roleField(e.role) }
+    }
+    case 'log-full':
+      return { word: '紀錄', who: 'crew', text: text || '今天的紀錄到了上限，之後的沒有記' }
     case 'tests': {
       const sha = stringOf(e.sha).slice(0, 7)
       const feature = stringOf(e.feature)
@@ -139,6 +163,17 @@ const wordsOf = (e: Line): Words | undefined => {
       if (lost.length > 0) return { word: '重新合回', who: 'crew', text: `${lost.join('、')}：流程還在等它們合回，crew 這邊沒有在合` }
       return undefined
     }
+    case 'retest': {
+      // The tests after a merge said it broke one, and crew ran them once more on the same merge (mergeretry.ts).
+      const task = stringOf(e.task)
+      const head = `${task}：合回 ${stringOf(e.into)} 後有原本通過的測試失敗，crew 在同一個合併結果上重跑了一次`
+      const first = stringOf(e.first)
+      if (e.how === 'flaky') return { word: '重跑測試', who: 'crew', ...said(`${head}，這次通過：第一次的失敗當成偶發（${first}），照常合回`), ...itemField(task) }
+      if (e.how === 'same') return { word: '重跑測試', who: 'crew', ...said(`${head}，還是失敗${stringOf(e.once) === '' ? '' : `；只失敗一次的（${stringOf(e.once)}）當成偶發，沒有算進來`}`), ...itemField(task), failed: true }
+      if (e.how === 'apart') return { word: '重跑測試', who: 'crew', ...said(`${head}，兩次失敗的項目完全不一樣（第一次：${first}；重跑：${stringOf(e.second)}）：當成偶發失敗，沒有退回給全端，這次先不合回`), ...itemField(task), failed: true }
+      if (e.how === 'none') return { word: '重跑測試', who: 'crew', ...said(`${head}，但重跑沒有跑出結果：照第一次的結果處理`), ...itemField(task), failed: true }
+      return undefined
+    }
     case 'split': {
       // A PRD begun on its branch alone, moved to a branch per feature: what moved, what stays and why, what waits for its tasks.
       const list = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [])
@@ -164,6 +199,7 @@ const wordsOf = (e: Line): Words | undefined => {
       return { word: '叫醒大腦', who: 'crew', text: `Claude Code 沒有動作，${held.length} 個角色排著要開始：送一句話讓大腦回一個短回合` }
     }
     case 'check_start':
+      if (e.terminal === true) return { word: 'QA 在終端機驗證', who: 'crew', text: `在 QA 的工作目錄（crew 分支 ${stringOf(e.sha)}）用終端機照 test case 執行指令驗證 ${stringOf(e.feature)}（第 ${String(e.round ?? 1)} 輪）` }
       if (e.kept === true) return { word: 'QA 開 app', who: 'crew', text: `用留給你驗收、還開著的 app（crew 分支 ${stringOf(e.sha)}）給 QA 實際操作 ${stringOf(e.feature)}（第 ${String(e.round ?? 1)} 輪）：${stringOf(e.url)}` }
       return { word: 'QA 開 app', who: 'crew', text: `在 QA 的工作目錄（crew 分支 ${stringOf(e.sha)}）開 app 給 QA 實際操作 ${stringOf(e.feature)}（第 ${String(e.round ?? 1)} 輪）：${stringOf(e.url)}` }
     case 'check_wait': {
@@ -180,8 +216,16 @@ const wordsOf = (e: Line): Words | undefined => {
       if (e.closed === 'gone') return { word: '驗收用的 app', who: 'crew', text: '它在背景跑，網址沒有回應了：crew 用關掉 app 的指令收掉它' }
       return { word: '驗收用的 app', who: e.closed === 'person' ? '你' : 'crew', text: e.closed === 'person' ? '你按了［關掉 app］，crew 關掉了' : e.closed === 'decided' ? '它服務的功能你都決定了，crew 關掉了' : e.closed === 'reload' ? 'crew 重新載入，關掉上一次開著的 app' : '關掉了' }
     case 'check_qa':
+      // A round in a terminal (a project with no app) is said as one: no browser, no app.
+      if (e.terminal === true) return { word: 'QA 執行指令', who: 'QA', text: `在終端機照 test case 執行指令驗證 ${stringOf(e.feature)}（第 ${String(e.round ?? 1)} 輪）` }
       return { word: 'QA 實際操作', who: 'QA', text: `用瀏覽器實際操作 ${stringOf(e.feature)}（第 ${String(e.round ?? 1)} 輪）` }
     case 'check_end':
+      if (e.terminal === true)
+        return {
+          word: 'QA 驗證結果',
+          who: 'QA',
+          text: `${stringOf(e.feature)}：${e.ok === true ? '通過' : e.skipped !== undefined ? `沒有執行指令驗證（${stringOf(e.skipped)}）` : e.error !== undefined ? `沒辦法驗證（${stringOf(e.error)}）` : e.failed !== undefined ? `${String(e.failed)} 個地方沒過` : e.blocked !== undefined ? `沒有地方沒過，${String(e.blocked)} 個 test case 沒辦法在終端機驗證` : '中斷，會再試'}`,
+        }
       return {
         word: 'QA 操作結果',
         who: 'QA',
@@ -193,6 +237,14 @@ const wordsOf = (e: Line): Words | undefined => {
       return { word: 'PRD 草稿確認', who: '你', text: stringOf(e.path) }
     case 'draft_change':
       return { word: 'PRD 草稿要改', who: '你', text: stringOf(e.path) }
+    case 'oldwork': {
+      // One look's removals, whole (the toast is short and points here); each folder's own line is the record's, not a row.
+      const swept = sweptOf(e.swept)
+      if (swept.length > 0) return { word: '刪工作目錄', who: 'crew', text: sweptSaid(swept) }
+      // Why a folder, or a PRD's folders, stay: whole, as the toast began it.
+      if (typeof e.kept === 'string' && text !== '') return { word: '先不刪', who: 'crew', text: text.replace(/^crew：/, '') }
+      return undefined
+    }
     default:
       return undefined
   }
@@ -221,9 +273,24 @@ export const handedOutOf = (lines: readonly string[]): Handed[] =>
   })
 
 /** The log's lines, oldest first as the files hold them, as the tab lists them: the newest first. */
+/**
+ * Whether a check's line is of a round in a terminal: its own word when it has
+ * one, or else (a line written before QA's run and end said so) the start of
+ * the same feature's round before it. An end names no round: the feature's
+ * latest start is its round.
+ */
+const inTerminal = (e: Line, starts: Map<string, { round: number; terminal: boolean }>): Line => {
+  if ((e.kind !== 'check_qa' && e.kind !== 'check_end') || typeof e.terminal === 'boolean') return e
+  const start = starts.get(stringOf(e.feature))
+  if (start === undefined || !start.terminal) return e
+  if (e.kind === 'check_qa' && (typeof e.round === 'number' ? e.round : 1) !== start.round) return e
+  return { ...e, terminal: true }
+}
+
 export const logOf = (lines: readonly string[], now: number): LogEntry[] => {
   const count = new Map<number, number>()
   const models = new Map<string, string>()
+  const starts = new Map<string, { round: number; terminal: boolean }>()
   const entries: LogEntry[] = []
   for (const line of lines) {
     let e: unknown
@@ -233,9 +300,11 @@ export const logOf = (lines: readonly string[], now: number): LogEntry[] => {
       continue
     }
     if (typeof e !== 'object' || e === null || typeof (e as Line).t !== 'number') continue
+    const l = e as Line
+    if (l.kind === 'check_start') starts.set(stringOf(l.feature), { round: typeof l.round === 'number' ? l.round : 1, terminal: l.terminal === true })
     // A start on another model is both: the start, and the move above it.
     const t = (e as { t: number }).t
-    for (const words of [wordsOf(e as Line), modelMove(e as Line, models)]) {
+    for (const words of [wordsOf(inTerminal(l, starts)), modelMove(l, models)]) {
       if (words === undefined) continue
       const n = (count.get(t) ?? 0) + 1
       count.set(t, n)

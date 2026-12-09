@@ -35,7 +35,17 @@ export const gitArgs = (args: readonly string[], hard: boolean): readonly string
  * A builder worktree whose `.git` file no longer names the git dir git made it
  * with: crew merges and commits nothing of the builder's there, and says how to
  * put it right. (crew's other git there, a status or a merge back, goes by the
- * `.git` file as git does: Codex's sandbox does not let a run write it.)
+ * `.git` file as git does: Codex's sandbox does not let a run write it.
+ * Cursor's neither, as tried on cursor-agent 2026.12.02-5c6ebdc (CURSOR_TESTED)
+ * on macOS, 2026-12-06, with crew's own flags (sandbox on, no `--force`) in a
+ * worktree whose `.git` is a file: writing, removing or renaming it from the
+ * shell, `git init` there, and Cursor's own write and delete tools on it were
+ * all refused, and it was unchanged after each run. Tried again on the same
+ * version, 2026-12-07: Cursor's write tool on `.GIT` (another case of the name)
+ * was refused, `>> .GIT` and `ln .git x` in the sandbox gave Operation not
+ * permitted, and neither the write tool nor the sandbox could make `.cursor/`.
+ * Not tried on Linux's sandbox. A new Cursor version is to be tried again
+ * before crew relies on it.)
  */
 export const tampered = (dir: string): string =>
   `${dir}/.git 已經不是 git 建立這個工作目錄時寫的那個檔（被改成連結、資料夾，或指到別的地方），crew 為了安全不在這裡替全端合併或 commit。先看看它是怎麼被改的；是資料夾或連結就先移到別處，再在主 repo 跑 git worktree repair ${dir}，git 會把正確的 .git 檔寫回去`

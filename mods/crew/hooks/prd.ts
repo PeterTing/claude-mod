@@ -829,10 +829,26 @@ export const changeKey = (baseline: readonly Requirement[], added: readonly Requ
   return `${ids(baseline)}+${ids(added)}-${ids(removed)}`
 }
 
-/** How many earlier PRDs a board remembers. */
-const EARLIER_MAX = 10
+/**
+ * How many records of earlier PRDs a board keeps: each is a path and its
+ * requirements' ids. The ones before the last of them are folded into the
+ * first record (foldEarlier), never dropped: a PRD the board forgot would
+ * have its features counted as the new PRD's.
+ */
+const EARLIER_MAX = 100
 
 type Earlier = { path: string; ids: string[]; features?: string[] }
+
+/**
+ * The oldest records as one, with no path: every requirement and unnumbered
+ * feature of theirs, so their features stay an earlier PRD's for good. With
+ * no path it names no PRD (earlierPaths leaves it out): the work and the
+ * designs' decisions kept by those PRDs are no longer read.
+ */
+const foldEarlier = (records: readonly Earlier[]): Earlier => {
+  const features = [...new Set(records.flatMap(e => e.features ?? []))]
+  return { path: '', ids: [...new Set(records.flatMap(e => e.ids))], ...(features.length > 0 ? { features } : {}) }
+}
 
 /**
  * The PRDs crew worked on before `path`, as the board keeps them: a new PRD
@@ -840,7 +856,7 @@ type Earlier = { path: string; ids: string[]; features?: string[] }
  * PRD's features stay its own and do not count against the new one. A board
  * from before crew numbered requirements names no PRD: when crew knows it
  * worked on another one (`previous`), that PRD keeps the board's unnumbered
- * features.
+ * features. Past EARLIER_MAX records the oldest are folded into one.
  */
 export const earlierFor = (board: Tracker, path: string, previous?: string): { earlier?: Earlier[] } => {
   const kept = (board as { crew_prd?: { path?: unknown; earlier?: unknown } | null }).crew_prd
@@ -855,6 +871,8 @@ export const earlierFor = (board: Tracker, path: string, previous?: string): { e
     return [{ path: v.path, ids: v.ids.filter((i): i is string => typeof i === 'string' && REQUIREMENT_ID.test(i)), ...(features.length > 0 ? { features } : {}) }]
   })
   const moved = typeof kept.path === 'string' && kept.path !== path ? [{ path: kept.path, ids: baselineOf(board).map(r => r.id) }] : []
-  const earlier = [...before, ...moved].slice(-EARLIER_MAX)
+  const all = [...before, ...moved]
+  const over = all.length - EARLIER_MAX
+  const earlier = over <= 0 ? all : [foldEarlier(all.slice(0, over + 1)), ...all.slice(over + 1)]
   return earlier.length === 0 ? {} : { earlier }
 }

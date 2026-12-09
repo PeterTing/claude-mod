@@ -8,6 +8,14 @@ import type { CrewRole } from './roles'
 export const REVIEW_NOTES_MAX = 4000
 
 /**
+ * What the tech lead hears when it sends a verdict in a turn that is no review (woken by a thread notice, it reviewed a
+ * commit on its own): the verdict is not kept, the review comes once this turn ends, and nothing is wrong, so it neither
+ * reports a system problem nor leaves the verdict on a thread.
+ */
+export const NOT_REVIEWING =
+  '現在沒有要 review 的任務：這一輪 crew 沒有交給你 review，這次的結論沒有記下。任務有新的 commit 時，crew 之後會把 review 交給你（等你這一輪結束），到時候再用 review_submit 送結論。這是正常的，不用回報成系統問題，也不用把結論寫進討論串。'
+
+/**
  * The notes as crew keeps them (trimmed, secrets masked), or why they are not taken: notes past the limit are never cut
  * (the points at the end would reach no one), the tech lead is told to shorten them and puts the detail on the thread.
  */

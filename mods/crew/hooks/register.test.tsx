@@ -2,7 +2,7 @@ import type { CommandRunInput, On, RenderPropsOf } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
-import type { CodexStatus, Engines, RoleModels, RoleRow } from './model'
+import type { AgyStatus, CodexStatus, Engines, RoleModels, RoleRow } from './model'
 import { nextEngine } from './views'
 
 const SURFACES = ['terminal', 'desktop'] as const
@@ -413,7 +413,7 @@ describe('/crew demo', () => {
       expect(text).toMatch(/Codex：6 Astra・6\.1 Sol・6\.1 Terra・6 Luna 等 8 個/)
       // A line a role: how it picks, where it starts on each engine, its threshold; the rest once it is opened.
       expect(text).toMatch(/PM\n系統預設\nSonnet 5\.5・high／6\.1 Terra・high\n依難易度\nUI\/UX\n/)
-      expect(text).toMatch(/UI\/UX\n系統預設\nSonnet 5\.5・medium／6\.1 Terra・medium\n大腦調成 80K\n全端\n/)
+      expect(text).toMatch(/UI\/UX\n系統預設\nFable 5\.2・medium／6\.1 Terra・medium\n大腦調成 80K\n全端\n/)
       expect(text).not.toMatch(/現在 Claude/)
       expect(await ui.find({ key: 'mode-pm-auto' })).toBeUndefined()
       await opened(ui, 'models-pm')
@@ -422,14 +422,16 @@ describe('/crew demo', () => {
       expect((await ui.find({ key: 'mode-pm-auto' })) as unknown).toMatchObject({ props: { variant: 'primary' } })
       expect((await ui.find({ key: 'mode-pm-fixed' })) as unknown).toMatchObject({ props: { variant: 'secondary' } })
       expect(pm).toMatch(/PM\n系統預設\n[^\n]*\n依難易度\n現在 Claude：大腦選的，Claude 額度還夠\n/)
-      expect(pm).toMatch(/越難越往上（Claude）：易–中 Sonnet 5\.5・high · 難 Opus 5\.5・high · 極難 xhigh · 再失敗 Fable 5\.2・xhigh\n越難越往上（Codex）：易–中 6\.1 Terra・high · 難 6\.1 Sol・high · 極難 xhigh · 再失敗 6 Astra・xhigh/)
-      // Asking first covers every move, on either engine, a climb for harder work included: said behind its 「?」.
+      // Only the full-stack's work and the tech lead's reviews climb past their tier, and only on Claude: the PM's work climbs by its tier.
+      expect(pm).toMatch(/越難越往上（Claude）：易–中 Sonnet 5\.5・high · 難 Opus 5\.5・high · 極難 xhigh\n越難越往上（Codex）：易–中 6\.1 Terra・high · 難 6\.1 Sol・high · 極難 xhigh\n/)
+      // Asking first covers the brain's moves and a climb past the routing table; the table's own steps for harder work run at once (the person's A): said behind its 「?」.
       await opened(ui, 'help-switch')
-      expect(await shown(ui)).toMatch(/大腦要換引擎、模型或 effort 前（依難易度往上、失敗後升級、Codex 不能用時改用 Claude 都算），先在「模型的事」問你，那個角色等你回答。你自己挑選的角色不會被換；它卡住時一樣會問你。/)
+      expect(await shown(ui)).toMatch(/大腦要換引擎、模型或 effort 前（Codex 不能用時改用 Claude 也算），以及工作被退回兩次、審查沒送結論要再升一級前，先在「模型的事」問你，那個角色等你回答。照分派表依難易度往上直接換，不用問。你自己挑選的角色不會被換；它卡住時一樣會問你。/)
       await opened(ui, 'models-fullstack')
       const fullstack = await shown(ui)
       expect(fullstack).toMatch(/現在 Codex：大腦選的，Claude 額度留給 Tech lead/)
-      expect(fullstack).toMatch(/越難越往上（Codex）：易–極難 6\.1 Sol・xhigh · 再失敗 6 Astra・xhigh/)
+      expect(fullstack).toMatch(/越難越往上（Claude）：易–中 Sonnet 5\.5・high · 難 Fable 5\.2・high · 極難 xhigh · 退回兩次後 易–中 Fable 5\.2・high、難–極難 Opus 5\.5・xhigh\n/)
+      expect(fullstack).toMatch(/越難越往上（Codex）：易–極難 6\.1 Sol・xhigh\n/)
       expect(fullstack).toMatch(/輪替門檻依難易度：易 60K · 中 100K · 難 160K · 極難 256K/)
       // A threshold by the work's size the brain tuned says which decision did, once opened.
       await opened(ui, 'models-uiux')
@@ -439,6 +441,8 @@ describe('/crew demo', () => {
         // Nothing under 6.1 Sol・xhigh is offered to the full-stack on Codex; every model Codex lists is offered to the PM, older ones too.
         // On Claude, each family's newest and the older generations crew keeps: Opus its newest alone.
         await opened(ui, 'models-techlead')
+        // The tech lead's code reviews climb a ladder of their own on Claude: from its floor, Fable for hard work, Opus when asked again.
+        expect(await shown(ui)).toMatch(/審查程式越難越往上（Claude）：易–中 Sonnet 5\.5・high · 難 Fable 5\.2・high · 極難 xhigh · 沒送結論時 易–中 Fable 5\.2・high、難–極難 Opus 5\.5・xhigh\n/)
         const pick = async (key: string) => ((await ui.find({ key })) as unknown as { props: { value: string; options: { value: string }[] } }).props
         expect((await pick('floor-fullstack-codex-model')).options.map(o => o.value)).toEqual(['gpt-6.1-sol', 'gpt-6-astra'])
         expect((await pick('floor-fullstack-codex-effort')).options.map(o => o.value)).toEqual(['xhigh', 'max'])
@@ -743,6 +747,7 @@ describe('the overview’s model column', () => {
   const engines = (now: 'claude' | 'codex', codex: CodexStatus = { state: 'ready', login: 'chatgpt', version: '0.162.1', checked: '' }, mode: 'auto' | 'fixed' = 'auto'): Engines => ({
     roles: { pm: models(now, mode), uiux: models('claude'), qa: models('claude'), techlead: models('claude'), fullstack: models('claude') },
     codex,
+    cursor: { state: 'off', checked: '' },
     models: [],
     askBeforeSwitch: false,
   })
@@ -757,5 +762,16 @@ describe('the overview’s model column', () => {
     expect(nextEngine(pm('working'), engines('codex'))).toBeUndefined()
     expect(nextEngine(pm('idle'), engines('codex', { state: 'logged-out', version: '0.162.1', checked: '' }))).toBeUndefined()
     expect(nextEngine(pm('idle'), undefined)).toBeUndefined()
+  })
+
+  test('a role pinned on Antigravity is said to start its next work there only while crew’s Antigravity can take it (else its work goes to Claude)', () => {
+    const onAgy = (agy: AgyStatus): Engines => {
+      const e = engines('claude')
+      return { ...e, agy, roles: { ...e.roles, pm: { ...e.roles.pm, mode: 'fixed', fixed: { engine: 'agy', model: 'gemini-4-carbon-high', effort: '' } } } }
+    }
+    expect(nextEngine(pm('idle'), onAgy({ state: 'ready', checked: '' }))).toBe('agy')
+    for (const agy of [{ state: 'logged-out', checked: '', login: 'agy' }, { state: 'ready', checked: '', limited: '每週的額度用完了' }, { state: 'off', checked: '' }, { state: 'missing', checked: '' }] as AgyStatus[]) {
+      expect(nextEngine(pm('idle'), onAgy(agy))).toBeUndefined()
+    }
   })
 })

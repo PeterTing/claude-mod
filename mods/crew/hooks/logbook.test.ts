@@ -24,6 +24,22 @@ describe('the log tab with builders side by side', () => {
   })
 })
 
+describe('the log tab on a round outside Claude', () => {
+  test('a round on Antigravity is no move to another model: its row names the model by id, the start by name', () => {
+    const log = logOf(
+      [
+        line(1, { kind: 'start', role: 'fullstack', model: 'Gemini 4 Hydrogen (High)' }),
+        line(2, { kind: 'agy', role: 'fullstack', thread: 't1', modelId: 'gemini-4-hydrogen-high', exit: 0, commands: 4, printed: 100 }),
+        line(3, { kind: 'start', role: 'fullstack', model: 'Gemini 4 Hydrogen (High)' }),
+        line(4, { kind: 'agy', role: 'fullstack', thread: 't2', modelId: 'gemini-4-hydrogen-high', exit: 0, commands: 6, printed: 100 }),
+      ],
+      10,
+    )
+    expect(log.filter(e => e.word === '換模型')).toEqual([])
+    expect(log.filter(e => e.word === 'Antigravity 跑完').map(e => e.text)).toEqual(['跑了 6 個指令', '跑了 4 個指令'])
+  })
+})
+
 describe('the log tab on merges', () => {
   test('the merges crew asks again, lost with a load before, are said by task; a record of no merge says nothing', () => {
     const log = logOf([line(1, { kind: 'merge', lost: ['TASK-215', 'TASK-219', 7] }), line(2, { kind: 'merge', lost: [] })], 10)
@@ -42,6 +58,96 @@ describe('the log tab on merges', () => {
     expect(log.map(e => [e.word, e.who, e.text]).reverse()).toEqual([
       ['合回', 'crew', '共用基礎（crew/prd-base）併進 crew/prd-prd-002（commit abc1234）'],
       ['合回', 'crew', 'PRD-001 的程式（crew/prd-prd-001）併進 crew/prd-prd-002（commit abc1234）'],
+    ])
+  })
+})
+
+describe('the log tab on Cursor', () => {
+  const words = (e: Record<string, unknown>) => logOf([line(1, e)], 10).map(x => ({ word: x.word, who: x.who, text: x.text, failed: x.failed, role: x.role }))
+
+  test('a run Cursor finished says how many commands it ran', () => {
+    expect(words({ kind: 'cursor', role: 'fullstack', slot: 2, thread: 't1', exit: 0, commands: 7, printed: 900 })).toEqual([
+      { word: 'Cursor 跑完', who: '全端 2', text: '跑了 7 個指令', failed: undefined, role: 'fullstack' },
+    ])
+  })
+
+  test('a run that failed says why', () => {
+    expect(words({ kind: 'cursor', role: 'fullstack', exit: 1, commands: 2, failed: '結束碼 1：沒有網路' })).toEqual([
+      { word: 'Cursor 跑完', who: '全端', text: '失敗：結束碼 1：沒有網路', failed: true, role: 'fullstack' },
+    ])
+  })
+
+  test('a run crew stopped for a tool outside the project says which', () => {
+    expect(words({ kind: 'cursor', role: 'fullstack', exit: null, commands: 1, outside: 'mcp__github__create_issue' })).toEqual([
+      { word: 'Cursor 跑完', who: '全端', text: 'crew 停掉了這一輪：它用了 mcp__github__create_issue', failed: true, role: 'fullstack' },
+    ])
+  })
+
+  test('work moved from Cursor to Claude says why and to what', () => {
+    expect(words({ kind: 'cursor-fallback', role: 'fullstack', slot: 3, why: 'Cursor 的額度用完了', to: 'Sonnet・high' })).toEqual([
+      { word: '改用 Claude', who: '全端 3', text: 'Cursor 的額度用完了，改用 Claude Sonnet・high', failed: undefined, role: 'fullstack' },
+    ])
+  })
+})
+
+describe('the log tab at the day’s limit', () => {
+  test('the line that closes the day says the rest is not kept', () => {
+    const log = logOf([line(1, { kind: 'log-full', text: '今天的紀錄到了上限，之後的沒有記' })], 10)
+    expect(log.map(e => [e.word, e.who, e.text])).toEqual([['紀錄', 'crew', '今天的紀錄到了上限，之後的沒有記']])
+  })
+})
+
+describe('the log tab on QA’s checks', () => {
+  const rows = (lines: string[]) => logOf(lines, 10).reverse().map(e => [e.word, e.who, e.text])
+  const app = /瀏覽器|實際操作|app/
+
+  test('a round in a terminal says each of its rows is QA running commands there: no browser, no app', () => {
+    const log = rows([
+      line(1, { kind: 'check_start', feature: 'PRD-002', round: 1, sha: '59d99dd', terminal: true }),
+      line(2, { kind: 'check_qa', feature: 'PRD-002', round: 1, terminal: true }),
+      line(3, { kind: 'check_end', feature: 'PRD-002', ok: true, terminal: true }),
+      line(4, { kind: 'check_end', feature: 'PRD-002', blocked: 2, terminal: true }),
+    ])
+    expect(log).toEqual([
+      ['QA 在終端機驗證', 'crew', '在 QA 的工作目錄（crew 分支 59d99dd）用終端機照 test case 執行指令驗證 PRD-002（第 1 輪）'],
+      ['QA 執行指令', 'QA', '在終端機照 test case 執行指令驗證 PRD-002（第 1 輪）'],
+      ['QA 驗證結果', 'QA', 'PRD-002：通過'],
+      ['QA 驗證結果', 'QA', 'PRD-002：沒有地方沒過，2 個 test case 沒辦法在終端機驗證'],
+    ])
+    for (const [word, , text] of log) expect(`${String(word)} ${String(text)}`).not.toMatch(app)
+  })
+
+  test('a round in the app says it as before', () => {
+    expect(
+      rows([
+        line(1, { kind: 'check_start', feature: 'PRD-001', round: 2, sha: 'abc1234', url: 'http://localhost:3000' }),
+        line(2, { kind: 'check_qa', feature: 'PRD-001', round: 2 }),
+        line(3, { kind: 'check_end', feature: 'PRD-001', failed: 1 }),
+      ]),
+    ).toEqual([
+      ['QA 開 app', 'crew', '在 QA 的工作目錄（crew 分支 abc1234）開 app 給 QA 實際操作 PRD-001（第 2 輪）：http://localhost:3000'],
+      ['QA 實際操作', 'QA', '用瀏覽器實際操作 PRD-001（第 2 輪）'],
+      ['QA 操作結果', 'QA', 'PRD-001：1 個地方沒過'],
+    ])
+  })
+
+  test('rows written before QA’s run and end said where: the start of the same feature’s round says a terminal', () => {
+    const log = rows([
+      line(1, { kind: 'check_start', feature: 'PRD-001', round: 1, sha: '0c4c0e4', terminal: true }),
+      line(2, { kind: 'check_start', feature: 'PRD-002', round: 1, sha: 'abc1234', url: 'http://localhost:3000' }),
+      line(3, { kind: 'check_qa', feature: 'PRD-001', round: 1 }),
+      line(4, { kind: 'check_qa', feature: 'PRD-002', round: 1 }),
+      line(5, { kind: 'check_end', feature: 'PRD-001', ok: true }),
+      line(6, { kind: 'check_end', feature: 'PRD-002', ok: true }),
+      // Another round than the start's is not taken for it.
+      line(7, { kind: 'check_qa', feature: 'PRD-001', round: 2 }),
+    ])
+    expect(log.slice(2)).toEqual([
+      ['QA 執行指令', 'QA', '在終端機照 test case 執行指令驗證 PRD-001（第 1 輪）'],
+      ['QA 實際操作', 'QA', '用瀏覽器實際操作 PRD-002（第 1 輪）'],
+      ['QA 驗證結果', 'QA', 'PRD-001：通過'],
+      ['QA 操作結果', 'QA', 'PRD-002：通過'],
+      ['QA 實際操作', 'QA', '用瀏覽器實際操作 PRD-001（第 2 輪）'],
     ])
   })
 })

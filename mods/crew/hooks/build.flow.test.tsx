@@ -2,8 +2,9 @@ import { describe, expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 
+import { frame, settle, signedIn } from './cursorworld'
 import { buildHead, importFile, importsOf } from './web'
-import { approve, command, designed, done, paneUi, PLAN, ROOT, SPLIT, start, textOf, world, write } from './world'
+import { agentOf, approve, command, designed, done, paneUi, PLAN, ROOT, SPLIT, start, textOf, world, write } from './world'
 
 /**
  * crew's version against its files on disk: Claude Code takes a new crew only
@@ -73,14 +74,15 @@ const leftTesting = async ($: Engine, w: ReturnType<typeof world>, lead = false)
   return root
 }
 
-type Codex = { run?: 'flow' | 'person'; paused?: 'person'; qa?: true; ask?: true; lead?: true; brainAsked?: true }
+type Codex = { run?: 'flow' | 'person'; paused?: 'person'; qa?: true; ask?: true; lead?: true; brainAsked?: true; engine?: 'codex' | 'cursor' }
 
 /**
  * The PM at work on a Codex run that the module before this one held, as
  * crew's next write of its record says: a reload, or a restart, then ends it.
  * Its run the flow's or the person's; the flow held by the person; QA at
  * work beside it on Claude, as `a-qa-x`; the brain leading the flow (`lead`);
- * the PM's run answering a question of the brain's (`brainAsked`).
+ * the PM's run answering a question of the brain's (`brainAsked`); the
+ * engine it runs on, Codex unless `engine` says Cursor.
  */
 const onCodex = (on: On, how: Codex = {}) => {
   const armed: { on: boolean; change?: (l: Record<string, any>) => Record<string, any> } = { on: false }
@@ -97,8 +99,10 @@ const onCodex = (on: On, how: Codex = {}) => {
     if (!armed.on) return next(e)
     armed.on = false
     const l = x.value
-    const roles = { ...l.roles, pm: { ...l.roles.pm, state: 'working', engine: 'codex', agentId: 'codex-pm-9', run: how.run ?? 'flow', doing: '拆 PRD' }, ...(how.qa ? { qa: { ...l.roles.qa, state: 'working', engine: 'claude', agentId: 'a-qa-x', run: 'person', doing: '回答你的問題' } } : {}) }
-    const agents = { ...l.agents, 'codex-pm-9': 'pm', ...(how.qa ? { 'a-qa-x': 'qa' } : {}) }
+    const engine = how.engine ?? 'codex'
+    const agentId = engine === 'cursor' ? 'cursor:pm-9' : 'codex-pm-9'
+    const roles = { ...l.roles, pm: { ...l.roles.pm, state: 'working', engine, agentId, run: how.run ?? 'flow', doing: '拆 PRD' }, ...(how.qa ? { qa: { ...l.roles.qa, state: 'working', engine: 'claude', agentId: 'a-qa-x', run: 'person', doing: '回答你的問題' } } : {}) }
+    const agents = { ...l.agents, [agentId]: 'pm', ...(how.qa ? { 'a-qa-x': 'qa' } : {}) }
     const questions = how.ask ? [...(l as unknown as { questions: unknown[] }).questions, { id: 'Q-01', question: '方案頁要放幾種方案？', from: 'uiux', status: 'open', t: 0 }] : (l as unknown as { questions: unknown[] }).questions
     const asks = how.brainAsked ? { ...(l as unknown as { asks: Record<string, unknown> }).asks, pm: { id: 'A-9', by: 'brain' } } : (l as unknown as { asks: Record<string, unknown> }).asks
     return next({ ...x, value: { ...l, agents, roles, questions, asks, ...(how.paused === undefined ? {} : { paused: how.paused }) } } as never)
@@ -276,8 +280,12 @@ describe('crew’s version', () => {
   test('a restart of Claude Code waits for 接續 before the tests run again, a new version on disk or not', { timeoutMs: 60_000 }, async ($, on) => {
     const w = world($, on)
     const fresh = forget(on)
+    // What lies beneath the plugins answers a session's end, as Claude Code does.
+    on('session.end', (_$, e) => ({ sessionId: (e as { sessionId: string }).sessionId }) as never)
     const root = await leftTesting($, w)
     const runs = w.tests.runs.length
+    // Claude Code quits: the session lets go of leading crew on the repo.
+    await $.session.end({ reason: 'prompt_input_exit', sessionId: 'session-1', resume: {} } as never)
     newVersion(w, root)
     w.session.id = 'session-2'
     fresh.on = true
@@ -768,5 +776,116 @@ describe('crew’s version', () => {
     expect(text).toMatch(/crew 有新版本還沒換上・換的方法在網頁上/)
     expect(text).not.toMatch(/reload-plugins|\/crew/)
     await ui.unmount()
+  })
+})
+
+describe('a run on Cursor a load of crew cut', () => {
+  test('a new version says it was on Cursor, starts the work again on Claude, and runs no Cursor', async ($, on) => {
+    const w = world($, on)
+    signedIn(w)
+    const { root } = await codexAtWork($, w, on, { engine: 'cursor' })
+    const spawned = w.spawned.length
+    const said = since(w)
+    newVersion(w, root)
+    await start($)
+    await w.clock.advance(1)
+    // One word for the run cut and started again: of Cursor, the work now on Claude.
+    expect(said().filter(t => /這一輪沒有完成|換上新版了|接續/.test(t))).toEqual([expect.stringMatching(/^crew 換上新版了（\d\d:\d\d）。PM 剛才在 Cursor 上的那一輪（改在 Claude 上做）重新開始。$/)])
+    expect(said().join('\n')).not.toMatch(/Codex/)
+    const ui = await paneUi($)
+    await ui.press({ key: 'tab-threads' })
+    expect(w.spawned.slice(spawned).map(s => s.subagentType)).toEqual(['crew:pm'])
+    expect(w.cursorCli.runs).toEqual([])
+    expect(await textOf(ui)).not.toMatch(/要接續嗎/)
+    await ui.unmount()
+  })
+
+  test('a reload of the same files the person leads waits for their 接續, said of Cursor', async ($, on) => {
+    const w = world($, on)
+    signedIn(w)
+    await codexAtWork($, w, on, { engine: 'cursor' })
+    const spawned = w.spawned.length
+    const said = since(w)
+    await start($)
+    await w.clock.advance(1)
+    const text = said().join('\n')
+    expect(text).toMatch(/PM 這一輪沒有完成：crew 的程式重新載入了（有人在改 crew、別的 plugin 更新，或 Claude Code 重開），跑在 Cursor 上的這一輪跟著結束。這不是 Cursor 或模型的問題。這件工作重新開始時，照分派表改在 Claude 上做/)
+    expect(text).not.toMatch(/Codex/)
+    // Nothing started till the person says so: the PM's lane is not left at work.
+    const ui = await paneUi($)
+    await ui.press({ key: 'tab-threads' })
+    expect(w.spawned).toHaveLength(spawned)
+    expect(await textOf(ui)).not.toMatch(/PM[^\n]*工作中/)
+    await ui.unmount()
+    expect(w.cursorCli.runs).toEqual([])
+  })
+})
+
+describe('a role set to 先用 Cursor whose run on Cursor a load of crew cut', () => {
+  /** The PM set to 先用 Cursor, and QA too when `qa`: its split of the PRD names no item, so only crew's word for the lane keeps it off Cursor. */
+  const firstOnCursor = (w: ReturnType<typeof world>, qa = false) =>
+    w.store.set(`settings:${ROOT}`, { agents: 1, engines: { pm: { engine: 'cursor' }, ...(qa ? { qa: { engine: 'cursor' } } : {}) } })
+
+  test('a new version starts the work again on Claude, as crew says; another role set to 先用 Cursor still gets its next work on Cursor', async ($, on) => {
+    const w = world($, on)
+    signedIn(w)
+    const { root } = await codexAtWork($, w, on, { engine: 'cursor' })
+    firstOnCursor(w, true)
+    const spawned = w.spawned.length
+    const said = since(w)
+    newVersion(w, root)
+    await start($)
+    await w.clock.advance(1)
+    expect(said().filter(t => /這一輪沒有完成|換上新版了|接續/.test(t))).toEqual([expect.stringMatching(/^crew 換上新版了（\d\d:\d\d）。PM 剛才在 Cursor 上的那一輪（改在 Claude 上做）重新開始。$/)])
+    await frame($)
+    await settle(w)
+    expect(w.spawned.slice(spawned).map(s => s.subagentType)).toEqual(['crew:pm'])
+    expect(w.cursorCli.runs).toEqual([])
+    // QA's lane was not cut: its first work (test cases, no item) goes to Cursor first.
+    await write($, agentOf('pm'), SPLIT)
+    await done($, agentOf('pm'))
+    await frame($)
+    await settle(w)
+    expect(w.cursorCli.runs).toHaveLength(1)
+    expect(w.cursorCli.runs[0]?.argv.at(-1)).toMatch(/^你是 QA/)
+  })
+
+  test('a reload the person leads waits for their 接續: the work then starts on Claude, with no Cursor run', async ($, on) => {
+    const w = world($, on)
+    signedIn(w)
+    await codexAtWork($, w, on, { engine: 'cursor' })
+    firstOnCursor(w)
+    const spawned = w.spawned.length
+    await start($)
+    await w.clock.advance(1)
+    expect(w.spawned).toHaveLength(spawned)
+    await $.command.run(command('resume'))
+    await frame($)
+    await settle(w)
+    expect(w.spawned.slice(spawned).map(s => s.subagentType)).toEqual(['crew:pm'])
+    expect(w.cursorCli.runs).toEqual([])
+  })
+
+  test('a later load, whose module starts with no word for the lane, still knows the lane an earlier load cut on Cursor', async ($, on) => {
+    const w = world($, on)
+    signedIn(w)
+    await codexAtWork($, w, on, { engine: 'cursor' })
+    firstOnCursor(w)
+    const spawned = w.spawned.length
+    await start($)
+    await w.clock.advance(1)
+    // 重新檢查 sets aside crew's word for the lane, as a new module's starts with none; the PM's lane still waits for 接續 in crew's record.
+    const ui = await paneUi($)
+    await ui.press({ key: 'tab-models' })
+    await ui.press({ key: 'cursor-check' })
+    await ui.unmount()
+    // Another load.
+    await start($)
+    await w.clock.advance(1)
+    await $.command.run(command('resume'))
+    await frame($)
+    await settle(w)
+    expect(w.spawned.slice(spawned).map(s => s.subagentType)).toEqual(['crew:pm'])
+    expect(w.cursorCli.runs).toEqual([])
   })
 })

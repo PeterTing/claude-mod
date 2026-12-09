@@ -10,7 +10,7 @@ describe('crew, PM and QA', () => {
     const w = world($, on)
     await start($)
     expect(w.registered.tools).toEqual(['board_read', 'board_write', 'thread_post', 'thread_read', 'ask_person', 'review_submit', 'check_report', 'app_setup', 'memory_save', 'memory_search', 'crew'])
-    expect(w.registered.agents).toEqual(['pm', 'qa', 'uiux', 'techlead', 'fullstack', 'checker', 'finder'])
+    expect(w.registered.agents).toEqual(['pm', 'qa', 'uiux', 'techlead', 'fullstack', 'checker', 'finder', 'runner'])
   })
 
   test('walks a PRD from split to every criterion covered', async ($, on) => {
@@ -24,7 +24,7 @@ describe('crew, PM and QA', () => {
     expect(w.spawned[0]?.name).toBeUndefined()
     expect(w.spawned[0]?.prompt).toMatch(/docs\/PRD\.md/)
     expect(w.board()?.mode).toBe('local-only')
-    expect(w.disk.get(`${ROOT}/.crew/.gitignore`)).toBe('usage/\nlog/\nwork/\nruns/\ncodex/\nshelved/\ndesigns/*/index.html\ndesigns/*/data.json\ndesigns/*/prd.json\nqa-shots/\ndesigns/*/checks/\ndesigns/*/acceptance.json\ntrails/\nuploads/\nsession.json\nwriter.json\n')
+    expect(w.disk.get(`${ROOT}/.crew/.gitignore`)).toBe('usage/\nlog/\nwork/\nruns/\ncodex/\nshelved/\ndesigns/*/index.html\ndesigns/*/web.html\ndesigns/*/data.json\ndesigns/*/prd.json\nqa-shots/\ndesigns/*/checks/\ndesigns/*/acceptance.json\ntrails/\nuploads/\nsession.json\nwriter.json\nhelm/\n')
 
     const wrote = await write($, 'a-pm-1', SPLIT)
     expect(String(wrote.result)).toMatch(/已寫入：PRD-001、PRD-002、AC-001、AC-002/)
@@ -46,10 +46,10 @@ describe('crew, PM and QA', () => {
     await write($, 'a-qa-2', [{ op: 'add_test_case', criteria: ['AC-002'], title: '取消後仍可用', steps: ['取消', '登入'], expected: '可以使用' }])
     await done($, 'a-qa-2')
     // Every criterion tested: the designer designs each feature, and the person approves the designs.
-    expect(w.spawned[2]).toMatchObject({ subagentType: 'crew:uiux', model: 'sonnet' })
+    expect(w.spawned[2]).toMatchObject({ subagentType: 'crew:uiux', model: 'fable' })
     await designed($)
     // Every design approved: the tech lead breaks the criteria into tasks.
-    expect(w.spawned[3]).toMatchObject({ subagentType: 'crew:techlead', model: 'opus' })
+    expect(w.spawned[3]).toMatchObject({ subagentType: 'crew:techlead', model: 'sonnet' })
     expect(w.spawned[3]?.prompt).toMatch(/2 條驗收條件[\s\S]*add_task/)
     await write($, 'a-techlead-4', PLAN)
     await done($, 'a-techlead-4')
@@ -137,6 +137,9 @@ describe('crew, PM and QA', () => {
     await start($)
     const offer = await $.agent.offer({ agent: 'crew:pm', description: 'crew PM', source: 'plugin', provider: { plugin: 'crew', tier: 'user' } } as never)
     expect((offer as { isOffered: boolean }).isOffered).toBe(false)
+    // QA in a terminal too: crew alone starts it.
+    const runner = await $.agent.offer({ agent: 'crew:runner', description: 'crew QA in a terminal', source: 'plugin', provider: { plugin: 'crew', tier: 'user' } } as never)
+    expect((runner as { isOffered: boolean }).isOffered).toBe(false)
   })
 
   test('lists the questions already waiting for the person when a role reads the board', async ($, on) => {

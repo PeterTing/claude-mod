@@ -254,7 +254,7 @@ describe('housekeeping', () => {
     w.disk.set(`${ROOT}/.crew/.gitignore`, 'mine/\n')
     await start($)
     await $.command.run(command('remember 用新台幣'))
-    expect(w.disk.get(`${ROOT}/.crew/.gitignore`)).toBe('mine/\nusage/\nlog/\nwork/\nruns/\ncodex/\nshelved/\ndesigns/*/index.html\ndesigns/*/data.json\ndesigns/*/prd.json\nqa-shots/\ndesigns/*/checks/\ndesigns/*/acceptance.json\ntrails/\nuploads/\nsession.json\nwriter.json\n')
+    expect(w.disk.get(`${ROOT}/.crew/.gitignore`)).toBe('mine/\nusage/\nlog/\nwork/\nruns/\ncodex/\nshelved/\ndesigns/*/index.html\ndesigns/*/web.html\ndesigns/*/data.json\ndesigns/*/prd.json\nqa-shots/\ndesigns/*/checks/\ndesigns/*/acceptance.json\ntrails/\nuploads/\nsession.json\nwriter.json\nhelm/\n')
   })
 
   test('refuses a start while a PRD is under way without touching any file', async ($, on) => {
@@ -280,9 +280,8 @@ describe('housekeeping', () => {
     await start($)
     await $.command.run(command('start docs/PRD.md'))
     await $.command.run(command('consolidate'))
-    // A day in two halves: the kit resolves at most 10000 timer waits per advance.
-    await w.clock.advance(43_200_000)
-    await w.clock.advance(43_200_000)
+    // A day in three parts: the kit resolves at most 10000 timer waits per advance.
+    for (let i = 0; i < 3; i += 1) await w.clock.advance(28_800_000)
     w.disk.set(`${ROOT}/.crew/log/2026-10-16.jsonl`, '{"kind":"x"}\n')
     await $.command.run(command('consolidate'))
     const day2 = JSON.parse(w.disk.get(`${ROOT}/.crew/usage/2026-10-16.json`) ?? '{}') as { usage?: { memory?: { input: number } } }

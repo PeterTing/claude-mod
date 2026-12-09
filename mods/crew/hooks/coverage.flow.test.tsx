@@ -172,16 +172,16 @@ describe('third test review', () => {
     expect((await $.command.run(command('start docs/PRD.md'))).text).toMatch(/\.crew\/prd-tracker\.json 是連結或指到 repo 外/)
   })
 
-  test('cuts long questions and answers', async ($, on) => {
+  test('cuts long questions, and keeps an answer whole', async ($, on) => {
     const w = world($, on)
     await start($)
     await $.command.run(command('start docs/PRD.md'))
-    // A question has room to explain what it is about; an answer stays short.
+    // A question has room to explain what it is about; an answer is kept as given, never cut (past its limit it is not taken at all: replies.flow.test.tsx).
     await call($, 'ask_person', { question: '問'.repeat(2500) }, 'a-pm-1')
     await $.command.run(command(`answer Q-01 ${'答'.repeat(800)}`))
     const state = w.store.get(`state:${ROOT}`) as { questions: { question: string; answer?: string }[] }
     expect([...(state.questions[0]?.question ?? '')].length).toBe(2001)
-    expect([...(state.questions[0]?.answer ?? '')].length).toBe(501)
+    expect(state.questions[0]?.answer).toBe('答'.repeat(800))
   })
 
   test('numbers with the default prefixes when the schema does not parse', async ($, on) => {

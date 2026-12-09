@@ -8,6 +8,7 @@
 
 import type { CheckReport } from './app'
 import { criteriaOf, methodOf, noneOf, resultOf, type PrdItem, type TestCase } from './board'
+import { asTerminal, termRefused, type CaseRuns, type PageRun } from './termrun'
 import { itemShots, walkKind, wayTo } from './walkapp'
 
 /**
@@ -38,6 +39,9 @@ export type CardCase = {
   testsWhy?: string
   /** How the person set it to be verified: by the test commands, QA in the app, or their tick on acceptance. */
   method: 'command' | 'qa' | 'accept'
+  /** QA in a terminal: the commands crew recorded for it, as the page shows them, and how many the page had no room for. */
+  runs?: PageRun[]
+  runsOff?: number
 }
 
 /**
@@ -45,7 +49,7 @@ export type CardCase = {
  * `direct`: those of them crew opens by their page's address first (QA's
  * steps only when that is not the page any more), the rest it walks as QA did.
  */
-export type CardMore = { summary?: string; gain?: string; refs?: string[]; criteria: CardCriterion[]; cases: CardCase[]; walks: number[]; resubmits?: number[]; direct?: number[] }
+export type CardMore = { summary?: string; gain?: string; refs?: string[]; criteria: CardCriterion[]; cases: CardCase[]; walks: number[]; resubmits?: number[]; direct?: number[]; runsFile?: string }
 
 /** What QA was given this round, by id: the criteria its tasks cover and their test cases QA checks (checkScope's). */
 export type CardScope = { criteria: readonly string[]; cases: readonly string[] }
@@ -79,7 +83,7 @@ const CAUSE_SAID: Record<string, string> = {
  * results in the app), its items still what the person looks at. `scope`:
  * what QA was given (undefined: every case not ticked by the person).
  */
-export function cardMore(item: PrdItem, scope: CardScope | undefined, report: CheckReport | undefined, read: boolean, trail: string | undefined, round: number): CardMore {
+export function cardMore(item: PrdItem, scope: CardScope | undefined, report: CheckReport | undefined, read: boolean, trail: string | undefined, round: number, runs?: { cases: Record<string, CaseRuns>; file: string }): CardMore {
   const criteria = criteriaOf(item)
   const ids = new Set(criteria.map(c => c.id))
   const results = read ? undefined : report
@@ -101,6 +105,7 @@ export function cardMore(item: PrdItem, scope: CardScope | undefined, report: Ch
     const none = run === undefined ? noneOf(tc) : undefined
     const testsWhy = none === undefined ? undefined : ((none.cause !== undefined ? CAUSE_SAID[none.cause] : undefined) ?? NONE_SAID[none.why])
     const out = given !== undefined && !given.has(tc.id)
+    const ran = out ? undefined : runs?.cases[tc.id]
     cases.push({
       ...base,
       qa: out ? 'out' : (r?.result ?? 'none'),
@@ -108,6 +113,7 @@ export function cardMore(item: PrdItem, scope: CardScope | undefined, report: Ch
       ...(out || r?.shot === undefined || !SHOT.test(r.shot) ? {} : { shot: r.shot }),
       tests: run?.result ?? 'none',
       ...(testsWhy === undefined ? {} : { testsWhy }),
+      ...(ran === undefined ? {} : { runs: ran.runs, ...(ran.off === undefined ? {} : { runsOff: ran.off }) }),
     })
   }
   const items = report?.items ?? []
@@ -141,7 +147,7 @@ export function cardMore(item: PrdItem, scope: CardScope | undefined, report: Ch
   const summary = typeof item.summary === 'string' ? cut(item.summary, 600) : ''
   const gain = typeof item.crew_gain === 'string' ? cut(item.crew_gain, 300) : ''
   const refs = (Array.isArray(item.source_refs) ? (item.source_refs as unknown[]) : []).filter((r): r is string => typeof r === 'string' && /^R-[A-Za-z0-9]{1,16}$/.test(r)).slice(0, 12)
-  return { ...(summary === '' ? {} : { summary }), ...(gain === '' ? {} : { gain }), ...(refs.length === 0 ? {} : { refs }), criteria: out, cases, walks, ...(resubmits.length === 0 ? {} : { resubmits }), ...(direct.length === 0 ? {} : { direct }) }
+  return { ...(summary === '' ? {} : { summary }), ...(gain === '' ? {} : { gain }), ...(refs.length === 0 ? {} : { refs }), criteria: out, cases, walks, ...(resubmits.length === 0 ? {} : { resubmits }), ...(direct.length === 0 ? {} : { direct }), ...(runs === undefined ? {} : { runsFile: runs.file }) }
 }
 
 /**
@@ -216,6 +222,8 @@ export type ReadReport = {
   missing: readonly string[]
   /** What is wrong with the boxes (boxes.ts). */
   boxed?: string
+  /** QA in a terminal: the commands it named that crew did not see it run (termrun.ts matchCmds). */
+  term?: { unseen: readonly string[] }
 }
 
 /** Why crew sends QA's report back: the first thing wrong, in the order QA is best told it; none when crew takes it. Pure. */
@@ -237,6 +245,13 @@ export function reportRefused(r: ReadReport): string | undefined {
   // The report answers what crew asked: every test case listed, an item for each criterion up to three, and what the person looks at with each.
   const unanswered = (scope?.cases ?? []).map(x => x.id).filter(id => !cases.some(x => x.id === id))
   if (unanswered.length > 0) return `這些 test case 沒有結果：${unanswered.join('、')}。crew 列給你的每個 test case 都要填 passed、failed 或 blocked，再用 check_report 送一次。`
+  // QA in a terminal: its evidence is the commands crew saw it run, not screenshots, boxes or pages.
+  if (r.term !== undefined) {
+    const t = termRefused((scope?.cases ?? []).filter(x => methodOf(x) === 'qa').map(x => x.id), cases, r.term.unseen)
+    if (t !== undefined) return t
+    const u = unseenItems(scope?.cases ?? [], cases, items)
+    return u.length > 0 ? asTerminal(unseenSaid(u)) : undefined
+  }
   // The test cases the person set to QA in the app: a pass is evidence only with its screenshot.
   const byQa = (scope?.cases ?? []).filter(x => methodOf(x) === 'qa')
   const shotless = byQa.filter(x => cases.some(y => y.id === x.id && y.result === 'passed' && y.shot === undefined)).map(x => x.id)

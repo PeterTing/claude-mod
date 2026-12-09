@@ -32,8 +32,11 @@ export type CheckReport = {
   round: number
   at: number
   ok: boolean
-  /** `shot`: the screenshot of a test case verified by QA in the app, beside the report's (a passed one has one). */
-  cases: { id: string; result: 'passed' | 'failed' | 'blocked'; note?: string; shot?: string }[]
+  /**
+   * `shot`: the screenshot of a test case verified by QA in the app, beside the report's (a passed one has one).
+   * `runs`: in a terminal round, the numbers of the commands crew recorded for it (the round's runs file holds them).
+   */
+  cases: { id: string; result: 'passed' | 'failed' | 'blocked'; note?: string; shot?: string; runs?: number[] }[]
   items: { criterion: string; ask: string; saw: string; how?: string; desktop?: Shot; phone?: Shot; api?: { request: string; response: string; lit: string[] } }[]
   console: { errors: number; sample: string[] }
   failed: { criterion?: string; case?: string; what: string }[]
@@ -45,6 +48,8 @@ export type CheckReport = {
   where?: { page?: string; menu?: string; none?: string }
   /** The commit QA's worktree was at: the app the person opens to accept the feature runs there. */
   sha?: string
+  /** QA checked it in a terminal, the project having no app: the commands it ran and their output are in the round's runs file. */
+  terminal?: true
 }
 
 /**
@@ -90,8 +95,8 @@ export const inBackground = (app: AppRun): boolean => app.ended && app.code === 
 /** The app is gone by itself: its command ended (crashed, or ended at all), unless that left it in the background. */
 export const appDead = (app: AppRun): boolean => app.ended && !inBackground(app)
 
-/** What QA found in the repo to start the app with, and where it found each: crew sets it only on the person's own press. */
-export type AppProposal = { start: string[]; stop?: string[]; url: string; accounts?: string; found: { start: string; stop?: string; url: string; accounts?: string }; noAccounts?: string }
+/** What QA found in the repo to start the app with, and where it found each (or what another copy of crew kept, `carried`): crew sets it only on the person's own press. */
+export type AppProposal = { start: string[]; stop?: string[]; url: string; accounts?: string; found: { start: string; stop?: string; url: string; accounts?: string }; noAccounts?: string; carried?: { from: string; at: number } }
 
 /**
  * The app the last session kept up for acceptance, as it saved it: only what

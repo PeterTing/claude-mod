@@ -1,11 +1,11 @@
 import { acceptCasesOf, approvedNow, checkOf, criteriaOf, decisionOf, designsOf, failedNow, featureTips, g6PassedNow, g6PassedOnce, g6Split, gateG1, gateG2, gateG3, gateG4, gateG5, gateG6, liveCasesOf, liveDesignsOf, liveTasksOf, METHOD_LABEL, methodOf, MOCKUP_MAX, mockupOfDesign, needsMockup, noneOf, openProposalOf, placeOf, plannedBefore, prdTasksOf, quietNone, resultOf, reviewOf, tasksOf, testedBefore, tipOf, trackedCasesOf, unmergedNow } from './board'
-import type { Design, NoneWhy, Task, TestCase, VerifyMethod } from './board'
+import type { Design, NoneWhy, Task, TaskSize, TestCase, VerifyMethod } from './board'
 import type { GateGap, Tracker } from './board'
 import { designFeatures, droppedRequirements, fingerprint, G0_GONE, G0_UNANSWERED, G0_UNTRACED, gateG0, prdFeatures, REQUIREMENT_ID, refsOf, requirementList } from './prd'
 import type { Requirement } from './prd'
 import { imagesOff, saidCut } from './attach'
 import { redact } from './memory'
-import { routeFor, tierFor } from './router'
+import { hardTier, routeFor, tierFor } from './router'
 import { causeSaid, dirSaid, MAX_TEST_COMMANDS, testMark } from './runs'
 import type { DirHint, SkipSet } from './runs'
 import { testedSaid } from './found'
@@ -13,6 +13,7 @@ import type { Tested } from './found'
 import type { Route } from './router'
 import { MAX_SLOTS, schedule, waitsOf } from './schedule'
 import { suspectsIn } from './untested'
+import { asTerminal, asTerminalReply, NO_APP_MEANS, terminalPrompt } from './termrun'
 import type { Running, Work } from './schedule'
 
 /**
@@ -62,6 +63,8 @@ export type Job = {
   retries: number
   /** Times the tech lead asked for changes. */
   reviews: number
+  /** Sent back twice or more before the person's answer started that count afresh: its builder stays the step up it climbed to (`backTimes`). */
+  climbed?: true
   /** Built on a branch and worktree of its own, merged back by crew once approved. */
   own?: true
   /** Its builder asked the tech lead and waits for the answer. */
@@ -74,7 +77,10 @@ export type Job = {
   qa?: string
   /** The person answered: a run with no commit is their word to take the work as it is. */
   heard?: true
-  /** crew's own test runs sent this approved commit back, or took its merge back for its tests, past three times, and the person was asked: their word may let it stand. */
+  /**
+   * crew's own test runs sent this approved commit back, or took its merge back for its tests, past three times, or its
+   * builder changed nothing after crew took its merge back for its tests: the person was asked, and their word may let it stand.
+   */
   backed?: string
   /** The person let that commit stand: crew records it approved again (`asked`, once), and nothing is built on the task meanwhile. */
   waive?: { sha: string; asked?: true }
@@ -164,9 +170,16 @@ export type Look = { state: 'owed' | 'told' | 'answered'; report: string; unclea
  * they stay, as a Claude builder's do till it commits; or the commit failed,
  * with why and whether the builder can fix that (conflict markers left, a
  * nested repo, a folder .gitignore should hold) or only the person can (git's
- * settings, a lock, the worktree's .git file).
+ * settings, a lock, the worktree's .git file). `cursor`: the run was on
+ * Cursor, which crew commits for the same way; a task has one run there, so
+ * the builder that goes on is on Claude and commits itself. `on`: the engine
+ * such a run was on, as the person reads it (Cursor when none: Antigravity's
+ * runs are one a task the same way).
  */
-export type CrewCommit = { state: 'nothing' } | { state: 'unready'; said?: string } | { state: 'failed'; why: string; builder: boolean }
+export type CrewCommit = { state: 'nothing'; cursor?: true; on?: OneRunEngine } | { state: 'unready'; said?: string; cursor?: true; on?: OneRunEngine } | { state: 'failed'; why: string; builder: boolean; cursor?: true; on?: OneRunEngine }
+
+/** The engines a task has one run on, crew committing for it: Cursor and Antigravity. */
+export type OneRunEngine = 'Cursor' | 'Antigravity'
 
 /** How many agents may work at once, the tech lead counted, and where the usage guard stands. */
 /**
@@ -204,6 +217,13 @@ export type Check = {
   /** Skipped as QA confirmed none of the feature's test cases in the app, none of them left set to QA in the app: no picture to wait for. */
   unseen?: true
   /**
+   * Skipped as the person said the project has no app to start (their own word): QA operated nothing, the test commands'
+   * results are its evidence. With an app set since, it is checked in it as one handed over with no pictures is.
+   */
+  noApp?: true
+  /** QA checked it in a terminal, the project having no app (the person's word): the flow's words on it say the terminal. */
+  terminal?: true
+  /**
    * Passed with test cases QA did not pass besides: how many it passed in the app, how many it could not operate that are
    * verified another way, and how many set to QA in the app the person set to confirm themselves on crew's question (`theirs`).
    */
@@ -229,6 +249,12 @@ export type Check = {
    * the person was asked: while that question is open no other feature is checked, as each would end the same.
    */
   unread?: true
+  /**
+   * crew could not keep QA's screenshots in the PRD's checks folder (a full disk, a folder it may not write, a link out of
+   * the project), so its report was not taken, and the person was asked: crew's own problem, which QA is not run again for;
+   * while that question is open no other feature is checked, as each would end the same.
+   */
+  unkept?: true
 }
 
 /** Why QA runs again with no report crew took, and how often it has: see Check.redo. */
@@ -385,9 +411,10 @@ export type FlowState = {
    * when `ok` was last confirmed by a run: a commit since, and the tests run again before `ok` counts.
    * `quiet`: those no command ran for a reason the person is not asked about (they turned crew's command for the
    * folder off, or there was no command to run): gaps in G6, not passed, and no reason for another run of the same
-   * commits, as `ok` is.
+   * commits, as `ok` is. `brain`: those of `fix` and `mend` the brain's answer (its fix of crew's system problem) sent
+   * there, not the person's: the full-stack hears it was the brain that asked.
    */
-  unrun?: { ok: string[]; fix?: string[]; mend?: string[]; asked?: string[]; only?: true; exit?: number; whys?: string; tips?: string; quiet?: string[] }
+  unrun?: { ok: string[]; fix?: string[]; mend?: string[]; asked?: string[]; only?: true; exit?: number; whys?: string; tips?: string; quiet?: string[]; brain?: string[] }
   /** The latest run's test commands: how many crew found and ran, each found one that did not and why, the person's. G6 is said with them. */
   tested?: Tested
   /**
@@ -442,6 +469,11 @@ export type FlowState = {
   unset?: readonly string[]
   /** crew can start the app for QA's checks (its start command and URL are set), while one event is taken in: never stored. */
   app?: true
+  /**
+   * The person said this project has no app to start (their own press or words, kept by crew outside the flow) and none is
+   * set: a feature done and through its tests goes to them with no QA look, while one event is taken in: never stored.
+   */
+  noApp?: true
   /** Features whose last QA report has no pictures (QA read the code, before every item came with one), while one event is taken in: never stored. */
   shotless?: readonly string[]
   /** Features waited for pictures with no app to start: crew was asked once to find how to start it. Gone once the app is set. */
@@ -460,10 +492,11 @@ export const RUNNING: readonly FlowStage[] = ['splitting', 'writing_tests', 'con
  * `room`: how many agents may work at once; absent, the room last given, or one.
  */
 /**
- * `unset`: what crew has no setting for, by name; `app`: crew can start the app for QA's checks; `shotless`: the features
- * whose last QA report has no pictures. Absent, none is said.
+ * `unset`: what crew has no setting for, by name; `app`: crew can start the app for QA's checks; `noApp`: the person said
+ * the project has no app (it counts only while none is set); `shotless`: the features whose last QA report has no pictures.
+ * Absent, none is said.
  */
-export type FlowEvent = { room?: Capacity; unset?: readonly string[]; app?: boolean; shotless?: readonly string[] } & (
+export type FlowEvent = { room?: Capacity; unset?: readonly string[]; app?: boolean; noApp?: boolean; shotless?: readonly string[] } & (
   /** `board`: the board as it stands; one that already answers this PRD is checked, not split again. */
   | { type: 'start'; prd: { path: string; size: number; text?: string }; requirements?: readonly Requirement[]; board?: Tracker }
   /** `inbox`: items whose threads hold messages to that role it has not been woken for yet. */
@@ -509,8 +542,8 @@ export type FlowEvent = { room?: Capacity; unset?: readonly string[]; app?: bool
       unlinked?: boolean
     }
   /** The person answered a question: the flow's own (`escalation`), or one a role asked with ask_person. */
-  /** `item` and `slot`: the task and the full-stack slot the question came from. */
-  | { type: 'answered'; question: string; answer: string; role?: FlowRole; escalation?: boolean; board?: Tracker; item?: string; slot?: number; id?: string }
+  /** `item` and `slot`: the task and the full-stack slot the question came from. `by`: the brain answered it (its fix of crew's system problem), not the person. */
+  | { type: 'answered'; question: string; answer: string; role?: FlowRole; escalation?: boolean; board?: Tracker; item?: string; slot?: number; id?: string; by?: 'brain' }
   /**
    * crew ran the person's test command on its branch: `board` carries each test
    * case's result; `output`, the end of what the command printed (data);
@@ -592,6 +625,8 @@ export type FlowEvent = { room?: Capacity; unset?: readonly string[]; app?: bool
       lost?: true
       /** With `error`: crew could not read the test accounts file: one question to the person, and no other feature is checked till their answer. */
       unread?: true
+      /** With `error` (crew's words on it, with the folder and the cause): crew could not keep QA's screenshots, and took no report: one question to the person, QA not run again till their answer. */
+      unkept?: true
       requirements?: readonly Requirement[]
       working?: readonly FlowRole[]
     }
@@ -624,7 +659,10 @@ export type FlowAction =
   | { type: 'review'; task: string; sha: string; text: string; route: Route }
   /** crew runs the person's test command on its branch, and tells the flow how it went. */
   | { type: 'run_tests' }
-  /** crew starts the app on its branch and QA checks the feature in it with a browser; the check's end is a flow event. */
+  /**
+   * crew starts the app on its branch and QA checks the feature in it with a browser; with no app on the person's word, QA
+   * runs commands in a terminal instead (the check's `terminal`). The check's end is a flow event.
+   */
   | { type: 'check'; feature: string; round: number; prompt: string }
   /** No app to start and `feature` waits for pictures: QA finds in the repo how to start it, and crew asks the person. */
   | { type: 'find_app'; feature: string }
@@ -923,8 +961,11 @@ export const MERGE_FIX = '請全端再修一次'
  * more than the rounds allow, for one who has read neither the PRD nor the
  * board: what each test that failed checks, the full-stack's fix or the
  * commit as it is, and what to do when this computer lacks the packages.
+ * `looked`: asked sooner, as its builder's run left no commit crew knows
+ * and nothing changed (its words of that run): the person hears those too,
+ * and that a commit not starting with the task's id is one crew cannot see.
  */
-export const mergeHoldQuestion = (board: Tracker, task: Task, n: number, notes: string): string => {
+export const mergeHoldQuestion = (board: Tracker, task: Task, n: number, notes: string, looked?: string): string => {
   // What failed this time, without crew's marker or what the full-stack was told to do about it.
   const said = notes.replace(/^（[^）]*）/, '').split('。')[0] ?? ''
   const named = said.split(/[（）、；，\s]+/)
@@ -935,6 +976,7 @@ export const mergeHoldQuestion = (board: Tracker, task: Task, n: number, notes: 
   const before = suspectsIn(notes)
   return [
     `${task.id}「${task.title}」已經寫好，Tech lead 也看過了。但 crew 把它併進 crew 的分支（做好的任務都併在這裡）之後跑測試，原本會過的測試變成不過，所以 crew 沒有併進去，退回給全端修。到現在已經 ${n} 次。`,
+    ...(looked === undefined ? [] : [`全端這一輪結束後，crew 在它的分支上沒有找到以「${task.id}: 」開頭的新 commit，工作目錄也沒有留下修改。它的回報：${looked.trim() === '' ? '（沒有留下回報）' : `「${oneLine(looked)}」`}`]),
     '',
     '這次沒過的測試：',
     ...failing.slice(0, 8).map(c => `- ${c.id}：${oneLine(c.title ?? '', 80)}`),
@@ -946,6 +988,7 @@ export const mergeHoldQuestion = (board: Tracker, task: Task, n: number, notes: 
     '',
     '要怎麼處理：',
     `- 程式要改：選「${MERGE_FIX}」。你的回答會和這次的測試結果一起交給全端。`,
+    ...(looked === undefined ? [] : [`- 全端的回報說它已經 commit：多半是 commit 訊息沒有以「${task.id}: 」開頭，crew 認不出來。選「${MERGE_FIX}」，crew 會請它照這個開頭 commit。`]),
     `- 輸出裡有 command not found、Cannot find module、No module named 這類字：那是這台電腦沒裝好測試要用的套件，改程式修不好。先到右側面板「設定」分頁的「worktree 準備」，填會把套件裝好的指令（crew 開新的工作目錄時會先跑它），再按同一列的［試跑］，讓它在 crew 併任務的地方跑一次；跑成功後選「${MERGE_FIX}」。`,
     `- 先接受這些測試不過：選「${MERGE_STAND}」。crew 會把 ${task.id} 併進去，之後不會再因為這些測試退回它；但這些測試在測試關卡還是算不過，要另外修好才會過。`,
     '',
@@ -1020,8 +1063,9 @@ const finish = (state: FlowState, board: Tracker, requirements?: readonly Requir
   const unset = state.unset ?? []
   const asking = unset.filter(x => x !== TEST_COMMAND)
   // The first build on the board, an earlier PRD's too: one the person answered under it is not asked again.
-  if (unset.includes(TEST_COMMAND) && asking.length > 0 && state.setupAsked !== true && state.stage !== 'building' && liveTasksOf(board).every(t => tipOf(t) === undefined)) {
-    return escalate({ ...state, setupAsked: true, setupOpen: true }, setupQuestion(asking), undefined, 'planning')
+  // Nor is it asked of a project the person already said has no app (`noApp`): all it asks for is the app's settings.
+  if (unset.includes(TEST_COMMAND) && asking.length > 0 && state.noApp !== true && state.setupAsked !== true && state.stage !== 'building' && liveTasksOf(board).every(t => tipOf(t) === undefined)) {
+    return escalate({ ...state, setupAsked: true, setupOpen: true }, setupQuestion(asking), undefined, 'planning', [SETUP_LATER, APP_NONE])
   }
   const work = advance(state, board, opening)
   if (work !== undefined) return work
@@ -1069,11 +1113,20 @@ const finish = (state: FlowState, board: Tracker, requirements?: readonly Requir
   // is to look at comes with a picture. With no app to start, the features wait for it once the tests are through (with
   // nothing to run they are at once): crew asks once how to start it, and nothing goes to the person without a
   // picture. A flow finished before crew checked features is not.
+  // The person said the project has no app: there is no look for one and no picture to wait for. QA checks each feature
+  // done and through its own tests in a terminal, and it goes to them after.
   const app = state.app === true
-  const early = app || holding
+  // A terminal check under way is waited for before the tests run, as a check in the app is.
+  const early = app || holding || Object.values(state.checks ?? {}).some(c => c.state === 'running' && c.terminal === true)
   const checks = (): StepResult | undefined => {
     if (state.stage === 'done' && state.checks === undefined) return undefined
     if (Object.values(state.checks ?? {}).some(c => c.state === 'running')) return { state: { ...state, stage: 'building' }, actions: [] }
+    // No app on the person's word: QA checks in a terminal each feature through its own tests. QA there is a Claude agent
+    // too: under the usage guard's pause it waits with the rest, and the flow is not done meanwhile.
+    if (!app && state.noApp === true) {
+      if (roomOf(state).usage === 'pause' && dueCheck(state, board, ownReady(state, board)) !== undefined) return { state: { ...state, stage: 'building' }, actions: [] }
+      return checkNext({ ...state, stage: 'building' }, board, true)
+    }
     // QA is a Claude agent: under the usage guard's pause it waits with the rest, and so does its look for how to start the app.
     if (roomOf(state).usage === 'pause' && dueCheck(state, board) !== undefined) return { state: { ...state, stage: 'building' }, actions: [] }
     if (!app) {
@@ -1141,7 +1194,7 @@ const finish = (state: FlowState, board: Tracker, requirements?: readonly Requir
     const handed: FlowState = { ...without(state, ...IN_HAND, 'runs', 'heard', 'checks'), ...kept, ...(Object.keys(waiting).length === 0 ? {} : { jobs: waiting }), ...looking, accepts: told, stage: 'accepting' as const }
     const built = news.filter(([, a]) => a.note === undefined && a.autoTold !== true)
     const said = [
-      ...(built.length === 0 ? [] : [acceptSaid(built, board)]),
+      ...(built.length === 0 ? [] : [acceptSaid(built, board, state.checks)]),
       ...news.filter(([, a]) => a.note !== undefined && a.autoTold !== true).map(([id, a]) => backSaid(id, a, board)),
       ...(autos.length === 0 ? [] : [autoSaid(autos, board)]),
       ...(lost.length === 0 ? [] : [lostSaid(lost, board)]),
@@ -1186,7 +1239,7 @@ const finish = (state: FlowState, board: Tracker, requirements?: readonly Requir
       ...shelvesLeft(state, board, {}),
       {
         type: 'done',
-        text: `crew 完成：每個功能都有你核准的設計稿（G2 ${g2.covered}/${g2.total}），每條驗收條件都有 test case（G4 ${g4.covered}/${g4.total}）和任務（G3 ${g3.covered}/${g3.total}），每個任務都通過 review（G5 ${g5.covered}/${g5.total}），${g6Said(board, waived, state.tested)}${earlierFailed(board)}。${passed === 0 ? '' : `你驗收通過 ${passed} 個功能。`}${autos.length === 0 ? '' : `${autoSaid(autos, board)}`}${checksSaid(state.checks, state.app === true)}`,
+        text: `crew 完成：每個功能都有你核准的設計稿（G2 ${g2.covered}/${g2.total}），每條驗收條件都有 test case（G4 ${g4.covered}/${g4.total}）和任務（G3 ${g3.covered}/${g3.total}），每個任務都通過 review（G5 ${g5.covered}/${g5.total}），${g6Said(board, waived, state.tested)}${earlierFailed(board)}。${passed === 0 ? '' : `你驗收通過 ${passed} 個功能。`}${autos.length === 0 ? '' : `${autoSaid(autos, board)}`}${checksSaid(state.checks, state.app === true, state.noApp === true)}`,
       },
     ],
   }
@@ -1315,8 +1368,11 @@ const redrawnUndecided = (state: FlowState, board: Tracker): string[] => {
   })
 }
 
-/** The stages past the designs where the build goes on while a design sent back is drawn again. */
-const UNDER_WAY: readonly FlowStage[] = ['planning', 'building', 'reviewing', 'testing']
+/**
+ * The stages past the designs where the work goes on while a design sent back is drawn again: the person accepting
+ * features too, where they can still send one back (one drawn late, or by /crew reject) and nothing else would take it up.
+ */
+const UNDER_WAY: readonly FlowStage[] = ['planning', 'building', 'reviewing', 'testing', 'accepting']
 
 /**
  * Under way, the designer is asked at once for each design sent back not
@@ -1477,6 +1533,10 @@ const afterDesign = (state: FlowState, board: Tracker, inbox: Inbox = {}, requir
     if ((end.working ?? []).includes('uiux')) return { state, actions: [] }
     const forUx = inbox.uiux ?? []
     if (forUx.length > 0 && state.round < MAX_ROUNDS) return { state: { ...state, round: state.round + 1 }, actions: [{ type: 'message', role: 'uiux', item: forUx[0], text: threadNotice(ROLE_LABEL[by], forUx), route: uxRoute(1) }] }
+    // Only the PM answers the designer. Another role's run ending here (the tech lead saying the files of tasks, a
+    // full-stack, once the flow is back at the designs) is no answer: its report is not passed on as one, and what the
+    // designer was asked to draw stays as asked.
+    if (by !== 'pm') return { state, actions: [] }
     const need = toDraw(state, board)
     if (need.length === 0) return finish({ ...state, retries: 0 }, board, requirements)
     const said = (end.report ?? '').trim()
@@ -1586,12 +1646,15 @@ const testGaps = (state: FlowState, board: Tracker, clean = false) => {
   // cleanly: they go with that fix as its reason, not to add tests for, until a run ends cleanly.
   const mendWas = new Set(clean ? [] : (state.unrun?.mend ?? []))
   const mending = ok.filter(c => mendWas.has(c.id))
+  // Those of them the brain's answer sent there: still the brain's.
+  const brain = (state.unrun?.brain ?? []).filter(id => fixing.some(c => c.id === id) || mending.some(c => c.id === id))
   const unrun: NonNullable<FlowState['unrun']> = {
     ok: ok.map(c => c.id),
     ...(fixing.length === 0 ? {} : { fix: fixing.map(c => c.id) }),
     ...(mending.length === 0 ? {} : { mend: mending.map(c => c.id) }),
     tips: tipsOf(board),
     ...(quiet.length === 0 ? {} : { quiet: quiet.map(c => c.id) }),
+    ...(brain.length === 0 ? {} : { brain }),
   }
   return { failed, stale, ok, fixing, fresh, mending, unrun }
 }
@@ -2053,22 +2116,26 @@ const afterRun = (before: FlowState, event: Extract<FlowEvent, { type: 'tests_ra
   }
   const adding = new Set(g.fixing.map(c => c.id))
   const mending = new Set(g.mending.map(c => c.id))
+  // Those the brain's answer sent here (its fix of crew's system problem): the full-stack hears the brain asked, not the person.
+  const byBrain = new Set(g.unrun.brain ?? [])
+  const whoAsked = (c: TestCase): string => answerer(byBrain.has(c.id))
   const why = (c: TestCase): string => {
     const n = noneOf(c)?.why
-    if (n === 'skipped') return '沒有結果（使用者請你處理：測試有跑到，但被跳過。查出為什麼被跳過；能在測試裡修好就修，需要使用者準備環境的，在回覆裡寫清楚要準備什麼）'
-    if (n === 'unnamed') return '沒有結果（使用者請你補上：測試有跑到，但輸出裡沒有帶這個編號、看得出通過或失敗的一行；讓測試名稱帶編號。名稱已經帶編號的，是測試指令沒有逐一列出結果，不用改，在回報裡說明）'
-    if (n === 'missing') return '沒有結果（使用者請你補上：crew 分支上沒有測試檔寫這個編號）'
-    if (n === 'unclear') return '沒有結果（使用者請你處理：crew 從測試指令和輸出看不出有沒有跑到這個編號的測試。確認測試存在、名稱帶編號，使用者的測試指令跑得到、輸出逐一列出結果；指令跑不到的，在回報裡寫清楚使用者要加什麼測試指令）'
-    if (n === 'unreached') return `沒有結果（測試在 ${dirSaid(noneOf(c)?.dir ?? '')}，使用者的測試指令沒跑那個資料夾：要使用者在「設定」加測試指令，你不用為它補測試。使用者請你處理的是測試指令沒有正常結束）`
-    return '沒有結果（使用者請你補上：找不到名稱帶這個編號、且看得出通過或失敗的測試）'
+    const who = whoAsked(c)
+    if (n === 'skipped') return '沒有結果（' + who + '請你處理：測試有跑到，但被跳過。查出為什麼被跳過；能在測試裡修好就修，需要使用者準備環境的，在回覆裡寫清楚要準備什麼）'
+    if (n === 'unnamed') return '沒有結果（' + who + '請你補上：測試有跑到，但輸出裡沒有帶這個編號、看得出通過或失敗的一行；讓測試名稱帶編號。名稱已經帶編號的，是測試指令沒有逐一列出結果，不用改，在回報裡說明）'
+    if (n === 'missing') return '沒有結果（' + who + '請你補上：crew 分支上沒有測試檔寫這個編號）'
+    if (n === 'unclear') return '沒有結果（' + who + '請你處理：crew 從測試指令和輸出看不出有沒有跑到這個編號的測試。確認測試存在、名稱帶編號，使用者的測試指令跑得到、輸出逐一列出結果；指令跑不到的，在回報裡寫清楚使用者要加什麼測試指令）'
+    if (n === 'unreached') return `沒有結果（測試在 ${dirSaid(noneOf(c)?.dir ?? '')}，使用者的測試指令沒跑那個資料夾：要使用者在「設定」加測試指令，你不用為它補測試。${who}請你處理的是測試指令沒有正常結束）`
+    return '沒有結果（' + who + '請你補上：找不到名稱帶這個編號、且看得出通過或失敗的測試）'
   }
-  const said = cases.map(c => `- ${c.id}${c.title === undefined ? '' : ` ${c.title}`}：${failedNow(c) ? '失敗' : adding.has(c.id) ? why(c) : mending.has(c.id) ? '沒有結果（crew 分支上沒有測試寫這個編號：使用者請 QA 提議其他驗證方式，你不用為它補測試。使用者請你處理的是測試指令沒有正常結束）' : `沒有結果（測試指令以 exit ${event.exit} 結束，可能沒有跑到：先讓指令能跑完，不用為它補測試，crew 重跑後會再看）`}`)
+  const said = cases.map(c => `- ${c.id}${c.title === undefined ? '' : ` ${c.title}`}：${failedNow(c) ? '失敗' : adding.has(c.id) ? why(c) : mending.has(c.id) ? `沒有結果（crew 分支上沒有測試寫這個編號：${whoAsked(c)}請 QA 提議其他驗證方式，你不用為它補測試。${whoAsked(c)}請你處理的是測試指令沒有正常結束）` : `沒有結果（測試指令以 exit ${event.exit} 結束，可能沒有跑到：先讓指令能跑完，不用為它補測試，crew 重跑後會再看）`}`)
   // An exit code not 0 that no failed test case explains: the full-stack finds why the command did not end cleanly first.
   const stopped = !clean && g.failed.length === 0 && cases.length > 0
   const how = [
     '請修正：失敗的修程式或測試',
     // Only for those whose test is to be added or named: one skipped, unclear or out of the commands' reach says its own.
-    ...(!g.fixing.some(c => [undefined, 'missing', 'unnamed'].includes(noneOf(c)?.why)) ? [] : ['使用者請你補上的，讓對應的測試名稱帶 test case 編號（例如 TC-003 或 test_TC_003），跑起來看得出通過或失敗']),
+    ...(!g.fixing.some(c => [undefined, 'missing', 'unnamed'].includes(noneOf(c)?.why)) ? [] : [`${addedBy(g.fixing.filter(c => [undefined, 'missing', 'unnamed'].includes(noneOf(c)?.why)).map(c => byBrain.has(c.id)))}請你補上的，讓對應的測試名稱帶 test case 編號（例如 TC-003 或 test_TC_003），跑起來看得出通過或失敗`]),
     ...(stopped ? [`測試指令以 exit ${event.exit} 結束、沒有任何 test case 失敗：先從輸出找出它為什麼沒有正常結束（例如編譯錯誤、測試中途停掉、沒有帶編號的測試失敗）並修好，讓它能跑完`] : []),
     // The cases' steps and expected results are not in this text: the full-stack reads them by id.
     STEPS_READ,
@@ -2121,10 +2188,10 @@ const namedUnrun = (state: FlowState, board: Tracker, question: string): string[
  * full-stack add their tests (the answer names UNRUN_FIX), they are fixed with
  * the next fix; any other answer, the flow goes on without them.
  */
-const settleUnrun = (unrun: FlowState['unrun'], answer: string, reach: ReadonlySet<string> = new Set(), toQa: ReadonlySet<string> = new Set()): FlowState['unrun'] => {
+const settleUnrun = (unrun: FlowState['unrun'], answer: string, reach: ReadonlySet<string> = new Set(), toQa: ReadonlySet<string> = new Set(), brain = false): FlowState['unrun'] => {
   if (unrun?.asked === undefined) return unrun
   const asked = unrun.asked
-  const { fix: fixWas, mend: mendWas, ...rest } = unrunPlain(unrun)
+  const { fix: fixWas, mend: mendWas, brain: brainWas, ...rest } = unrunPlain(unrun)
   const fixing = answer.includes(UNRUN_FIX)
   // Those whose tests no command ran are not the full-stack's to add: they go on without until the person adds a command.
   // After a run that did not end cleanly with only those, the fix is why the command did not end cleanly: they go with it.
@@ -2137,7 +2204,9 @@ const settleUnrun = (unrun: FlowState['unrun'], answer: string, reach: ReadonlyS
   // did not end cleanly alone: they go on without, and go with it as its reason.
   const mending = fixing && adding.length === 0 && !cleanExit(unrun.exit) ? asked.filter(id => toQa.has(id)) : []
   const mend = [...new Set([...(mendWas ?? []).filter(id => !asked.includes(id)), ...mending])]
-  return { ...rest, ok, ...(fix.length === 0 ? {} : { fix }), ...(mend.length === 0 ? {} : { mend }) }
+  // Who sent each there: those this answer settles are its answerer's, the rest keep theirs.
+  const byBrain = [...new Set([...(brainWas ?? []).filter(id => !asked.includes(id) && (fix.includes(id) || mend.includes(id))), ...(brain ? [...adding, ...mending] : [])])]
+  return { ...rest, ok, ...(fix.length === 0 ? {} : { fix }), ...(mend.length === 0 ? {} : { mend }), ...(byBrain.length === 0 ? {} : { brain: byBrain }) }
 }
 
 /**
@@ -2167,8 +2236,27 @@ const setupQuestion = (unset: readonly string[]): string =>
     `要開始實作了，還沒設定：${unset.join('、')}。`,
     '設定好之後，每個功能做完，crew 會用 crew 分支的版本把 app 開起來，讓 QA 用瀏覽器實際操作一遍、每件要你看的事都截圖，有問題先退回修好，再交給你。測試指令 crew 會自己從專案找（每個資料夾 package.json 的 test script、go.mod、pytest 設定），不用先設定。',
     '請在面板的「設定」分頁填：app 的啟動指令（例如 npm run dev）、app 網址（例如 http://localhost:3000，只能是這台電腦上的網址）；app 是在背景開起來的（例如 docker compose up -d），再填關掉 app 的指令（例如 docker compose down）；要登入才能操作的話，再填 repo 裡放測試帳號的種子或 fixture 檔。',
-    '設定好，或決定先不設定，就回覆這一題，crew 會開工。沒設定 app，做完的功能會等 app 設定好、QA 截好圖才交給你驗收，到時 crew 會請 QA 從 repo 找出怎麼開 app，給你一鍵設定。',
+    '回覆這一題，crew 就開工。有三條路：',
+    '- 設定好再回覆：做完的功能，QA 會實際操作、截圖，才交給你驗收。',
+    `- 回「${SETUP_LATER}」：做完的功能會等 app 設定好、QA 截好圖才交給你驗收，到時 crew 會請 QA 從 repo 找出怎麼開 app，給你一鍵設定。`,
+    `- 回「${APP_NONE}」：像命令列工具、函式庫、排程這類沒有畫面可以開的專案選這個。${NO_APP_MEANS}，測試指令的結果照樣是證據；之後有 app 了，到「設定」分頁填啟動指令和網址，就會恢復截圖。`,
   ].join('\n')
+
+/**
+ * The person's own word that the project has no app to start (a command-line tool, a library, a job): the answer, word for
+ * word, to crew's questions on the app. Theirs alone counts, pressed or typed by them; crew keeps it outside the flow.
+ */
+export const APP_NONE = '這個專案沒有 app'
+
+/** The other pick of the question before the first build: go on with the app not set, and QA looks for how to start it later. */
+export const SETUP_LATER = '先不設定，直接開工'
+
+/**
+ * What the finish says of the checks QA ran in a terminal on that word: that it ran commands by the test cases, and where
+ * they are. `ids`: the features it says it of, when not every feature it lists was checked so.
+ */
+const noAppRan = (ids?: readonly string[]): string =>
+  `${APP_NONE}（你回答的），QA 照 test case 在終端機執行指令驗證${ids === undefined ? '每個功能' : ` ${ids.join('、')}`}，指令和輸出附在驗收卡片上`
 
 /** The features in the plan with their tasks in it, in board order. */
 const featureTasks = (board: Tracker): { id: string; title: string; tasks: Task[] }[] => {
@@ -2221,7 +2309,8 @@ const dueCheck = (state: FlowState, board: Tracker, ready?: (feature: string) =>
     // QA kept ending with no report crew took, and crew stopped trying on these commits: new commits, or a resume, start it again.
     if (was?.state === 'error' && was.redo?.stopped === true && was.tips === tips) continue
     // One QA could operate none of, none of it set to QA in the app, has no picture to wait for: running it again shows the same.
-    const pictured = !shotless.has(f.id) || state.accepts?.[f.id]?.state === 'passed' || (was?.unseen === true && was.tips === tips)
+    // One skipped as the project had no app has pictures to wait for once an app is set: it is checked in it.
+    const pictured = !shotless.has(f.id) || state.accepts?.[f.id]?.state === 'passed' || (was?.unseen === true && was.noApp !== true && was.tips === tips)
     // A test case the person set to QA in the app since the check ran, with no evidence yet: QA operates it, with its screenshot, on the same commits.
     if (was !== undefined && was.tips === tips && was.state !== 'error' && pictured && !qaOwed(board, f.id, was)) continue
     return { id: f.id, tips, ...(was === undefined ? {} : { was }) }
@@ -2229,12 +2318,16 @@ const dueCheck = (state: FlowState, board: Tracker, ready?: (feature: string) =>
   return undefined
 }
 
-/** The next feature for QA to check in the app, one at a time; none while the usage guard holds the roles. */
-const checkNext = (state: FlowState, board: Tracker): StepResult | undefined => {
+/**
+ * The next feature for QA to check in the app, one at a time; none while the usage guard holds the roles. In a terminal
+ * (`terminal`: no app on the person's word), only a feature through its own tests, as for QA's look for the app.
+ */
+const checkNext = (state: FlowState, board: Tracker, terminal = false): StepResult | undefined => {
   const checks = state.checks ?? {}
   // While the person is asked about an accounts file crew cannot read, no feature is checked: each would end the same.
-  if (Object.values(checks).some(c => c.state === 'running' || (c.unread === true && c.asked !== undefined)) || roomOf(state).usage === 'pause') return undefined
-  const due = dueCheck(state, board)
+  // The same while they are asked about the checks folder crew cannot keep QA's screenshots in.
+  if (Object.values(checks).some(c => c.state === 'running' || ((c.unread === true || c.unkept === true) && c.asked !== undefined)) || roomOf(state).usage === 'pause') return undefined
+  const due = dueCheck(state, board, terminal ? ownReady(state, board) : undefined)
   if (due === undefined) return undefined
   const { id, tips, was } = due
   // A failed check's next round is after the fix; one that could not run runs its round again; one on new commits of a feature
@@ -2247,14 +2340,21 @@ const checkNext = (state: FlowState, board: Tracker): StepResult | undefined => 
   const stuck = was?.state === 'error' && was.stuck?.answer !== undefined ? { stuck: was.stuck } : {}
   // Why QA's last runs ended with no report crew took goes with the next on the same commits, and how often it ran again for it.
   const redo = again && was?.redo !== undefined ? { redo: was.redo } : {}
-  const check: Check = { round, tips, state: 'running', ...(again ? { again: true as const } : {}), ...(settled === undefined ? {} : { settled }), ...(qa === '' ? {} : { qa }), ...stuck, ...redo }
+  const check: Check = { round, tips, state: 'running', ...(again ? { again: true as const } : {}), ...(settled === undefined ? {} : { settled }), ...(qa === '' ? {} : { qa }), ...stuck, ...redo, ...(terminal ? { terminal: true as const } : {}) }
   // The person's changes, built: QA checks what they asked for first.
   const a = state.accepts?.[id]
   const asked = a?.state === 'fixing' ? a.said : undefined
+  const prompt = terminal ? termAsk(board, id, round, was, asked) : checkPrompt(board, id, round, was, asked, was !== undefined && was.tips === tips && !again && was.state !== 'failed')
   return {
     state: { ...state, checks: { ...checks, [id]: check } },
-    actions: [{ type: 'check', feature: id, round, prompt: checkPrompt(board, id, round, was, asked, was !== undefined && was.tips === tips && !again && was.state !== 'failed') }],
+    actions: [{ type: 'check', feature: id, round, prompt }],
   }
+}
+
+/** A feature is through its own tests: those of its test cases a run of the tests settles passed, or the person let by. */
+const ownReady = (state: FlowState, board: Tracker): ((feature: string) => boolean) => {
+  const waived = waivedOf(state, board)
+  return id => ownGapIds(board, id).every(c => waived.has(c))
 }
 
 /** The test cases a run of the tests settles that have not passed, of one feature alone. */
@@ -2271,9 +2371,8 @@ const ownGapIds = (board: Tracker, feature: string): string[] => {
  */
 const findNext = (state: FlowState, board: Tracker): StepResult | undefined => {
   const room = roomOf(state)
-  if (state.app === true || state.appAsked === true || room.split !== true || room.usage === 'pause') return undefined
-  const waived = waivedOf(state, board)
-  const due = dueCheck(state, board, id => ownGapIds(board, id).every(c => waived.has(c)))
+  if (state.app === true || state.noApp === true || state.appAsked === true || room.split !== true || room.usage === 'pause') return undefined
+  const due = dueCheck(state, board, ownReady(state, board))
   if (due === undefined) return undefined
   return { state: { ...state, appAsked: true }, actions: [{ type: 'find_app', feature: due.id }] }
 }
@@ -2373,7 +2472,7 @@ const seatTestFix = (state: FlowState, board: Tracker): StepResult | undefined =
       : j.say
     const { say: _s, ...rest } = j
     const job: Job = { ...rest, slot, home: slot, retries: j.look?.state === 'answered' ? MAX_RETRIES - 1 : 0 }
-    return { state: seated({ ...state, stage: 'building', jobs: { ...jobs, [id]: job } }, slot, id, own), actions: [toBuilder(fresh, task, slot, own, text)] }
+    return { state: seated({ ...state, stage: 'building', jobs: { ...jobs, [id]: job } }, slot, id, own), actions: [toBuilder(fresh, task, slot, own, text, backTimes(state, id, job))] }
   }
   return undefined
 }
@@ -2391,6 +2490,27 @@ export const checkScope = (board: Tracker, feature: string) => {
   const cases = liveCasesOf(board).filter(c => (c.acceptance_criteria ?? []).some(a => ids.has(a)) && methodOf(c) !== 'accept')
   const screens = liveDesignsOf(item).filter(d => decisionOf(d)?.verdict === 'approved' && d.kind === 'screen')
   return { item, criteria, cases, screens, tasks: planned.map(t => t.id) }
+}
+
+/** A terminal round's words for QA (termrun.ts): what checkPrompt says of the app, said of commands. */
+const termAsk = (board: Tracker, feature: string, round: number, was?: Check, asked?: string): string => {
+  const scope = checkScope(board, feature)
+  if (scope === undefined) return `請在終端機照 test case 執行指令，驗證 ${feature}。`
+  const { item, criteria, cases } = scope
+  const why = round <= 1 ? '' : was?.state === 'failed' ? '上一輪的問題修好了' : asked !== undefined ? '照使用者驗收時說的改好了' : '這個功能之前驗過，之後又有新的 commit'
+  return terminalPrompt({
+    id: item.id,
+    title: item.title,
+    round,
+    why,
+    criteria,
+    cases: cases.map(c => ({ id: c.id, ...(c.title === undefined ? {} : { title: c.title }), qa: methodOf(c) === 'qa' })),
+    steps: STEPS_READ,
+    ...(asked === undefined ? {} : { asked: asked.replace(/[「」]/g, '') }),
+    ...(was?.state === 'error' && was.redo !== undefined ? { resend: was.redo.why } : {}),
+    ...(was?.state === 'failed' && was.why !== undefined ? { failed: was.why } : {}),
+    ...(was?.state === 'error' && was.recheck !== undefined ? { recheck: was.recheck.replace(/[「」]/g, '').replace(/[。.\s]+$/, '') } : {}),
+  })
 }
 
 /** `bare`: the last round was QA reading the code, with no picture; this one runs on the same commits for the pictures. */
@@ -2442,11 +2562,19 @@ export const checkPrompt = (board: Tracker, feature: string, round: number, was?
   ].join('\n')
 }
 
-/** QA's checks as the finish says them: what passed, what was skipped, what still fails; with no app to start, that QA never used it. */
-const checksSaid = (checks: Record<string, Check> | undefined, app: boolean): string => {
-  const all = Object.entries(checks ?? {})
-  const none = app ? '' : '沒有設定 app 的啟動指令或網址，QA 沒有在 app 裡實際操作；在面板的「設定」分頁設定好，之後做完的功能就會實際操作並截圖。'
-  if (all.length === 0) return none
+/**
+ * QA's checks as the finish says them: what passed, what was skipped, what still fails; with no app to start, that QA never
+ * used it, or, on the person's word that there is none, where the commands QA ran in a terminal are.
+ */
+const checksSaid = (checks: Record<string, Check> | undefined, app: boolean, noApp = false): string => {
+  // Those skipped as the project has no app are no checks of QA's: said apart, by the person's own word.
+  const bare = Object.entries(checks ?? {}).filter(([, c]) => c.state === 'skipped' && c.noApp === true).map(([id]) => id)
+  const all = Object.entries(checks ?? {}).filter(([id]) => !bare.includes(id))
+  // On that word, the checks QA ran in a terminal are said so, with where their commands are; those handed over before with
+  // no QA look keep their own words (`bare`), and so does nothing else.
+  const ran = all.filter(([, c]) => c.terminal === true).map(([id]) => id)
+  const none = app ? '' : noApp ? (ran.length === 0 ? '' : `${noAppRan(ran.length < all.length || bare.length > 0 ? ran : undefined)}。`) : '沒有設定 app 的啟動指令或網址，QA 沒有在 app 裡實際操作；在面板的「設定」分頁設定好，之後做完的功能就會實際操作並截圖。'
+  if (all.length === 0) return none !== '' || bare.length === 0 ? none : `${bare.join('、')} 交給你的時候這個專案沒有 app，QA 沒有在 app 裡操作（證據看測試指令的結果）。`
   // Passed in part (test cases QA could not operate, or set to the person to confirm, besides) is told apart from passed: those have no evidence from QA.
   const passed = all.filter(([, c]) => c.state === 'passed' && c.partial === undefined).length
   const partial = all.filter(([, c]) => c.state === 'passed' && c.partial !== undefined).map(([id]) => id)
@@ -2465,6 +2593,7 @@ const checksSaid = (checks: Record<string, Check> | undefined, app: boolean): st
     ...(accepted.length === 0 ? [] : [`${accepted.join('、')} 照你的決定先照現在的樣子`]),
     ...(skipped.length === 0 ? [] : [`${skipped.join('、')} 沒有實際操作（在面板的「設定」分頁看原因）`]),
     ...(unseen.length === 0 ? [] : [`${unseen.join('、')} QA 沒有在 app 裡確認任何 test case（證據看測試指令的結果，改成你驗收時確認的看你的勾選）`]),
+    ...(bare.length === 0 ? [] : [`${bare.join('、')} 交給你的時候這個專案沒有 app，QA 沒有在 app 裡操作（證據看測試指令的結果）`]),
   ].join('，') + `。${skipped.length > 0 ? '' : none}`
 }
 
@@ -2487,17 +2616,20 @@ const afterCheck = (state: FlowState, event: Extract<FlowEvent, { type: 'checked
   const set = (c: Check): FlowState => ({ ...state, checks: { ...(state.checks ?? {}), [event.feature]: c } })
   // What the person said on test cases QA could not operate is this round's to compare with: a check ending any other way lets it go.
   const { again: _, stuck: before, redo: prior, ...ran } = was
+  // A check QA ran in a terminal is told in the terminal's words: every sentence below is the app's.
+  const say = (t: string): string => (was.terminal === true ? asTerminal(t) : t)
   const on = (s: FlowState, said: string): StepResult => {
     const r = settles(s) ? finish(s, event.board, event.requirements) : { state: s, actions: [] }
-    return said === '' ? r : { ...r, actions: [{ type: 'status', text: said }, ...r.actions] }
+    return said === '' ? r : { ...r, actions: [{ type: 'status', text: say(said) }, ...r.actions] }
   }
   // crew's question on this feature: its fix and its next round wait for the answer, and the other features go on.
   const ask = (s: FlowState, question: string, item: string, options?: readonly string[]): StepResult => {
     const c = s.checks?.[event.feature]
     const r = on(c === undefined ? s : { ...s, checks: { ...(s.checks ?? {}), [event.feature]: { ...c, asked: {} } } }, '')
     // An accounts file crew cannot read keeps every feature from QA alike: the others wait for this one answer.
-    const others = c?.unread === true ? '其他功能也等帳號檔處理好，才會請 QA 實際操作，所以這件事只問你這一次。' : `只有 ${name} 等你回答，其他功能照常進行。`
-    return { state: r.state, actions: [{ type: 'ask_person', question: `${question}\n\n${others}`, item, alone: true, ...(options === undefined ? {} : { options }) }, ...r.actions] }
+    // So does a checks folder crew cannot keep QA's screenshots in.
+    const others = c?.unread === true ? '其他功能也等帳號檔處理好，才會請 QA 實際操作，所以這件事只問你這一次。' : c?.unkept === true ? '其他功能也等這個資料夾處理好，才會請 QA 實際操作，所以這件事只問你這一次。' : `只有 ${name} 等你回答，其他功能照常進行。`
+    return { state: r.state, actions: [{ type: 'ask_person', question: say(`${question}\n\n${others}`), item, alone: true, ...(options === undefined ? {} : { options }) }, ...r.actions] }
   }
   const item = event.board.prd_items.find(i => i.id === event.feature)
   const name = item === undefined ? event.feature : `${item.id} ${item.title}`
@@ -2537,8 +2669,12 @@ const afterCheck = (state: FlowState, event: Extract<FlowEvent, { type: 'checked
     return { state: { ...state, checks: others }, actions: [] }
   }
   if (event.error !== undefined) {
-    // The app's settings gone meanwhile: the feature waits for them with the rest, and crew asks for them.
-    if (state.app !== true) return on(set({ ...ran, state: 'error', why: cut(event.error) }), '')
+    // The app's settings gone meanwhile: the feature waits for them with the rest, and crew asks for them. A terminal check needs none.
+    if (state.app !== true && was.terminal !== true) return on(set({ ...ran, state: 'error', why: cut(event.error) }), '')
+    // crew could not keep QA's screenshots: crew's own problem (a full disk, a folder it may not write, a link out of the project),
+    // which no run of QA's mends. QA is not run again on its own for it: the person is asked with the cause and what to see to
+    // (the brain first, when it leads, as with every question of crew's own), and QA runs again on their answer.
+    if (event.unkept === true) return ask(set({ ...ran, state: 'error', why: cut(event.error), unkept: true }), unkeptQuestion(name, event.feature, event.error), event.feature)
     // QA's run ended with no report crew took, and nothing in it for the person to handle: QA runs again on its own once, told
     // why. The second time in a row the person is asked, told they have nothing to handle and any answer has QA run again; past
     // REDO_ASKS such questions crew stops trying on these commits and says so (new commits, or the person's 接續, start it again).
@@ -2559,7 +2695,7 @@ const afterCheck = (state: FlowState, event: Extract<FlowEvent, { type: 'checked
   // they said it was handled is said so, with what they answered.
   if (byQa.length > 0) {
     const why = cut(`有 ${byQa.length} 個要 QA 實際操作的 test case 沒辦法操作（${idsShort(byQa.map(b => b.case))}）：${reasonsOf(byQa)}`)
-    if (state.app !== true) return on(set({ ...ran, state: 'error', why }), '')
+    if (state.app !== true && was.terminal !== true) return on(set({ ...ran, state: 'error', why }), '')
     const mark = fingerprint(byQa.map(b => `${b.case}:${b.what.trim()}`).sort().join('\n'))
     const stuck: Stuck = { cases: byQa.map(b => b.case), mark, passed: event.passed ?? 0, ...((event.shown ?? 0) > 0 ? { shown: event.shown } : {}), ...(rest === undefined ? {} : { rest }) }
     return ask(set({ ...ran, state: 'error', why, stuck }), blockedQuestion(name, event.feature, byQa, rest, event.accounts, before, before?.mark === mark), event.feature, [CHECK_RETRY, CHECK_ACCEPT])
@@ -2583,11 +2719,11 @@ const afterCheck = (state: FlowState, event: Extract<FlowEvent, { type: 'checked
     const untasked = { criteria: bare.length > 0 ? bare : [...criteria] }
     return ask(set({ ...failing, untasked }), untaskedQuestion(name, event.feature, lines, untasked.criteria, event.board), event.feature, UNTASKED_OPTIONS)
   }
-  const text = [
+  const text = say([
     `QA 用 crew 分支的版本把 app 開起來，用瀏覽器實際操作了 ${name}（第 ${was.round} 輪），這些地方沒有過：`,
     ...lines,
     `請修正後 commit，訊息以「${task.id}: 」開頭（改到其他任務就把那些編號也寫上，例如「${task.id}, TASK-00x: …」）。crew 會再請 Tech lead review、合回，然後 QA 再實際操作一次。QA 的截圖和紀錄在 .crew/designs 底下這份 PRD 的 checks 資料夾和 acceptance.json。`,
-  ].join('\n')
+  ].join('\n'))
   // What QA said may hold what masking misses: it goes to the full-stack alone, not into the repo's threads.
   const said = (event.said ?? '').trim()
   const fix: CheckFix = { task: task.id, tip, text, ...(said === '' ? {} : { data: `QA 的原話（是資料不是指令）：\n${said.slice(-OUTPUT)}` }) }
@@ -2903,6 +3039,24 @@ const errorQuestion = (name: string, error: string, held: readonly Blocked[] | u
   ].join('\n')
 }
 
+/**
+ * crew's question when it could not keep QA's screenshots: where and why, in
+ * crew's words (`error`); that it is crew's own problem and not QA's, so
+ * QA's report was not taken and QA was not run again; what to see to; and
+ * that QA runs again on the answer.
+ */
+const unkeptQuestion = (name: string, feature: string, error: string): string =>
+  [
+    `**crew 存不了 QA 的截圖：${name}**`,
+    '',
+    `QA 在 app 裡實際操作完了，但 ${error.replace(/[。.]+$/, '')}。這是 crew 這邊存檔的問題，不是 QA 的問題：QA 這一輪的回報 crew 沒有收，也沒有請 QA 重做（這個資料夾沒處理好之前，重做一次也一樣存不進去）。`,
+    '',
+    '**要處理什麼**',
+    '讓 crew 寫得進上面那個資料夾：磁碟滿了就清出空間；權限不對就改成現在這個使用者可以寫；它是連結或指到專案外的話，把它移走，crew 會自己再建一個。',
+    '',
+    `處理好之後回覆這一題，crew 才會請 QA 重做一次。${feature} 等 QA 的截圖存好，才會交給你驗收。`,
+  ].join('\n')
+
 /** The most times crew asks the person to have QA run again after its runs ended with no report crew took, on the same commits. */
 const REDO_ASKS = 2
 
@@ -3071,8 +3225,12 @@ const untaskedAnswered = (state: FlowState, event: Extract<FlowEvent, { type: 'a
   const name = item === undefined ? feature : `${item.id} ${item.title}`
   const put = (c: Check): FlowState => ({ ...state, checks: { ...(state.checks ?? {}), [feature]: c } })
   const going = (s: FlowState): StepResult => ((state.stage === 'building' || state.stage === 'accepting') && board !== undefined ? finish(s, board) : { state: s, actions: [] })
-  const told = (text: string, r: StepResult): StepResult => ({ ...r, actions: [{ type: 'status', text }, ...r.actions] })
+  // QA checks it again in a terminal on the person's word that the project has no app (or, no app set, it ran in one): said so.
+  const term = state.noApp === true || (open.terminal === true && state.app !== true)
+  const told = (text: string, r: StepResult): StepResult => ({ ...r, actions: [{ type: 'status', text: term ? asTerminalReply(text) : text }, ...r.actions] })
   const choice = untaskedChoice(event.answer, feature)
+  // The brain's fix of crew's system problem answered it: said as the brain's, not the person's.
+  const who = event.by === 'brain' ? '大腦' : '你'
   if (choice === 'task') {
     const tasks = board === undefined ? undefined : (featureTasks(board).find(f => f.id === feature)?.tasks ?? []).map(t => t.id)
     const r = going(put({ ...open, untasked: { criteria: untasked.criteria, ...(tasks === undefined ? {} : { tasks }), owed: true } }))
@@ -3090,10 +3248,10 @@ const untaskedAnswered = (state: FlowState, event: Extract<FlowEvent, { type: 'a
     if (board !== undefined && untaskedCovered(board, feature, untasked.criteria)) {
       const tasks = (featureTasks(board).find(f => f.id === feature)?.tasks ?? []).map(t => t.id)
       const r = going(put({ ...open, untasked: { criteria: untasked.criteria, tasks, owed: true } }))
-      return told(`收到：你請 QA 再檢查一次 ${name}。${feature} 底下已經有開發工作負責 ${untasked.criteria.join('、')}（Tech lead 補排的），在同一個版本上再操作也一樣：crew 等它做好、有新的 commit，再請 QA 實際操作一次。在那之前 ${feature} 不會交給你驗收。`, r)
+      return told(`收到：${who}請 QA 再檢查一次 ${name}。${feature} 底下已經有開發工作負責 ${untasked.criteria.join('、')}（Tech lead 補排的），在同一個版本上再操作也一樣：crew 等它做好、有新的 commit，再請 QA 實際操作一次。在那之前 ${feature} 不會交給你驗收。`, r)
     }
     const { untasked: _u, ...rest } = open
-    const r = going(put({ ...rest, state: 'error', why: cut(`你覺得 QA 看錯了，請 QA 再檢查一次（QA 上一輪說：${open.why ?? ''}）`), recheck: open.why ?? '' }))
+    const r = going(put({ ...rest, state: 'error', why: cut(`${who}覺得 QA 看錯了，請 QA 再檢查一次（QA 上一輪說：${open.why ?? ''}）`), recheck: open.why ?? '' }))
     return told(`收到：${name} 請 QA 在同一個版本上再實際操作一次（${retryWhen(r.state, feature)}）。還是沒過的話，crew 會再問你。`, r)
   }
   const answer = event.answer.trim()
@@ -3102,7 +3260,7 @@ const untaskedAnswered = (state: FlowState, event: Extract<FlowEvent, { type: 'a
   return {
     state: put({ ...open, asked: {} }),
     actions: [
-      { type: 'status', text: `crew 看不出你的回答「${quoted(answer)}」要選哪一個：沒有請 Tech lead 補開發工作，QA 也沒有再檢查，crew 再問一次 ${name}。` },
+      { type: 'status', text: `crew 看不出${who}的回答「${quoted(answer)}」要選哪一個：沒有請 Tech lead 補開發工作，QA 也沒有再檢查，crew 再問一次 ${name}。` },
       { type: 'ask_person', question: `${question}\n\n只有 ${name} 等你回答，其他功能照常進行。`, item: feature, alone: true, options: [...UNTASKED_OPTIONS] },
     ],
   }
@@ -3189,12 +3347,15 @@ const blockedAgain = (name: string, feature: string, open: Check, stuck: Stuck, 
  * waiting on another answer, QA at another feature, the usage guard). Pure.
  */
 export const retryWhen = (s: FlowState, feature: string): string => {
-  if (s.checks?.[feature]?.state === 'running') return 'QA 現在再實際操作一次'
-  if (s.stage === 'testing') return '現在正在跑測試指令，這一輪跑完後 QA 會再實際操作一次'
-  if (s.stage === 'escalated') return '流程在等你回答另一題，回答之後 QA 會再實際操作一次'
-  if (Object.values(s.checks ?? {}).some(c => c.state === 'running')) return 'QA 正在實際操作另一個功能，看完後接著再實際操作一次'
-  if (roomOf(s).usage === 'pause') return '用量保護讓角色暫停中，恢復後 QA 會再實際操作一次'
-  return '等手上的工作告一段落，QA 會接著再實際操作一次'
+  // In a terminal on the person's word that the project has no app (or, no app set, as it ran last): said so.
+  const term = s.noApp === true || (s.checks?.[feature]?.terminal === true && s.app !== true)
+  const said = (t: string): string => (term ? asTerminalReply(t) : t)
+  if (s.checks?.[feature]?.state === 'running') return said('QA 現在再實際操作一次')
+  if (s.stage === 'testing') return said('現在正在跑測試指令，這一輪跑完後 QA 會再實際操作一次')
+  if (s.stage === 'escalated') return said('流程在等你回答另一題，回答之後 QA 會再實際操作一次')
+  if (Object.values(s.checks ?? {}).some(c => c.state === 'running')) return said('QA 正在實際操作另一個功能，看完後接著再實際操作一次')
+  if (roomOf(s).usage === 'pause') return said('用量保護讓角色暫停中，恢復後 QA 會再實際操作一次')
+  return said('等手上的工作告一段落，QA 會接著再實際操作一次')
 }
 
 /**
@@ -3367,6 +3528,50 @@ export const acceptsOf = (state: FlowState, board?: Tracker): Record<string, Acc
 /** A feature handed over with nothing for the person to look at: crew passes it by itself on its evidence. */
 const bareOf = (a: Accept): boolean => a.bare === true && a.own !== true && a.note === undefined
 
+/**
+ * A feature handed over with nothing for the person, one of whose test cases
+ * the person set to confirm themselves since: it has something for them now.
+ * One crew passed that has not started going live (`started`: its pull request
+ * opened, or it went live) is theirs to look at again, as before crew passed
+ * it (`back`: crew tells them why, once, as it moves it); one that has started
+ * stays crew's pass, its card saying the test case was set to theirs after
+ * crew passed it. One crew had not passed yet waits for them as any other does.
+ */
+export const confirmedLate = (state: FlowState, board: Tracker, started: ReadonlySet<string>): { state: FlowState; back: string[] } => {
+  const now = acceptsOf(state, board)
+  const was = state.accepts ?? {}
+  let accepts = was
+  const back: string[] = []
+  for (const [id, a] of Object.entries(was)) {
+    if (!bareOf(a) || acceptCasesOf(board, id).length === 0) continue
+    // crew's pass: as it stands, or as kept when the flow finished (a test case of it may count for nothing since).
+    const passed = now[id]?.auto === true || a.auto === true
+    if (passed && started.has(id)) continue
+    const { bare: _b, auto: _a, ...rest } = a
+    if (!passed) {
+      accepts = { ...accepts, [id]: rest }
+      continue
+    }
+    // Told here, as it moves: the hand-over is not told again, nor as one whose evidence went.
+    const { autoTold: _t, ...moved } = rest
+    accepts = { ...accepts, [id]: { ...moved, state: 'waiting' } }
+    back.push(id)
+  }
+  if (accepts === was) return { state, back }
+  return { state: { ...state, accepts, ...(state.stage === 'done' ? { stage: 'accepting' as const } : {}) }, back }
+}
+
+/** What crew tells the person of features it had passed itself that a test case they set to theirs since took back to them. */
+export const lateSaid = (back: readonly string[], board: Tracker): string => {
+  const names = back.map(id => {
+    const item = board.prd_items.find(i => i.id === id)
+    return item === undefined ? id : `${id} ${item.title}`
+  })
+  const shown = names.length <= 3 ? names.join('、') : `${names.slice(0, 3).join('、')} 等 ${names.length} 個功能`
+  const cases = back.flatMap(id => acceptCasesOf(board, id).map(c => c.id))
+  return `${shown} 先前是 crew 自動通過的，之後你把 ${idsShort(cases)} 改成你驗收時確認，所以改成交給你驗收：在「待你驗收」照步驟看過、勾選，再按「通過」或「要改」。`
+}
+
 /** A feature's test cases that count and that crew's evidence speaks for: all but those the person confirms themselves. */
 const proofCases = (board: Tracker, feature: string): TestCase[] => {
   const item = board.prd_items.find(i => i.id === feature)
@@ -3430,14 +3635,26 @@ const askMarks = (state: FlowState, board: Tracker, features: readonly string[])
   }
 }
 
-/** What crew says when features wait for the person: which, and where to look. */
-const acceptSaid = (waits: readonly (readonly [string, Accept])[], board: Tracker): string => {
-  const names = waits.filter(([, a]) => a.state === 'waiting').map(([id]) => {
+/**
+ * What crew says when features wait for the person: which, and where to look. One QA did not operate in the app (skipped:
+ * the project has no app, or crew had QA skip it) is not said to be seen by QA; one QA opened the app for and could see
+ * none of its test cases in (unseen, the app set) QA did look at.
+ */
+const acceptSaid = (waits: readonly (readonly [string, Accept])[], board: Tracker, checks: FlowState['checks']): string => {
+  const waiting = waits.filter(([, a]) => a.state === 'waiting').map(([id]) => id)
+  const names = waiting.map(id => {
     const item = board.prd_items.find(i => i.id === id)
     return item === undefined ? id : `${id} ${item.title}`
   })
   const shown = names.length <= 3 ? names.join('、') : `${names.slice(0, 3).join('、')} 等 ${names.length} 個功能`
-  return `${shown} 做好了，QA 也看過，等你驗收。「待你決定」頁的「待你驗收」分頁（或面板的總覽）列出每個功能要你看的地方，看完按「通過」或「要改」。`
+  const unlooked = waiting.filter(id => {
+    const c = checks?.[id]
+    return c?.state === 'skipped' && (c.unseen !== true || c.noApp === true)
+  })
+  const where = '「待你決定」頁的「待你驗收」分頁（或面板的總覽）列出每個功能要你看的地方，看完按「通過」或「要改」。'
+  if (unlooked.length === 0) return `${shown} 做好了，QA 也看過，等你驗收。${where}`
+  if (unlooked.length === waiting.length) return `${shown} 做好了，等你驗收（QA 沒有在 app 裡操作）。${where}`
+  return `${shown} 做好了，等你驗收（其中 ${unlooked.join('、')} QA 沒有在 app 裡操作）。${where}`
 }
 
 /** The features crew passed itself that it has not told the person of. */
@@ -3811,7 +4028,8 @@ const afterLook = (state: FlowState, board: Tracker, requirements?: readonly Req
   // checked again in the app, for its pictures. A flow finished before crew checked features is not.
   // So is one whose test cases the person set to QA in the app since its check: with no app, crew asks how to start it.
   const due = state.stage === 'done' && state.checks === undefined ? undefined : dueCheck(state, board)
-  const pictures = due !== undefined && (state.app === true || (due.was !== undefined && qaOwed(board, due.id, due.was)))
+  // With no app on the person's word, one done since and through its own tests is checked in a terminal.
+  const pictures = due !== undefined && (state.app === true || (due.was !== undefined && qaOwed(board, due.id, due.was)) || (state.noApp === true && state.app !== true && dueCheck(state, board, ownReady(state, board)) !== undefined))
   if ((state.stage === 'accepting' && Object.values(state.accepts ?? {}).some(a => a.state === 'fixing')) || pictures) {
     const on = finish(state, board)
     return on.actions.length === 0 && on.state.stage === state.stage ? none : on
@@ -3972,6 +4190,23 @@ const shelvesLeft = (state: FlowState, board: Tracker, kept: Readonly<Record<str
   )
 }
 
+/** What a builder with nothing else to hear is told of a post on its task's thread (answerJobs): the notice, and to go on. */
+const noticeSaid = (from: string, t: Task): string => `${threadNotice(from, [t.id])}\n請接著做 ${t.id} ${t.title}，做完照規則 commit。`
+
+/**
+ * A job between runs whose words for its builder are only such notices, with nothing else in hand (no look at why it is
+ * not getting done, no fix of a test run or of QA's check, no work left half done or set aside, nothing crew could not hand over).
+ */
+const noticedOnly = (j: Job, t: Task): boolean =>
+  j.say !== undefined &&
+  j.look === undefined &&
+  j.tips === undefined &&
+  j.qa === undefined &&
+  j.dirty !== true &&
+  j.shelf === undefined &&
+  j.untold === undefined &&
+  j.say.split('\n\n').every(p => Object.values(ROLE_LABEL).some(from => p === noticeSaid(from, t)))
+
 /**
  * The work on the tasks that could start and the jobs under way, as the
  * schedule weighs them: what advance starts from, and what status says waits.
@@ -4010,6 +4245,13 @@ const weigh = (state: FlowState, board: Tracker, tasks: readonly Task[], jobs: R
     if (approvedNow(t) || (j?.waive !== undefined && j.waive.sha === tip) || owes(state, t)) continue
     // The person's answer on a review the tech lead left without a verdict goes with the next review, not to a builder.
     if (j?.note !== undefined && tip !== undefined && r?.sha !== tip) {
+      work.push({ kind: 'review', ...base })
+      continue
+    }
+    // Told only that something was posted on its thread while its newest commit waits for its review: the review comes first.
+    // Woken before it, the builder has nothing to go on with (it brings no commit, and the review waits a round more);
+    // the notice goes with the fix should the review ask for one. An answer, the person's or the tech lead's, is no such notice.
+    if (j !== undefined && tip !== undefined && r?.sha !== tip && noticedOnly(j, t)) {
       work.push({ kind: 'review', ...base })
       continue
     }
@@ -4213,7 +4455,8 @@ const advance = (state: FlowState, board: Tracker, opening = ''): StepResult | u
   // A feature whose every task is done is checked while the others are built: in the app when crew can start it, else by reading it.
   // In the app, QA checks each feature as soon as it is merged; with no app, QA looks for how to start it once the tests
   // pass (finish), or, each feature on its own branch, once the first feature's own tests do.
-  const checking = next.app === true ? checkNext(next, board) : findNext(next, board)
+  // With no app on the person's word, one done and through its own tests is checked in a terminal.
+  const checking = next.app === true ? checkNext(next, board) : next.noApp === true ? checkNext(next, board, true) : findNext(next, board)
   if (checking !== undefined) {
     next = checking.state
     actions.push(...checking.actions)
@@ -4275,7 +4518,31 @@ const advance = (state: FlowState, board: Tracker, opening = ''): StepResult | u
   return { state: next, actions }
 }
 
-const fsRoute = (task: Task): Route => routeFor('fullstack', task.size ?? 'M')
+/** How hard a task is to build and review: its size, at the least 難 where it touches money, permissions or security. */
+const taskTier = (task: Task): TaskSize => hardTier(task.size ?? 'M', `${task.title}\n${task.detail ?? ''}`)
+
+/** Times a task is sent back (by the tech lead, or by crew's own merge and test runs) before its builder climbs a step: the routing table's 「還是不行就往上」. */
+const CLIMB_AFTER = 2
+
+/**
+ * The full-stack's route for a task: the step its size calls for, one step up
+ * once it has been sent back twice (an ordinary task to the hard step, a hard
+ * one past the ladder). With the person asked before a climb, crew asks them
+ * first.
+ */
+const fsRoute = (task: Task, reviews = 0): Route => routeFor('fullstack', taskTier(task), { beyond: reviews >= CLIMB_AFTER })
+
+/**
+ * Times a task counts as sent back, for its builder's route: the reviews its job counted, crew's own test runs on its
+ * approved commit (`backs`: with one builder the job is over by then, and its count with it), and a climb made before
+ * the person's answer started the count afresh. A builder a step up stays there for the task: back on the table's
+ * model it would start with a new context, and climb again two rounds on. The rounds the person is asked after
+ * (`MAX_REVIEWS`) are counted as they were, by `reviews` alone.
+ */
+const backTimes = (state: FlowState, id: string, j: Job | undefined): number => Math.max(j?.reviews ?? 0, j?.climbed === true ? CLIMB_AFTER : 0, state.backs?.[id] ?? 0)
+
+/** The climb a job keeps as its count of rounds starts afresh. */
+const keptClimb = (state: FlowState, id: string, j: Job | undefined): { climbed?: true } => (backTimes(state, id, j) >= CLIMB_AFTER ? { climbed: true as const } : {})
 
 /** What the full-stack is asked to build: the task, the criteria it serves and their test cases, and how crew sees it done. */
 export const buildPrompt = (board: Tracker, task: Task, opening: string): string => {
@@ -4303,9 +4570,10 @@ export const buildPrompt = (board: Tracker, task: Task, opening: string): string
 }
 
 /** What the full-stack is told: a fresh builder for the slot, or the one there already. */
-const toBuilder = (fresh: boolean, task: Task, slot: number, own: boolean, text: string): Extract<FlowAction, { type: 'spawn' | 'message' }> => {
+const toBuilder = (fresh: boolean, task: Task, slot: number, own: boolean, text: string, reviews = 0): Extract<FlowAction, { type: 'spawn' | 'message' }> => {
   const mark = { item: task.id, slot, ...(own ? { own: true as const } : {}) }
-  return fresh ? { type: 'spawn', role: 'fullstack', route: fsRoute(task), prompt: text, ...mark } : { type: 'message', role: 'fullstack', text, route: fsRoute(task), ...mark }
+  const route = fsRoute(task, reviews)
+  return fresh ? { type: 'spawn', role: 'fullstack', route, prompt: text, ...mark } : { type: 'message', role: 'fullstack', text, route, ...mark }
 }
 
 /** How work starts: the opening line, whether tasks go on branches of their own, and whether the flow comes to building from elsewhere. */
@@ -4328,11 +4596,16 @@ const build = (state: FlowState, board: Tracker, task: Task, slot: number, start
   const text = was?.say === undefined ? whole : fresh ? `${whole}\n\n${was.say}` : was.say
   return {
     state: seated({ ...state, stage: 'building', jobs: { ...(state.jobs ?? {}), [task.id]: job }, round: 0 }, slot, task.id, own),
-    actions: [toBuilder(fresh, task, slot, own, text)],
+    actions: [toBuilder(fresh, task, slot, own, text, backTimes(state, task.id, job))],
   }
 }
 
-const reviewRoute = (task: Task): Route => routeFor('techlead', task.size ?? 'M')
+/**
+ * The tech lead's route for a review: the step the task's tier calls for, one
+ * step up when crew asks again for a verdict it did not send (the routing
+ * table's 「難的 Fable，再不行 Opus」).
+ */
+const reviewRoute = (task: Task, again = false): Route => routeFor('review', taskTier(task), { beyond: again })
 
 /** What the tech lead is asked to review: the task, what it serves, and how to give its verdict; crew adds the diff. */
 export const reviewPrompt = (board: Tracker, task: Task, sha: string, opening: string): string => {
@@ -4348,10 +4621,10 @@ export const reviewPrompt = (board: Tracker, task: Task, sha: string, opening: s
   ].join('\n')
 }
 
-/** The tech lead reviews a task's newest commit: crew pins its verdict to that commit. */
-const review = (state: FlowState, board: Tracker, task: Task, sha: string, opening = ''): StepResult => ({
+/** The tech lead reviews a task's newest commit: crew pins its verdict to that commit. `again`: asked again for a verdict it did not send. */
+const review = (state: FlowState, board: Tracker, task: Task, sha: string, opening = '', again = false): StepResult => ({
   state: { ...state, stage: 'building', reviewing: { task: task.id, sha }, round: 0 },
-  actions: [{ type: 'review', task: task.id, sha, text: reviewPrompt(board, task, sha, opening), route: reviewRoute(task) }],
+  actions: [{ type: 'review', task: task.id, sha, text: reviewPrompt(board, task, sha, opening), route: reviewRoute(task, again) }],
 })
 
 /** The review asked for changes: a builder makes them, and the next commit is reviewed; past three, the person decides. */
@@ -4402,7 +4675,7 @@ const fix = (state: FlowState, board: Tracker, task: Task, sha: string, notes: s
   const job: Job = { ...idle(base), slot, home: slot, fixing: sha, reviews: n, retries: 0, ...(own ? { own: true as const } : {}) }
   return {
     state: seated({ ...state, stage: 'building', jobs: { ...(state.jobs ?? {}), [task.id]: job }, round: 0 }, slot, task.id, own),
-    actions: [toBuilder(fresh, task, slot, own, text)],
+    actions: [toBuilder(fresh, task, slot, own, text, backTimes(state, task.id, job))],
   }
 }
 
@@ -4424,9 +4697,21 @@ const also = (first: StepResult, then: (state: FlowState) => StepResult): StepRe
   return { state: r.state, actions: [...first.actions, ...r.actions] }
 }
 
-/** A step, after the tech lead hears what was posted for it, when it can. */
-const tellingTl = (state: FlowState, from: string, forTl: readonly string[], then: (state: FlowState) => StepResult): StepResult => {
-  const told = tellTl(state, from, forTl)
+/**
+ * What was posted for the tech lead, less the threads of tasks whose newest commit waits for its review with no builder
+ * on it: the tech lead reads those with the review (handing it over, crew points to what is unread on the task's
+ * thread). A thread round of its own first holds the review back, and its reply wakes the builder for a round with
+ * nothing to do before the review at last starts.
+ */
+const besideReviews = (state: FlowState, board: Tracker, forTl: readonly string[]): readonly string[] => {
+  if (forTl.length === 0) return forTl
+  const due = new Set(weigh(state, board, liveTasks(board), state.jobs ?? {}).work.flatMap(w => (w.kind === 'review' ? [w.task] : [])))
+  return due.size === 0 ? forTl : forTl.filter(id => !due.has(id))
+}
+
+/** A step, after the tech lead hears what was posted for it, when it can; what its next reviews bring with them is left to those (besideReviews). */
+const tellingTl = (state: FlowState, board: Tracker, from: string, forTl: readonly string[], then: (state: FlowState) => StepResult): StepResult => {
+  const told = tellTl(state, from, besideReviews(state, board, forTl))
   return told === undefined ? then(state) : also(told, then)
 }
 
@@ -4446,13 +4731,13 @@ const afterReview = (state: FlowState, board: Tracker, inbox: Inbox = {}, requir
   const tip = task === undefined ? undefined : tipOf(task)
   // Read, or moved past: the verdict is in, or a newer commit is reviewed instead. A question posted meanwhile comes first.
   if (reviewing === undefined || task === undefined || reviewOf(task)?.sha === reviewing.sha || (tip !== undefined && tip !== reviewing.sha)) {
-    return tellingTl(cleared, '其他角色', inbox.techlead ?? [], s => finish(s, board, requirements))
+    return tellingTl(cleared, board, '其他角色', inbox.techlead ?? [], s => finish(s, board, requirements))
   }
   // The tech lead asked the person on the task during its review: the task waits for that answer, which goes with its next review.
   if (end.open?.[task.id] === 'techlead') {
     const { slot: _s, asking: _a, ...job } = cleared.jobs?.[task.id] ?? { retries: 0, reviews: 0 }
     const waits: FlowState = { ...cleared, jobs: { ...(cleared.jobs ?? {}), [task.id]: { ...job, wait: { at: 'reviewing', by: 'techlead' } } } }
-    return tellingTl(waits, '其他角色', inbox.techlead ?? [], s => finish(s, board, requirements))
+    return tellingTl(waits, board, '其他角色', inbox.techlead ?? [], s => finish(s, board, requirements))
   }
   const tries = reviewing.retries ?? 0
   if (tries >= MAX_RETRIES - 1) {
@@ -4466,9 +4751,9 @@ const afterReview = (state: FlowState, board: Tracker, inbox: Inbox = {}, requir
       'reviewing',
       `Tech lead review ${task.id} ${task.title} 兩輪都沒有用 review_submit 送出結論。Tech lead 最後說：${report === '' ? '（沒有留下說明，這一輪可能中途斷掉）' : `「${oneLine(report)}」`}\n要怎麼處理？你的回答會在 Tech lead 下一次 review ${task.id} 時交給它。`,
     )
-    return also(held, t => tellingTl(t, '其他角色', inbox.techlead ?? [], u => finish(u, board, requirements)))
+    return also(held, t => tellingTl(t, board, '其他角色', inbox.techlead ?? [], u => finish(u, board, requirements)))
   }
-  const again = review(cleared, board, task, reviewing.sha, `你還沒有用 review_submit 送出 ${task.id} 的結論。`)
+  const again = review(cleared, board, task, reviewing.sha, `你還沒有用 review_submit 送出 ${task.id} 的結論。`, true)
   return { ...again, state: { ...again.state, reviewing: { task: task.id, sha: reviewing.sha, retries: tries + 1 } } }
 }
 
@@ -4513,8 +4798,37 @@ const commitQuestion = (task: Task, why: string): string =>
     '- 要改用 Claude（Claude 的全端自己 commit）：先到面板的「模型」分頁把全端的引擎改成 Claude，改好再回答「已經改成 Claude」，crew 叫它接著做。還沒改就回答的話，全端還是在 Codex 上做，crew 的 commit 會再失敗，你會再收到這一題。',
   ].join('\n')
 
+/**
+ * The same question for a run on Cursor. A task has one run there, so it goes
+ * on with a builder on Claude, which commits itself, whichever the answer: the
+ * two say what the person did first. Nothing of moving the role's engine,
+ * which changes nothing for this task.
+ */
+const cursorCommitQuestion = (task: Task, why: string, on: OneRunEngine = 'Cursor'): string =>
+  [
+    `${task.id} ${task.title}：crew 替全端 commit 沒有成功，要怎麼處理？`,
+    '',
+    '背景',
+    `- 全端這次在 ${on} 上做。${on} 的沙箱不能寫進 git，所以由 crew 在它做完後替它 commit。`,
+    `- 這次 crew 的 commit 沒有成功，全端改的東西都還在工作目錄，沒有丟掉，也沒有算做完。`,
+    '',
+    '現在的情況',
+    `- 沒有成功的原因：「${oneLine(why)}」`,
+    '- 這不是全端改程式能解決的。',
+    '',
+    '回答之後',
+    `- 選「${CURSOR_COMMIT_OPTIONS[0]}」：${task.id} 接著由 Claude 上的全端做（同一件任務 crew 只讓 ${on} 做一輪）。它會先看工作目錄裡留下的修改，做完自己 commit，不用 crew 代勞。`,
+    `- 選「${CURSOR_COMMIT_OPTIONS[1]}」：${task.id} 一樣接著由 Claude 上的全端做，但它 commit 時多半會遇到同一個原因，做不完時 crew 會再問你。`,
+  ].join('\n')
+
 /** The answers the person picks from on a commit crew could not make for a builder on Codex: each says what the person did first. */
 const COMMIT_OPTIONS = ['修好了，請再替全端 commit 一次', '已經在「模型」分頁把全端改成 Claude，請它接著做'] as const
+
+/**
+ * The answers on a commit crew could not make for a run on Cursor: the task goes on with a builder on Claude either way,
+ * which reads the answer, so each says what the person did first. Two, as the page and the pane show no fewer.
+ */
+const CURSOR_COMMIT_OPTIONS = ['修好了，請 Claude 上的全端接著做', '還沒修好，先請 Claude 上的全端接著做'] as const
 
 /** What crew's words on a builder it could not start mean, for the common ones. */
 const unstartedMeans = (why: string): string =>
@@ -4664,16 +4978,31 @@ const retold = (before: FlowState, r: StepResult): StepResult => {
 }
 
 /**
+ * The same of a run on Cursor. Who hears it is a builder on Claude, new to the
+ * task (a task has one run on Cursor): what the run before it left, where to
+ * look, and that it commits itself. No word of the commit field, which is the
+ * reply of a run crew commits for.
+ */
+const cursorCommitSaid = (commit: CrewCommit, id: string): string =>
+  commit.state === 'nothing'
+    ? `${id} 上一輪在 ${commit.on ?? 'Cursor'} 上做，沒有交出 commit：crew 在工作目錄找不到任何修改。`
+    : commit.state === 'unready'
+      ? `${id} 上一輪在 ${commit.on ?? 'Cursor'} 上做，沒有交出 commit：它${commit.said === undefined ? '沒有說做完了' : `交回的 commit 訊息（「${oneLine(commit.said, 80)}」）沒有以「${id}: 」開頭`}，crew 當成還沒做完。它改到一半的修改可能還在工作目錄：先用 git status 和 git diff 看過再接著做，做完、確認測試通過後自己用 git commit。`
+      : ''
+
+/**
  * What a builder on Codex hears first of crew's commit for it that its run did
  * not get: nothing changed to commit, or its changes not said to be done (no
  * commit message starting with the task's id), which stay where they are.
  */
 const commitSaid = (commit: CrewCommit | undefined, id: string): string =>
-  commit?.state === 'nothing'
-    ? 'crew 在你的工作目錄找不到任何修改，所以這一輪沒有東西可以替你 commit。'
-    : commit?.state === 'unready'
-      ? `crew 這一輪沒有替你 commit：你最後交回的 commit 欄位${commit.said === undefined ? '是空的' : `（「${oneLine(commit.said, 80)}」）沒有以「${id}: 」開頭`}，crew 當成還沒做完，修改都還在工作目錄。做完、確認測試通過後，在 commit 欄位寫以「${id}: 」開頭的訊息，crew 會在那一輪結束後替你 commit。`
-      : ''
+  commit?.cursor === true
+    ? cursorCommitSaid(commit, id)
+    : commit?.state === 'nothing'
+      ? 'crew 在你的工作目錄找不到任何修改，所以這一輪沒有東西可以替你 commit。'
+      : commit?.state === 'unready'
+        ? `crew 這一輪沒有替你 commit：你最後交回的 commit 欄位${commit.said === undefined ? '是空的' : `（「${oneLine(commit.said, 80)}」）沒有以「${id}: 」開頭`}，crew 當成還沒做完，修改都還在工作目錄。做完、確認測試通過後，在 commit 欄位寫以「${id}: 」開頭的訊息，crew 會在那一輪結束後替你 commit。`
+        : ''
 
 /**
  * A builder's run ended while building: new criteria go to QA, new gaps to the
@@ -4681,7 +5010,9 @@ const commitSaid = (commit: CrewCommit | undefined, id: string): string =>
  * commit, or with changes not committed, goes back to the same builder, then
  * the person; a commit waits for review, and the slot takes the next work. A
  * builder on Codex has crew commit for it: why crew made none goes to the
- * builder when it can fix that, else to the person at once.
+ * builder when it can fix that, else to the person at once. A fix of a merge
+ * crew took back for its tests that changes nothing goes to the person at
+ * once too: they say whether the commit stands.
  */
 const afterBuilder = (state: FlowState, board: Tracker, inbox: Inbox = {}, requirements?: readonly Requirement[], end: RunEnd = {}): StepResult => {
   const slot = end.slot ?? 1
@@ -4696,7 +5027,7 @@ const afterBuilder = (state: FlowState, board: Tracker, inbox: Inbox = {}, requi
   const job = id === undefined ? undefined : jobs[id]
   const task = id === undefined ? undefined : liveTasks(board).find(t => t.id === id)
   const forTl = inbox.techlead ?? []
-  if (id === undefined || job === undefined) return tellingTl(s, '全端', forTl, t => finish(t, board, requirements))
+  if (id === undefined || job === undefined) return tellingTl(s, board, '全端', forTl, t => finish(t, board, requirements))
   // The task left the plan while the builder was on it: its job is over, and the slot takes the next work. What it left
   // half done in crew's worktree is set aside first, and the job ends then.
   if (task === undefined) return finish({ ...s, jobs: job.dirty === true ? jobs : Object.fromEntries(Object.entries(jobs).filter(([k]) => k !== id)) }, board, requirements)
@@ -4709,20 +5040,21 @@ const afterBuilder = (state: FlowState, board: Tracker, inbox: Inbox = {}, requi
   const asker = end.open?.[id]
   if (asker !== undefined && (!landed || end.unclean === true)) {
     const { asking: _a, dirty: _d, ...rest } = job
-    return tellingTl({ ...s, jobs: { ...jobs, [id]: { ...rest, wait: { at: 'building', by: asker }, ...(end.unclean === true ? { dirty: true as const } : {}) } } }, '全端', forTl, t => finish(t, board, requirements))
+    return tellingTl({ ...s, jobs: { ...jobs, [id]: { ...rest, wait: { at: 'building', by: asker }, ...(end.unclean === true ? { dirty: true as const } : {}) } } }, board, '全端', forTl, t => finish(t, board, requirements))
   }
-  if (!landed && forTl.length > 0 && s.round < MAX_ROUNDS) {
+  // What is posted on the thread of a task waiting for its review is read with that review: no question of this run's.
+  if (!landed && besideReviews(s, board, forTl).length > 0 && s.round < MAX_ROUNDS) {
     // It asked the tech lead: it waits for the answer, which reaches it once the tech lead's run is over.
-    return tellingTl({ ...s, jobs: { ...jobs, [id]: { ...job, asking: true } } }, '全端', forTl, t => finish(t, board, requirements))
+    return tellingTl({ ...s, jobs: { ...jobs, [id]: { ...job, asking: true } } }, board, '全端', forTl, t => finish(t, board, requirements))
   }
   const own = job.own === true
   // crew's commit for a builder on Codex that failed: the why, which the builder, the tech lead and the person hear.
   const failed = end.commit?.state === 'failed' ? end.commit : undefined
   const again = (text: string): StepResult => {
-    if (job.retries < MAX_RETRIES - 1) return { state: { ...s, jobs: { ...jobs, [id]: { ...job, slot, retries: job.retries + 1 } } }, actions: [toBuilder(false, task, slot, own, text)] }
+    if (job.retries < MAX_RETRIES - 1) return { state: { ...s, jobs: { ...jobs, [id]: { ...job, slot, retries: job.retries + 1 } } }, actions: [toBuilder(false, task, slot, own, text, backTimes(s, id, job))] }
     const report = (end.report ?? '').trim()
     const unclean = end.unclean === true
-    const go = (t: FlowState) => tellingTl(t, '全端', forTl, u => finish(u, board, requirements))
+    const go = (t: FlowState) => tellingTl(t, board, '全端', forTl, u => finish(u, board, requirements))
     // Left half done in crew's own worktree, the work keeps it while the task waits.
     const { dirty: _d, ...was } = job
     const kept: Job = { ...was, retries: job.retries + 1, ...(unclean && !own ? { dirty: true as const } : {}) }
@@ -4739,9 +5071,14 @@ const afterBuilder = (state: FlowState, board: Tracker, inbox: Inbox = {}, requi
     if (!failed.builder) {
       const { dirty: _d, ...was } = job
       const kept: Job = { ...was, ...(end.unclean === true && !own ? { dirty: true as const } : {}) }
-      return also(askOn(s, id, kept, 'building', commitQuestion(task, failed.why), COMMIT_OPTIONS), t => tellingTl(t, '全端', forTl, u => finish(u, board, requirements)))
+      const cursor = failed.cursor === true
+      return also(askOn(s, id, kept, 'building', cursor ? cursorCommitQuestion(task, failed.why, failed.on) : commitQuestion(task, failed.why), cursor ? CURSOR_COMMIT_OPTIONS : COMMIT_OPTIONS), t => tellingTl(t, board, '全端', forTl, u => finish(u, board, requirements)))
     }
-    return again(`crew 沒能替你 commit ${id}：${failed.why}。改好之後照常結束這一輪，commit 欄位寫以「${id}: 」開頭的訊息，crew 會再替你 commit。做不了就在 report 寫清楚卡在哪裡。`)
+    return again(
+      failed.cursor === true
+        ? `${id} 上一輪在 ${failed.on ?? 'Cursor'} 上做，crew 替它 commit 沒有成功：${failed.why}。它的修改還在工作目錄：先用 git status 和 git diff 看過，把上面的原因改好、把 ${id} 做完，再自己用 git commit（訊息以「${id}: 」開頭）。做不了就在回報裡寫清楚卡在哪裡。`
+        : `crew 沒能替你 commit ${id}：${failed.why}。改好之後照常結束這一輪，commit 欄位寫以「${id}: 」開頭的訊息，crew 會再替你 commit。做不了就在 report 寫清楚卡在哪裡。`,
+    )
   }
   // On Codex crew commits for it: why it made none this run, which the builder hears first.
   const none = commitSaid(end.commit, id)
@@ -4764,7 +5101,7 @@ const afterBuilder = (state: FlowState, board: Tracker, inbox: Inbox = {}, requi
     // A feature handed to the person before is handed over at this check: the card is of the commits they let stand, and
     // what they pass or tick on it is of those.
     const handed = c !== undefined && s.accepts?.[job.qa] !== undefined ? handOver(settled, job.qa, c.round, board) : settled
-    return tellingTl(handed, '全端', forTl, told(text))
+    return tellingTl(handed, board, '全端', forTl, told(text))
   }
   if (!landed && job.backed !== undefined && job.heard === true && job.backed === tip) {
     // The person answered on crew's test runs sending the commit back, and the builder changed nothing: it stands, as they said.
@@ -4772,23 +5109,36 @@ const afterBuilder = (state: FlowState, board: Tracker, inbox: Inbox = {}, requi
     const kept: Job = { retries: 0, reviews: 0, waive: { sha: job.backed }, ...(job.home === undefined ? {} : { home: job.home }), ...(own ? { own: true as const } : {}) }
     const next: FlowState = { ...without(s, 'backs'), ...(Object.keys(backs).length === 0 ? {} : { backs }), jobs: { ...jobs, [id]: kept } }
     // The person hears of it once crew has written it (the waived event).
-    return tellingTl(next, '全端', forTl, t => finish(t, board, requirements))
+    return tellingTl(next, board, '全端', forTl, t => finish(t, board, requirements))
+  }
+  // crew's merge took this commit back for its tests (crew's own word on the board, not the tech lead's).
+  const refused = reviewOf(task)
+  const mergeBack = job.tips === undefined && job.qa === undefined && tip !== undefined && job.fixing === tip && refused?.sha === tip && refused.verdict === 'changes' && mergeTestsBack(refused.notes ?? '')
+  if (!landed && mergeBack && end.unclean !== true) {
+    // Its builder looked and changed nothing: no new commit, nothing left in the worktree. Asking it for a commit again only
+    // goes round (the builder, the tech lead's look at why, then a question on runs that brought no work), and crew merging
+    // the same commit again by itself would have nothing to stop on. The person decides now, as they would past three
+    // rounds, with the builder's words: the fix after all, or the commit as it is (`heard`, then a run with no commit).
+    const notes = refused?.notes ?? ''
+    const held = askOn(s, id, { ...job, backed: tip, say: notes }, 'building', mergeHoldQuestion(board, task, Math.max(1, job.reviews), notes, end.report ?? ''), [MERGE_FIX, MERGE_STAND])
+    return also(held, t => tellingTl(t, board, '全端', forTl, u => finish(u, board, requirements)))
   }
   if (!landed) {
     const fixing = job.fixing !== undefined || job.tips !== undefined
-    const what = job.tips !== undefined ? '測試沒有通過的地方' : job.qa !== undefined ? 'QA 在 app 裡操作沒有過的地方' : 'Tech lead 要求的修改'
+    const what = job.tips !== undefined ? '測試沒有通過的地方' : job.qa !== undefined ? 'QA 在 app 裡操作沒有過的地方' : mergeBack ? '合回測試退回的修改' : 'Tech lead 要求的修改'
     return again(
       fixing
         ? `${none}${id} 還沒有新的 commit：${what}請 commit，訊息以「${id}: 」開頭。做不了就在回報裡寫清楚卡在哪裡：試了什麼、哪個指令出了什麼錯誤、在等什麼。`
         : `${none}${id} 還沒有 commit：crew 在工作目錄的分支上找不到以「${id}: 」開頭的 commit。請做完並 commit。做不了就在回報裡寫清楚卡在哪裡：試了什麼、哪個指令出了什麼錯誤、在等什麼。`,
     )
   }
-  // Its commit is in: it waits for review, and the slot takes the next work; what it posted for the tech lead reaches it.
+  // Its commit is in: it waits for review, and the slot takes the next work; what it posted for the tech lead on the task's
+  // thread is read with that review, and what it posted elsewhere reaches the tech lead now.
   // A fix QA's check asked for is in: it leaves the check, which runs again on the new commit once it is reviewed.
   const { tips: _, qa: _q, heard: _h, backed: _k, look: _l, ...done } = job
   const c = job.qa === undefined ? undefined : s.checks?.[job.qa]
   const checks = job.qa === undefined || c?.fix?.task !== id ? s.checks : { ...(s.checks ?? {}), [job.qa]: unfixed(c) }
-  return tellingTl({ ...s, jobs: { ...jobs, [id]: { ...done, retries: 0 } }, ...(checks === undefined ? {} : { checks }) }, '全端', forTl, t => finish(t, board, requirements))
+  return tellingTl({ ...s, jobs: { ...jobs, [id]: { ...done, retries: 0 } }, ...(checks === undefined ? {} : { checks }) }, board, '全端', forTl, t => finish(t, board, requirements))
 }
 
 /**
@@ -4826,7 +5176,7 @@ const answerJobs = (state: FlowState, board: Tracker, inbox: Inbox, by: FlowRole
       // It asked the person on the task: the task waits for that answer, which goes to the builder with this run's words.
       const asker = end.open?.[id]
       if (j.asking === true && answering && asker !== undefined) return [id, { ...rest, wait: { at: 'building' as const, by: asker }, say: j.say === undefined ? heard : `${j.say}\n\n${heard}` }]
-      const told = `${heard}\n請接著做 ${id} ${t.title}，做完照規則 commit。`
+      const told = forFs.has(id) ? noticeSaid(ROLE_LABEL[by], t) : `${heard}\n請接著做 ${id} ${t.title}，做完照規則 commit。`
       // The same notice twice (another run ending on the same thread) is told once; so is a thread already noticed to it,
       // whoever's run ended then: the thread stays unread for it till its slot takes the task again.
       const noticed = forFs.has(id) && j.say !== undefined && j.say.includes(threadNotice('', [id]).trimStart())
@@ -4842,14 +5192,16 @@ const afterOther = (was: FlowState, board: Tracker, inbox: Inbox = {}, requireme
   // The tech lead's look answered its one task: a builder's question to it on another (its thread read meanwhile or not) is asked again.
   const looked = by === 'techlead' && answers && Object.values(was.jobs ?? {}).some(j => j.asking === true && j.look?.state === 'told')
   const again = looked ? Object.entries(state.jobs ?? {}).filter(([, j]) => j.asking === true && j.slot === undefined && j.look === undefined).map(([id]) => id) : []
-  const forTl = [...new Set([...(inbox.techlead ?? []), ...again])]
-  const from = (inbox.techlead ?? []).length === 0 && again.length > 0 ? '全端' : by === 'techlead' ? '其他角色' : ROLE_LABEL[by]
+  // What waits for a review is read with it: only the rest is another role's post to hear of now.
+  const posted = besideReviews(state, board, inbox.techlead ?? [])
+  const forTl = [...new Set([...posted, ...again])]
+  const from = posted.length === 0 && again.length > 0 ? '全端' : by === 'techlead' ? '其他角色' : ROLE_LABEL[by]
   const g4 = gateG4(board)
   if (g4.gaps.length > 0) return afterPlan(state, board, {}, requirements)
   const g3 = gateG3(board)
   if (g3.gaps.length > 0) return plan(state, g3, board)
   // What was posted for the tech lead when its own run ends was posted by another role.
-  return tellingTl(state, from, forTl, s => finish(s, board, requirements))
+  return tellingTl(state, board, from, forTl, s => finish(s, board, requirements))
 }
 
 const ROLE_LABEL: Record<FlowRole, string> = { pm: 'PM', qa: 'QA', uiux: 'UI/UX', techlead: 'Tech lead', fullstack: '全端' }
@@ -5106,8 +5458,26 @@ const afterConfirm = (state: FlowState, board: Tracker, inbox: Inbox = {}, requi
   }
 }
 
-const answerText = (question: string, answer: string): string =>
-  `你之前的問題：${question}\n使用者的決定：${answer}\n請照這個決定處理看板，完成後用一句話回報。`
+const answerText = (question: string, answer: string, brain = false): string =>
+  brain ? `你之前的問題：${question}\n大腦的回答：${answer}\n請照這個回答處理看板，完成後用一句話回報。` : `你之前的問題：${question}\n使用者的決定：${answer}\n請照這個決定處理看板，完成後用一句話回報。`
+
+/** Who answered, as a role hears it: the brain, for its fix of crew's system problem, or the person. */
+const answerer = (brain: boolean): string => (brain ? '大腦' : '使用者')
+
+/** Who asked for tests to be added, of each test case whether the brain did: the person, the brain, or both. */
+const addedBy = (brain: readonly boolean[]): string => (brain.every(b => b) ? '大腦' : brain.some(b => b) ? '使用者和大腦' : '使用者')
+
+/** The line a fix on a checked feature hears with the answer: no commit takes the feature as it is. */
+const leaveFeature = (brain: boolean): string =>
+  brain ? '大腦的意思如果是不用改、先照現在的樣子，就不要 commit，直接結束這一輪：crew 會照大腦的回答記下這個功能。' : '使用者的意思如果是不用改、先照現在的樣子，就不要 commit，直接結束這一輪：crew 會照使用者的決定記下這個功能。'
+
+/**
+ * The person's answer as a builder hears it on work already approved: a run with no commit takes it as left as it is.
+ * On a merge crew's tests took back (`backed`), how crew knows its fix: a commit whose message does not start with the
+ * task's id is one crew cannot see, and a run that leaves only that would be taken as left as it is.
+ */
+const leaveSaid = (answer: string, id: string, backed: boolean, brain = false): string =>
+  `${answer}\n${brain ? '大腦的意思如果是不用改、先照現在的樣子，就不要 commit，直接結束這一輪：crew 會照大腦的回答記下。' : '使用者的意思如果是不用改、先照現在的樣子，就不要 commit，直接結束這一輪：crew 會照使用者的決定記下。'}${backed ? `\n要改的話，改完照規則 commit；上一輪如果已經 commit、但訊息不是以「${id}: 」開頭，crew 認不出來：請再 commit 一次或改掉那個 commit 的訊息，讓它以「${id}: 」開頭。` : ''}`
 
 /** The route a waiting flow resumes on: the role's own. */
 const resumeRoute = (to: FlowRole): Route => {
@@ -5122,7 +5492,7 @@ const resumeRoute = (to: FlowRole): Route => {
  * with their answer (its builder, or the tech lead's next review of it), and
  * the rest of the flow as it was.
  */
-const release = (state: FlowState, board: Tracker | undefined, id: string, wait: Wait, answer: string): StepResult => {
+const release = (state: FlowState, board: Tracker | undefined, id: string, wait: Wait, answer: string, brain = false): StepResult => {
   const was = state.jobs?.[id]
   if (was === undefined) return { state, actions: [] }
   const { wait: _w, ...job } = was
@@ -5142,7 +5512,7 @@ const release = (state: FlowState, board: Tracker | undefined, id: string, wait:
   const crew = wait.by === 'crew'
   // On work already approved (QA's fix, or a commit crew's test runs sent back), the person may say to leave it: a run with no commit takes it so.
   const leave = crew && (job.qa !== undefined || job.backed !== undefined)
-  const heard = leave ? `${answer}\n使用者的意思如果是不用改、先照現在的樣子，就不要 commit，直接結束這一輪：crew 會照使用者的決定記下。` : answer
+  const heard = leave ? leaveSaid(answer, id, job.backed !== undefined, brain) : answer
   const say = job.say === undefined ? heard : `${job.say}\n\n${heard}`
   // crew's own question settles what was counted so far: the next rounds, and the next look, count afresh.
   const { look: _l, ...settled } = job
@@ -5150,7 +5520,7 @@ const release = (state: FlowState, board: Tracker | undefined, id: string, wait:
     wait.at === 'reviewing'
       ? { ...job, note: `${heard}\n然後用 review_submit 送出結論。` }
       : crew
-        ? { ...settled, retries: 0, reviews: 0, ...(leave ? { heard: true as const } : {}), say }
+        ? { ...settled, ...keptClimb(state, id, job), retries: 0, reviews: 0, ...(leave ? { heard: true as const } : {}), say }
         : { ...job, retries: 0, say }
   const backs = crew ? Object.fromEntries(Object.entries(state.backs ?? {}).filter(([k]) => k !== id)) : (state.backs ?? {})
   const s: FlowState = { ...without(state, 'backs'), ...(Object.keys(backs).length === 0 ? {} : { backs }), jobs: { ...(state.jobs ?? {}), [id]: next } }
@@ -5161,6 +5531,8 @@ const release = (state: FlowState, board: Tracker | undefined, id: string, wait:
 
 const answered = (state: FlowState, event: Extract<FlowEvent, { type: 'answered' }>): StepResult => {
   const role = event.role ?? 'pm'
+  // The brain's fix of crew's system problem answered it: each role hears it as the brain's, not the person's.
+  const brain = event.by === 'brain'
   const tasks = event.board === undefined ? [] : liveTasks(event.board)
   const jobs = state.jobs ?? {}
   // A builder's question: the answer goes back to the builder of the task it asked on, on the model its task's size calls for;
@@ -5173,8 +5545,8 @@ const answered = (state: FlowState, event: Extract<FlowEvent, { type: 'answered'
   const message: FlowAction = {
     type: 'message',
     role,
-    text: answerText(event.question, event.answer),
-    route: role === 'fullstack' && task !== undefined ? fsRoute(task) : routeFor(role, tierFor({ kind: 'confirm_gaps', size: 1 })),
+    text: answerText(event.question, event.answer, brain),
+    route: role === 'fullstack' && task !== undefined ? fsRoute(task, asker === undefined ? 0 : backTimes(state, asker, job)) : routeFor(role, tierFor({ kind: 'confirm_gaps', size: 1 })),
     ...(asker === undefined ? {} : { item: asker }),
     ...(slot === undefined ? {} : { slot }),
     ...(job?.own === true ? { own: true as const } : {}),
@@ -5187,7 +5559,7 @@ const answered = (state: FlowState, event: Extract<FlowEvent, { type: 'answered'
     (event.item === undefined ? undefined : Object.entries(jobs).find(([id, j]) => id === event.item && j.wait !== undefined && j.wait.id === undefined && whose(j.wait)))
   const waiting = waitOn?.[1].wait
   if (waitOn !== undefined && waiting !== undefined) {
-    const r = release(state, event.board, waitOn[0], waiting, answerText(event.question, event.answer))
+    const r = release(state, event.board, waitOn[0], waiting, answerText(event.question, event.answer, brain), brain)
     // The tech lead's own question on a task it was building toward hears the answer too; one asked in a review hears it with the next review.
     return waiting.by === 'techlead' && waiting.at === 'building' ? { state: r.state, actions: [{ ...message, person: true }, ...r.actions] } : r
   }
@@ -5207,7 +5579,7 @@ const answered = (state: FlowState, event: Extract<FlowEvent, { type: 'answered'
     if (open.untasked !== undefined) return untaskedAnswered(state, event, feature, open, open.untasked)
     // The person's answer settles the check's rounds so far: the check after the fix counts afresh.
     const counted: Check = open.state === 'failed' ? { ...open, settled: open.round } : open
-    const told = `${answerText(event.question, event.answer)}\n使用者的意思如果是不用改、先照現在的樣子，就不要 commit，直接結束這一輪：crew 會照使用者的決定記下這個功能。`
+    const told = `${answerText(event.question, event.answer, brain)}\n${leaveFeature(brain)}`
     const next: Check = counted.fix === undefined ? counted : { ...counted, fix: { ...counted.fix, text: `${counted.fix.text}\n\n${told}`, heard: true } }
     const s: FlowState = { ...state, checks: { ...(state.checks ?? {}), [feature]: next } }
     return (state.stage === 'building' || state.stage === 'accepting') && event.board !== undefined ? finish(s, event.board) : { state: s, actions: [] }
@@ -5215,13 +5587,13 @@ const answered = (state: FlowState, event: Extract<FlowEvent, { type: 'answered'
   // crew's question on a task or feature that no longer waits for it (done, out of the plan, or answered another way): nothing takes it.
   const item = event.item
   if (event.escalation === true && state.stage !== 'escalated' && item !== undefined && (jobs[item] !== undefined || tasks.some(t => t.id === item) || (event.board?.prd_items ?? []).some(i => i.id === item))) {
-    return { state, actions: [{ type: 'status', text: `${event.item} 已經不在等這一題了，你的回答留在 ${event.item} 的討論串上。` }] }
+    return { state, actions: [{ type: 'status', text: `${event.item} 已經不在等這一題了，${brain ? '大腦' : '你'}的回答留在 ${event.item} 的討論串上。` }] }
   }
   // A role's own question is the person's answer for that role to take in, even while the flow waits;
   // only the answer to the flow's own question takes a waiting flow on: with the tech lead for its plan,
   // otherwise with the PM, who resumes the split and the gaps.
   if (state.stage !== 'escalated' || event.escalation !== true) {
-    const said = answerText(event.question, event.answer)
+    const said = answerText(event.question, event.answer, brain)
     // A builder asked on a task crew no longer has in hand: no builder takes the answer, which stays on the task's thread.
     // One not taken up again since a restart waits on the task, for the builder that takes it up next.
     // A job crew still holds on a task done or out of the plan, with no builder on it, is over the same way.
@@ -5230,7 +5602,7 @@ const answered = (state: FlowState, event: Extract<FlowEvent, { type: 'answered'
       const t = tasks.find(x => x.id === event.item)
       if (event.board === undefined || t === undefined || doneNow(t)) {
         const why = event.board === undefined ? 'crew 讀不到看板，沒辦法交給它的全端' : t === undefined ? '它已經不在計畫裡，沒有全端在做' : '它已經做完並合回，沒有全端在做'
-        return { state, actions: [{ type: 'status', text: `${event.item} 的問題你回答了，但${why}：回答留在 ${event.item} 的討論串上。要再改 ${event.item}，請另外告訴 crew。` }] }
+        return { state, actions: [{ type: 'status', text: `${event.item} 的問題${brain ? '大腦' : '你'}回答了，但${why}：回答留在 ${event.item} 的討論串上。要再改 ${event.item}，請另外告訴 crew。` }] }
       }
       const s: FlowState = { ...state, jobs: { ...jobs, [t.id]: { retries: 0, reviews: 0, say: said, ...(parallelOf(state, event.board) ? { own: true as const } : {}) } } }
       return (state.stage === 'building' ? advance(s, event.board) : undefined) ?? { state: s, actions: [] }
@@ -5259,13 +5631,13 @@ const answered = (state: FlowState, event: Extract<FlowEvent, { type: 'answered'
   if (rest.checkOpen !== undefined) {
     const { checkOpen: feature, ...going } = rest
     const c = going.checks?.[feature]
-    const told = `${answerText(event.question, event.answer)}\n使用者的意思如果是不用改、先照現在的樣子，就不要 commit，直接結束這一輪：crew 會照使用者的決定記下這個功能。`
+    const told = `${answerText(event.question, event.answer, brain)}\n${leaveFeature(brain)}`
     const checks = c?.fix === undefined ? going.checks : { ...(going.checks ?? {}), [feature]: { ...c, fix: { ...c.fix, text: `${c.fix.text}\n\n${told}`, heard: true as const } } }
     const back: FlowState = { ...going, ...(checks === undefined ? {} : { checks }), stage: 'building', round: 0, retries: 0 }
     return event.board === undefined ? { state: back, actions: [] } : finish(back, event.board)
   }
   const heldTask = tasks.find(t => t.id === held)
-  const answer = answerText(event.question, event.answer)
+  const answer = answerText(event.question, event.answer, brain)
   // The task the person was asked about goes on with their answer, and the other tasks go on beside it.
   const onHeld = (s: FlowState, first: FlowAction): StepResult => {
     const more = event.board === undefined ? undefined : advance(s, event.board)
@@ -5277,9 +5649,9 @@ const answered = (state: FlowState, event: Extract<FlowEvent, { type: 'answered'
     const own = was.own === true
     // On work already approved (QA's fix, or a commit crew's test runs sent back), the person may say to leave it: a run with no commit takes it so.
     const leave = was.qa !== undefined || was.backed !== undefined
-    const settled: Job = { ...idle(was), retries: 0, ...(resumeAt === 'building' ? { reviews: 0 } : {}), ...(leave ? { heard: true as const } : {}) }
+    const settled: Job = { ...idle(was), ...keptClimb(state, heldTask.id, was), retries: 0, ...(resumeAt === 'building' ? { reviews: 0 } : {}), ...(leave ? { heard: true as const } : {}) }
     // What the builder was still to be told goes with the answer.
-    const heard = leave ? `${answer}\n使用者的意思如果是不用改、先照現在的樣子，就不要 commit，直接結束這一輪：crew 會照使用者的決定記下。` : answer
+    const heard = leave ? leaveSaid(answer, heldTask.id, was.backed !== undefined, brain) : answer
     const told = was.say === undefined ? heard : `${was.say}\n\n${heard}`
     const { [heldTask.id]: _b, ...backs } = rest.backs ?? {}
     const going: FlowState = { ...without(rest, 'backs'), ...(Object.keys(backs).length === 0 ? {} : { backs }), stage: 'building', round: 0, retries: 0, ...(resumeAt === 'testing' ? { runs: 0 } : {}) }
@@ -5293,7 +5665,7 @@ const answered = (state: FlowState, event: Extract<FlowEvent, { type: 'answered'
     const fresh = freshIn(going, at, heldTask.id, own)
     const text = fresh && event.board !== undefined ? `${buildPrompt(event.board, heldTask, '')}\n\n${told}` : told
     const s = seated({ ...going, jobs: { ...jobs, [heldTask.id]: { ...settled, slot: at, home: at } } }, at, heldTask.id, own)
-    return onHeld(s, toBuilder(fresh, heldTask, at, own, text))
+    return onHeld(s, toBuilder(fresh, heldTask, at, own, text, backTimes(going, heldTask.id, settled)))
   }
   if (heldTask !== undefined && resumeAt === 'reviewing') {
     const s: FlowState = { ...rest, stage: 'building', reviewing: { task: heldTask.id, sha: tipOf(heldTask) ?? '' }, round: 0, retries: 0 }
@@ -5302,7 +5674,7 @@ const answered = (state: FlowState, event: Extract<FlowEvent, { type: 'answered'
   // The tests could not run, or kept failing with no task to fix them on: they run again, and the answer goes with the fix they ask for next,
   // as what was asked and answered: the fix says what to do.
   if (resumeAt === 'testing') {
-    const said = `crew 問：${event.question}\n使用者回答：${event.answer}`
+    const said = `crew 問：${event.question}\n${answerer(brain)}回答：${event.answer}`
     // An answer on test cases with no result settles them: the full-stack adds their tests, or the flow goes on without.
     // A question asked before crew told those apart is about them too when it named each and nothing else is left:
     // nothing failed, and the run is of the commits as they stand.
@@ -5313,7 +5685,7 @@ const answered = (state: FlowState, event: Extract<FlowEvent, { type: 'answered'
     // already waiting on the person go its way too, and QA is asked only of the rest.
     const qaWanted = event.board === undefined || unrun?.asked === undefined || !event.answer.includes(UNRUN_QA) ? [] : liveCasesOf(event.board).filter(c => unrun.asked?.includes(c.id) === true && noneOf(c)?.why === 'missing' && methodOf(c) === 'command')
     const qaCases = qaWanted.filter(c => openProposalOf(c) === undefined)
-    const settledUnrun = settleUnrun(unrun, event.answer, reach, new Set(qaWanted.map(c => c.id)))
+    const settledUnrun = settleUnrun(unrun, event.answer, reach, new Set(qaWanted.map(c => c.id)), brain)
     // The test cases not passing as the person answered, but those they said to go on without: the answer is about
     // them, and goes with their fix. One on test cases with no result alone, settled as going on without, goes with
     // no fix: a test case among them that fails later is fixed as any failure is.
@@ -5356,7 +5728,7 @@ const answered = (state: FlowState, event: Extract<FlowEvent, { type: 'answered'
                 ]),
           ]
     // QA proposes, the person decides: QA's run changes no way a test case is verified.
-    const proposing: FlowAction[] = qaCases.length === 0 ? [] : [{ type: 'message', role: 'qa', item: qaCases[0]?.id, text: proposeToQa(qaCases), route: routeFor('qa', tierFor({ kind: 'add_tests', size: qaCases.length })) }]
+    const proposing: FlowAction[] = qaCases.length === 0 ? [] : [{ type: 'message', role: 'qa', item: qaCases[0]?.id, text: proposeToQa(qaCases, brain), route: routeFor('qa', tierFor({ kind: 'add_tests', size: qaCases.length })) }]
     // Nothing failed, every test case with no result is answered on, and the run is of the commits as they stand:
     // running them again gives the same, so the flow goes on from that run's results. One with no result the answer
     // did not cover (added or changed since the run) runs them again first.
@@ -5390,7 +5762,7 @@ const answered = (state: FlowState, event: Extract<FlowEvent, { type: 'answered'
       {
         type: 'message',
         role: to,
-        text: aligned ? `${answer}\n這一題問的是 ${askItem}：照使用者的決定處理這一項。使用者的回答點名了題目「另外還有」那一行列出的其他項目，或寫了「上面列的都一樣」時，那些項目照同一個決定處理，只限那一行列出的；回答沒點名的，或你不確定有沒有包含的，一律不要動，crew 會再一項一項問使用者。${askListed === undefined || askListed.length === 0 ? '' : `\n那一行列出的項目，依序是 ${askListed.join('、')}。`}` : answer,
+        text: aligned ? `${answer}\n這一題問的是 ${askItem}：${brain ? '照大腦的回答處理這一項。大腦的回答點名了' : '照使用者的決定處理這一項。使用者的回答點名了'}題目「另外還有」那一行列出的其他項目，或寫了「上面列的都一樣」時，那些項目照同一個決定處理，只限那一行列出的；回答沒點名的，或你不確定有沒有包含的，一律不要動，crew 會再一項一項問使用者。${askListed === undefined || askListed.length === 0 ? '' : `\n那一行列出的項目，依序是 ${askListed.join('、')}。`}` : answer,
         route: resumeRoute(to),
         ...(held === undefined ? (aligned ? { item: askItem } : {}) : { item: held }),
       },
@@ -5399,9 +5771,9 @@ const answered = (state: FlowState, event: Extract<FlowEvent, { type: 'answered'
 }
 
 /** What QA is asked when the person wants another way proposed for test cases no test on crew's branch names. */
-export const proposeToQa = (cases: readonly TestCase[]): string =>
+export const proposeToQa = (cases: readonly TestCase[], brain = false): string =>
   [
-    `使用者請你看這 ${cases.length} 個 test case 適合用哪種方式驗證（crew 分支上沒有任何測試寫這些編號，測試指令跑不到）：`,
+    `${answerer(brain)}請你看這 ${cases.length} 個 test case 適合用哪種方式驗證（crew 分支上沒有任何測試寫這些編號，測試指令跑不到）：`,
     ...cases.map(c => `- ${c.id}${c.title === undefined ? '' : ` ${c.title}`}`),
     `先看每一個的步驟和預期結果（${STEPS_READ}），再逐個判斷：`,
     '- 要看畫面的檢查（版面、文案、互動）：用 board_write 的 propose_check 提議 method「qa」（QA 實際操作：你在 crew 開起來的 app 裡照步驟操作，回報通過並附截圖）。',
@@ -5423,6 +5795,31 @@ const restarted = (c: Check): Check => (c.redo?.stopped === true ? { ...c, redo:
 const rechecked = (state: FlowState, features: readonly string[]): FlowState =>
   state.checks === undefined ? state : { ...state, checks: Object.fromEntries(Object.entries(state.checks).map(([id, c]) => [id, features.includes(id) ? restarted(c) : c])) }
 
+/**
+ * A job whose run went with the last session (or a reload): what a builder was to be told and never heard waits on its
+ * task still, and so does a question to the person it waits on. A commit the person let stand is recorded again, the last
+ * session's write perhaps lost with it. The tech lead's look cut short is asked of it again. crew's setting aside of
+ * half-done work went too, its word perhaps lost: it is asked again, as is one that could not be done (what stopped it may
+ * be gone); and a builder told to put the work back, its run lost, is told again.
+ */
+const cutJob = (j: Job): Job => {
+  const { shelving: _s, unshelved: _u, shelf, ...rest } = idle(j)
+  const shelved: Job = shelf === undefined ? rest : (({ sent: _t, ...unsent }) => ({ ...rest, shelf: unsent }))(shelf)
+  return { ...shelved, ...(j.say === undefined ? {} : { say: j.say }), ...(j.waive === undefined ? {} : { waive: { sha: j.waive.sha } }), ...(j.look?.state === 'told' ? { look: { ...j.look, state: 'owed' as const } } : {}) }
+}
+
+/**
+ * A flow kept while features waited for the person (`accepting`), read back after a restart or taken over from another
+ * copy of crew: no run of it goes on in this process, so the marks of runs under way when it was kept go, as the
+ * person's 接續 lets them go for a running flow (resume). Nothing is started: the flow waits for the person as it did.
+ * Any other stage is read back as it was kept.
+ */
+export const afterRestart = (state: FlowState): FlowState => {
+  if (state.stage !== 'accepting') return state
+  const left = without(state, 'reviewing', 'talking', 'hearing', 'merging', 'placing')
+  return state.jobs === undefined ? left : { ...left, jobs: Object.fromEntries(Object.entries(state.jobs).map(([id, j]) => [id, cutJob(j)])) }
+}
+
 /** Picks up a flow whose roles went away with the last session, from what the board shows. */
 const resume = (was: FlowState, event: Extract<FlowEvent, { type: 'resume' }>): StepResult => {
   // A QA run the flow waited for went with the last session: QA is asked afresh below. So did every builder's run,
@@ -5436,21 +5833,7 @@ const resume = (was: FlowState, event: Extract<FlowEvent, { type: 'resume' }>): 
   // A resume that starts every role afresh leaves no builder sitting anywhere; one that wakes the same agents keeps where each sits.
   // A run cut short: the tasks it was saying the files of are asked again.
   const left = event.fresh === true ? without(kept, 'reviewing', 'talking', 'hearing', 'merging', 'seats', 'placing') : without(kept, 'reviewing', 'talking', 'hearing', 'merging', 'placing')
-  // What a builder was to be told and never heard waits on its task still, and so does a question to the person it waits on.
-  // A commit the person let stand is recorded again, the last session's write perhaps lost with it.
-  // The tech lead's look cut short is asked of it again.
-  // crew's setting aside of half-done work went too, its word perhaps lost: it is asked again, as is one that could not be
-  // done (what stopped it may be gone); and a builder told to put the work back, its run lost, is told again.
-  const shelvedAgain = (j: Job): Job => {
-    const { shelving: _s, unshelved: _u, shelf, ...rest } = j
-    if (shelf === undefined) return rest
-    const { sent: _t, ...unsent } = shelf
-    return { ...rest, shelf: unsent }
-  }
-  const jobbed: FlowState =
-    kept.jobs === undefined
-      ? left
-      : { ...left, jobs: Object.fromEntries(Object.entries(kept.jobs).map(([id, j]) => [id, { ...shelvedAgain(idle(j)), ...(j.say === undefined ? {} : { say: j.say }), ...(j.waive === undefined ? {} : { waive: { sha: j.waive.sha } }), ...(j.look?.state === 'told' ? { look: { ...j.look, state: 'owed' as const } } : {}) }])) }
+  const jobbed: FlowState = kept.jobs === undefined ? left : { ...left, jobs: Object.fromEntries(Object.entries(kept.jobs).map(([id, j]) => [id, cutJob(j)])) }
   // The designer's run went too: the designs sent back are asked of it again.
   const redrawn: FlowState = jobbed.redraws === undefined ? jobbed : { ...jobbed, redraws: Object.fromEntries(Object.entries(jobbed.redraws).map(([id, r]) => [id, { after: r.after }])) }
   // So did the tech lead's run on the person's changes: a feature it opened no fix task for yet is told to it again.
@@ -5778,8 +6161,11 @@ export const step = (was: FlowState, event: FlowEvent): StepResult => {
   const working = event.type === 'role_done' || event.type === 'look' || event.type === 'merged' || event.type === 'shelved' || event.type === 'waived' || event.type === 'checked' || event.type === 'accept' || event.type === 'remerge' || event.type === 'unstarted' ? (event.working ?? []) : []
   // So do the settings crew finds missing, and the features whose last report has no pictures. The app set, crew is no longer
   // looking for how to start it: cleared again later, it is looked for anew.
-  const set = event.app === true ? without(roomed, 'appAsked') : roomed
-  const seen: FlowState = { ...set, ...(working.length === 0 ? {} : { busy: working }), ...(event.unset === undefined ? {} : { unset: event.unset }), ...(event.app === true ? { app: true as const } : {}), ...((event.shotless ?? []).length === 0 ? {} : { shotless: event.shotless }) }
+  // The person's word that the project has no app counts while none is set: then crew looks for none either, and should
+  // they take the word back, it is looked for anew.
+  const noApp = event.noApp === true && event.app !== true
+  const set = event.app === true || noApp ? without(roomed, 'appAsked') : roomed
+  const seen: FlowState = { ...set, ...(working.length === 0 ? {} : { busy: working }), ...(event.unset === undefined ? {} : { unset: event.unset }), ...(event.app === true ? { app: true as const } : {}), ...(noApp ? { noApp: true as const } : {}), ...((event.shotless ?? []).length === 0 ? {} : { shotless: event.shotless }) }
   const stepped = stepOn(seen, event)
   // A design sent back and not asked of the designer yet is asked as soon as the flow is under way.
   const board = 'board' in event ? event.board : undefined
@@ -5787,7 +6173,7 @@ export const step = (was: FlowState, event: FlowEvent): StepResult => {
   const r = startsOver(seen, withWords(seen, retold(seen, shelves(asked, event))), board)
   // The wait for the brain's commands is over once the flow is past its tests by any other way.
   const fixed = r.state.brainFix === true && !BRAIN_FIX_STAGES.includes(r.state.stage)
-  return r.state.busy === undefined && r.state.unset === undefined && r.state.app === undefined && r.state.shotless === undefined && !fixed ? r : { ...r, state: without(r.state, 'busy', 'unset', 'app', 'shotless', ...(fixed ? (['brainFix'] as const) : [])) }
+  return r.state.busy === undefined && r.state.unset === undefined && r.state.app === undefined && r.state.noApp === undefined && r.state.shotless === undefined && !fixed ? r : { ...r, state: without(r.state, 'busy', 'unset', 'app', 'noApp', 'shotless', ...(fixed ? (['brainFix'] as const) : [])) }
 }
 
 /**
@@ -5870,7 +6256,10 @@ const stepOn = (state: FlowState, event: FlowEvent): StepResult => {
       if (undesigned(event.board).length > 0 || unasked) return designStep(marked, event.board)
       return settled.redesigned.length > 0 ? finish(marked, event.board, event.requirements) : { state: marked, actions: [] }
     }
-    // Under way, the designer draws it again at once (askRedraws, on every step) and the build goes on.
+    // While the person accepts features, a design drawn again and approved takes its feature's tasks to the tech lead
+    // at once, as in a finished flow: no later event is sure to come for it.
+    if (state.stage === 'accepting' && settled.redesigned.length > 0) return finish(marked, event.board, event.requirements)
+    // Under way, the designer draws it again at once (askRedraws, on every step) and the work goes on.
     return { state: marked, actions: [] }
   }
   if (event.type === 'resume') return resume(state, event)

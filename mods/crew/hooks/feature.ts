@@ -81,6 +81,14 @@ export const ranOn = (work: { branch: string; ran?: Ran; features?: Record<strin
   return f === undefined ? work.ran : work.features?.[f]?.ran
 }
 
+/**
+ * crew's latest run of the tests on any of a PRD's branches: the PRD's own,
+ * or a feature's (each feature on a branch of its own keeps its run there,
+ * not on the PRD's). The newest by when it ran; the PRD's own on a tie. Pure.
+ */
+export const latestRan = (work: { ran?: Ran; features?: Record<string, FeatureWork> } | undefined): Ran | undefined =>
+  work === undefined ? undefined : [work.ran, ...Object.values(work.features ?? {}).map(f => f.ran)].reduce<Ran | undefined>((a, r) => (r !== undefined && (a === undefined || r.at > a.at) ? r : a), undefined)
+
 /** The record with the latest run on a branch of crew's: the PRD's own, or a feature's. Pure. */
 export const withRanOn = <W extends { branch: string; ran?: Ran; features?: Record<string, FeatureWork> }>(work: W, branch: string, ran: Ran): W => {
   const f = featureOn(work, branch)

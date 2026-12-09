@@ -2,7 +2,7 @@ import { describe, expect, test } from 'claude-code/testing'
 
 import { applyOps, newTracker } from './board'
 import type { Op, Tracker } from './board'
-import { baselineFor, baselineOf, changeKey, diffRequirements, earlierFor, gateG0, MAX_REQUIREMENTS, requirementList, requirementsOf } from './prd'
+import { baselineFor, baselineOf, changeKey, designFeatures, diffRequirements, earlierFor, earlierPaths, gateG0, MAX_REQUIREMENTS, requirementList, requirementsOf } from './prd'
 
 const TODO = [
   '# 待辦清單 App v1',
@@ -469,10 +469,12 @@ describe('earlierFor', () => {
     expect(earlierFor(board({ path: 'docs/A.md', requirements: [a] }), 'docs/A.md')).toEqual({})
   })
 
-  test('keeps the last ten, with well-formed ids only, and none for the PRD started again', () => {
+  test('keeps every earlier PRD up to a hundred, with well-formed ids only, and none for the PRD started again', () => {
     const earlier = Array.from({ length: 12 }, (_, i) => ({ path: `docs/${i}.md`, ids: [b?.id, 'PRD-001'] }))
     const r = earlierFor(board({ path: 'docs/A.md', requirements: [a], earlier: [...earlier, { path: 'docs/B.md', ids: [] }] }), 'docs/B.md')
-    expect(r.earlier).toHaveLength(10)
+    // The twelve before, and the PRD crew worked on last: none is dropped (ten were kept once, and the eleventh PRD's features came back as the new PRD's).
+    expect(r.earlier).toHaveLength(13)
+    expect(r.earlier?.map(e => e.path)).toEqual([...earlier.map(e => e.path), 'docs/A.md'])
     expect(r.earlier?.at(-1)).toEqual({ path: 'docs/A.md', ids: [a?.id] })
     expect(r.earlier?.[0]?.ids).toEqual([b?.id])
     expect(r.earlier?.some(e => e.path === 'docs/B.md')).toBe(false)
@@ -490,5 +492,57 @@ describe('earlierFor', () => {
     // The same PRD started again: its features are its own, to be linked.
     expect(earlierFor(r.tracker, 'docs/A.md', 'docs/A.md')).toEqual({})
     expect(earlierFor(r.tracker, 'docs/B.md')).toEqual({})
+  })
+
+  /** One repo's board over `n` PRDs started one after another, as crew starts each: PRD k has one requirement, and one feature (PRD-00k) answering it. */
+  const after = (n: number): Tracker => {
+    let b = newTracker('x')
+    for (let k = 1; k <= n; k++) {
+      const reqs = requirementsOf(`- 第 ${k} 份 PRD 的需求`)
+      const path = `docs/${k}.md`
+      b = { ...b, crew_prd: { path, requirements: baselineFor(reqs), synced_at: '2026-10-16', ...earlierFor(b, path, k === 1 ? undefined : `docs/${k - 1}.md`) } } as Tracker
+      const r = applyOps(b, [{ op: 'add_feature', title: `第 ${k} 份的功能`, summary: '', sources: [reqs[0]?.id ?? ''] }], ctx)
+      if (!r.ok) throw new Error(r.errors.join())
+      b = r.tracker
+    }
+    return b
+  }
+
+  test('keeps the first PRD’s features its own when a twelfth PRD starts on the same board', () => {
+    for (const n of [2, 11, 12, 13, 30]) {
+      const b = after(n)
+      // Only the PRD under way has features to design: each earlier PRD's are its own.
+      expect(designFeatures(b).map(f => f.title)).toEqual([`第 ${n} 份的功能`])
+      const reqs = baselineOf(b)
+      expect(gateG0(b, reqs)).toMatchObject({ covered: 2, total: 2, gaps: [] })
+      expect(earlierPaths(b)).toEqual(Array.from({ length: n - 1 }, (_, i) => `docs/${i + 1}.md`))
+    }
+  })
+
+  test('folds the PRDs past the hundred it keeps into one record with no path: their features stay theirs, and no empty path is given', () => {
+    const b = after(104)
+    const earlier = (b as unknown as { crew_prd: { earlier: { path: string; ids: string[]; features?: string[] }[] } }).crew_prd.earlier
+    expect(earlier).toHaveLength(100)
+    // PRDs 1 to 4 in the first record, by their requirements alone; the 99 after them as before.
+    expect(earlier[0]?.path).toBe('')
+    expect(earlier[0]?.ids).toEqual([1, 2, 3, 4].map(k => requirementsOf(`- 第 ${k} 份 PRD 的需求`)[0]?.id))
+    expect(earlier[1]).toEqual({ path: 'docs/5.md', ids: [requirementsOf('- 第 5 份 PRD 的需求')[0]?.id] })
+    expect(earlier.at(-1)?.path).toBe('docs/103.md')
+    expect(earlierPaths(b)).toEqual(Array.from({ length: 99 }, (_, i) => `docs/${i + 5}.md`))
+    expect(designFeatures(b).map(f => f.title)).toEqual(['第 104 份的功能'])
+    expect(gateG0(b, baselineOf(b))).toMatchObject({ covered: 2, total: 2, gaps: [] })
+  })
+
+  test('folds the unnumbered features of a PRD past the hundred with the rest, and reads a folded record again as it is', () => {
+    const [x] = requirementsOf('- 丙')
+    const many = Array.from({ length: 100 }, (_, i) => ({ path: `docs/${i}.md`, ids: i === 1 ? [a?.id, b?.id] : [], ...(i < 2 ? { features: [`PRD-00${i + 1}`] } : {}) }))
+    const r = earlierFor(board({ path: 'docs/A.md', requirements: [x], earlier: [{ path: '', ids: [b?.id], features: ['PRD-009'] }, ...many] }), 'docs/B.md')
+    expect(r.earlier).toHaveLength(100)
+    // The record folded before, and the two oldest after it: every id and feature once.
+    expect(r.earlier?.[0]).toEqual({ path: '', ids: [b?.id, a?.id], features: ['PRD-009', 'PRD-001', 'PRD-002'] })
+    expect(r.earlier?.[1]).toEqual({ path: 'docs/2.md', ids: [] })
+    expect(r.earlier?.at(-1)).toEqual({ path: 'docs/A.md', ids: [x?.id] })
+    // Under the hundred, a folded record is kept as it is.
+    expect(earlierFor(board({ path: 'docs/A.md', requirements: [x], earlier: [{ path: '', ids: [b?.id], features: ['PRD-009'] }] }), 'docs/B.md').earlier).toEqual([{ path: '', ids: [b?.id], features: ['PRD-009'] }, { path: 'docs/A.md', ids: [x?.id] }])
   })
 })

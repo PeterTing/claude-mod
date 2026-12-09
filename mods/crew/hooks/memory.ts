@@ -69,8 +69,16 @@ const SECRETS: readonly RegExp[] = [
   /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
   /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
   /\bxox[abprs]-[A-Za-z0-9-]{10,}/g,
-  /\bAKIA[0-9A-Z]{16}\b/g,
+  // AWS keys: long-lived (AKIA) and temporary (ASIA).
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
   /\bAIza[0-9A-Za-z_-]{30,}/g,
+  /\bwhsec_[A-Za-z0-9]{16,}/g,
+  /\brk_(?:live|test)_[A-Za-z0-9]{10,}/g,
+  /\bnpm_[A-Za-z0-9]{30,}/g,
+  /\bglpat-[A-Za-z0-9_-]{20,}/g,
+  /\bxapp-[A-Za-z0-9-]{10,}/g,
+  /\bhf_[A-Za-z0-9]{30,}/g,
+  /\bsbp_[A-Za-z0-9]{30,}/g,
 ]
 
 /** Dotted keys, taken last: read first, they would swallow a `_password=…` stuck to them before it is masked. */
@@ -82,8 +90,11 @@ const SHAPED: readonly [RegExp, string][] = [
   // A Basic header's credential, whatever it decodes to.
   [/(\bauthorization\s*[:=：]\s*basic\s+)[A-Za-z0-9+/=_-]{4,}/gi, `$1${MASK}`],
   // From the start of a scheme's run of letters, whatever its first: a long run is read once, not once per letter.
-  [/((?<![a-z0-9+.-])[a-z0-9+.-]*:\/\/[^\s:/@]+:)[^\s@/]+(@)/gi, `$1${MASK}$2`],
+  // The account may be empty (`redis://:password@host`).
+  [/((?<![a-z0-9+.-])[a-z0-9+.-]*:\/\/[^\s:/@]*:)[^\s@/]+(@)/gi, `$1${MASK}$2`],
   [/(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}/g, `$1${MASK}`],
+  // Django REST framework's `Authorization: Token …`: only a value as long as a key (`Authorization: token required` stays).
+  [/(\bauthorization\s*[:=：]\s*token\s+)[A-Za-z0-9._~+/=-]{16,}/gi, `$1${MASK}`],
   [/(https:\/\/hooks\.slack\.com\/services\/)[A-Za-z0-9/]+/g, `$1${MASK}`],
 ]
 
@@ -118,12 +129,81 @@ const PASSWORD_LIKE = (key: string, sep: string, value: string): boolean =>
   looksSecret(value) ||
   (/^[A-Za-z]{6,}$/.test(value) && !SCREEN_WORDS.has(value.toLowerCase()) && (PASSWORD_KEY.test(key) ? ASSIGNS.test(sep) : SECRET_WORD_KEY.test(key) && /[:=：＝]/.test(sep)))
 
-/** `password: x`, `密碼是 x`, `password is x`, `pw=x`: x is masked when it looks like a secret, not a word in a rule ("密碼：至少 8 個字元"). */
+/**
+ * `password: x`, `密碼是 x`, `password is x`, `pw=x`: x is masked when it looks like a secret, not a word in a rule ("密碼：至少 8 個字元").
+ * The long keys are found inside a longer name too (`dbPassword`, `PGPASSWORD`, `SECRET_KEY_BASE`), where a value that
+ * reads as code is left (codeLike: `showPassword = !showPassword`, `accessToken = response.data.access_token`); the short ones
+ * (`pass`, `pw`, `pin`, `app_key`) only standing alone (`spin: 1234567` is none). `clientSecret` standing alone is a key
+ * of its own, read as a key alone always was, a value like code or not (`clientSecret=!Changeme`); inside a longer name
+ * (`myClientSecret`) it is `secret` there. Every key is fixed at its start: an open run of letters before it would read a
+ * long run of letters once per letter.
+ */
 const ASSIGNED =
-  /((?<![A-Za-z])(?:password|passwd|passcode|passphrase|(?<!--- )pass|pwd|pw|pin|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret)|密碼|密码|口令|金鑰|密鑰|權杖)(\s*(?:[:=：＝]|是|為|为)\s*["'`]?|\s+is\s+["'`]?)([\x21\x23-\x26\x28-\x2B\x2D-\x3A\x3D\x3F-\x5F\x61-\x7E]+)/gi
+  /((?:(?<![A-Za-z])(?:passcode|passphrase|(?<!--- )pass|pwd|pw|pin|app[_-]?key|client[_-]?secret)|password|passwd|secret[_-]?key(?:[_-]?base)?|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|master[_-]?key|encryption[_-]?key|signing[_-]?key)|密碼|密码|口令|金鑰|密鑰|權杖)(\s*(?:[:=：＝]|是|為|为)\s*["'`]?|\s+is\s+["'`]?)([\x21\x23-\x26\x28-\x2B\x2D-\x3A\x3D\x3F-\x5F\x61-\x7E]+)/gi
+
+/**
+ * A quoted key with a prefix (`"access_token"`, `"userPassword"`): only a value that looks like a secret, so a mockup's
+ * `{"confirmPassword":"確認密碼"}` stays, and none that reads as code or as words of a screen (codeLike, PROSE).
+ * The prefix is bounded (1–40 characters) and starts at the quote.
+ */
+const QUOTED_KEY = /((["'])[A-Za-z0-9_.-]{1,40}(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)\2\s*:\s*(["']))((?:(?!\3)[^\\\n]|\\.)+)(\3)/gi
 
 // Stars alone are a placeholder (`********`); a digit over and over (`111111`) is a weak password, still masked.
 const looksSecret = (value: string): boolean => value.length >= 6 && /[\d!@#$%^&*_+=-]/.test(value) && !/^\*+$/.test(value)
+
+/** A name as code writes one: letters, `_` and `$`, no digit (`access_token`, never `hunter2`). */
+const NAME = /^[A-Za-z_$]+$/
+/** A name before a `.` or a `(`, which may end in a digit or two (`res2.data`, `sha256(…)`): digits among its letters are a secret's (`abc123def456`). */
+const NAME_NUMBERED = /^[A-Za-z_$]+\d{0,2}$/
+/** A name without what it is indexed by (`rows[0]`, `byId[key]`). */
+const unindexed = (part: string): string => part.replace(/(?:\[\w{1,20}\])+$/, '')
+
+/**
+ * Names joined by `.` or `?.`, as code reads a value from another (`response.data.access_token`, `rows[0].token`), or a
+ * call (`getToken()`, `z.string().min(1)`, `var(--x)`). The last name of a chain has no digit: `peter.ting88` is a
+ * password, and a JWT's parts (`eyJhbGciOiJIUzI1NiJ9.e30.abc123`) are no names. `plain`, no digit in any name.
+ */
+const namesChained = (value: string, plain = false): boolean => {
+  const open = value.indexOf('(')
+  const parts = (open < 0 ? value : value.slice(0, open)).split(/\?\.|\./)
+  const last = parts.length - 1
+  return (open >= 0 || parts.length > 1 || value.endsWith(']')) && parts.every((part, i) => (plain || (open < 0 && i === last) ? NAME : NAME_NUMBERED).test(unindexed(part)))
+}
+
+/** A colour: `#` and 3, 4, 6 or 8 hex digits. */
+const COLOR = /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i
+/** A route or a file's path: names, a number or a `:name` between slashes (`/auth/forgot-password`, `/api/v1/token/:id`, `./img/lock.svg`), nothing a path has no use for. */
+const ROUTE = /^(?:\.\.?\/)*\/?(?:(?::?[A-Za-z_][A-Za-z_-]*(?:\.[A-Za-z]+\d?)*|v?\d+)\/)*(?::?[A-Za-z_][A-Za-z_-]*(?:\.[A-Za-z]+\d?)*|v?\d+)\/?$/
+/** What stands for a value given elsewhere: `$TOKEN`, `${token}`, `{{ token }}`, `<your-key>`, a CSS variable's name (`--token-color`). */
+const REFERENCE = /^(?:\$[A-Z][A-Z_]*|\$\{[A-Za-z_][A-Za-z_.]*\}|\{\{\s*[A-Za-z_$][A-Za-z_$.]*\s*\}\}|<[A-Za-z][A-Za-z _-]*>|--[A-Za-z]+(?:-(?:[A-Za-z]+|\d+))*)$/
+/** A CSS function: `var(--x)`, `rgb(0,85,255)`, `linear-gradient(…)`. */
+const CSS_CALL = /^[a-z]+(?:-[a-z]+)*\(/
+/** Code is short: a longer value is not looked at, and is masked as a secret is. */
+const CODE_MAX = 200
+
+/** What code writes as text or bare: a route, a colour, a reference, a CSS function. */
+const written = (value: string): boolean => REFERENCE.test(value) || COLOR.test(value) || CSS_CALL.test(value) || (/^[./]/.test(value) && ROUTE.test(value))
+
+/**
+ * Whether the value after a key inside a longer name (`showPassword`, `"colorToken"`) reads as code, not as a secret:
+ * a mockup's own script is full of these (`showPassword = !showPassword` on every login screen), and masking one
+ * sends the whole mockup back. In quotes a value is text, and only what text holds of code counts (`written`); bare,
+ * it is an expression too: a name negated, a chain of names, a call, a pattern (`/^…`), any of them in JSX's `{…}`.
+ * Each is the whole value: a secret that only starts like one (`/Tr0ub4dor&3`, `!Secret1`, `"!changeme"`) is still masked.
+ */
+const codeLike = (value: string, quoted: boolean): boolean => {
+  if (value.length > CODE_MAX) return false
+  if (quoted) return written(value)
+  if (written(value) || value.startsWith('/^')) return true
+  // What closes around the value or ends its sentence is not the value's: `f(accessToken = res.data.access_token)`.
+  const v = (/^\{[^{}]*\}$/.test(value) ? value.slice(1, -1) : value).replace(/[)}.]+$/, '')
+  const bare = v.replace(/^!+/, '')
+  if (bare !== v) return NAME.test(bare) || namesChained(bare, true)
+  return written(v) || namesChained(v)
+}
+
+/** Words of a screen in a quoted value, not a secret: more than one word, or Chinese, Japanese or Korean (`"weakPassword": "密碼至少 8 個字元"`). */
+const PROSE = new RegExp(`\\S\\s\\S|[${CJK}]`)
 
 /**
  * A login written out in a sentence, its value masked when it looks like a secret: `密碼 hunter2` and `password Passw0rd`
@@ -196,8 +276,13 @@ export const redact = (text: string): string => {
   return DOTTED.reduce(
     (s, re) => s.replace(re, MASK),
     SHAPED.reduce((s, [re, to]) => s.replace(re, to), SECRETS.reduce((s, re) => s.replace(re, MASK), maskKeys(text, MASK)))
+      .replace(QUOTED_KEY, (all: string, head: string, _q: string, _v: string, value: string, tail: string) => (looksSecret(value) && !codeLike(value, true) && !PROSE.test(value) ? `${head}${MASK}${tail}` : all))
       .replace(BASIC, (all: string, key: string, value: string) => (fromBase64(value)?.includes(':') === true ? `${key}${MASK}` : all))
-      .replace(ASSIGNED, (all: string, key: string, sep: string, value: string) => (PASSWORD_LIKE(key, sep, value) ? `${key}${sep}${MASK}` : all))
+      .replace(ASSIGNED, (all: string, key: string, sep: string, value: string, at: number, whole: string) =>
+        // A key inside a longer name (`accessToken`, `PGPASSWORD`): only a value that looks like a secret, never a word (`accessToken: string`)
+        // nor code (`showPassword = !showPassword`). A key that stands alone is read as it always was.
+        // A longer name is Latin letters before a key of Latin letters: `DB密碼：postgres` is the key 密碼 after a word, read as it stands alone.
+        ((at > 0 && /^[A-Za-z]/.test(key) && /[A-Za-z]/.test(whole[at - 1] ?? '') ? looksSecret(value) && !codeLike(value, /["'`]$/.test(sep)) : PASSWORD_LIKE(key, sep, value)) ? `${key}${sep}${MASK}` : all))
       .replace(PASSWORD_SPACED, (all: string, key: string, sep: string, value: string) => (looksSecret(value) ? `${key}${sep}${MASK}` : all))
       .replace(PIN, (_all: string, key: string, sep: string) => `${key}${sep}${MASK}`)
       .replace(EMAIL_PAIRED, (all: string, mail: string, sep: string, value: string) => (looksSecret(value) ? `${mail}${sep}${MASK}` : all))
@@ -834,4 +919,27 @@ export const parseMemories = (text: string): MemoryEntry[] =>
       }
     })
 
-export const serializeMemories = (list: readonly MemoryEntry[]): string => list.map(m => JSON.stringify(m)).join('\n') + (list.length > 0 ? '\n' : '')
+/** A line git writes around a merge's conflict: `<<<<<<<`, `|||||||`, `=======`, `>>>>>>>`. */
+const CONFLICT_MARK = /^(?:<{7}|\|{7}|={7}|>{7})(?:\s|$)/
+
+/**
+ * The lines of a memories.jsonl file parseMemories skips (half a line, an entry a newer crew wrote): written back as
+ * they are, so saving another memory does not drop a decision this crew cannot read. A merge's conflict markers are
+ * left out: the entries between them are read, and the markers would only be written back.
+ */
+export const unreadLines = (text: string): string[] =>
+  text.split('\n').filter(line => {
+    if (line.trim() === '' || CONFLICT_MARK.test(line)) return false
+    try {
+      return !isEntry(JSON.parse(line))
+    } catch {
+      return true
+    }
+  })
+
+/** What crew logs when the file has lines it cannot read. */
+export const unreadSaid = (unread: readonly string[]): string => `crew: memories.jsonl 有 ${unread.length} 行讀不懂，存記憶時原樣保留`
+
+/** The file's text: one entry per line, then the lines it could not read (see unreadLines) as they were. */
+export const serializeMemories = (list: readonly MemoryEntry[], unread: readonly string[] = []): string =>
+  [...list.map(m => JSON.stringify(m)), ...unread].map(line => `${line}\n`).join('')

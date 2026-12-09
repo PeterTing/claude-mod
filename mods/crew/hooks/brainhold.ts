@@ -11,7 +11,7 @@
 
 import { atom, read, update } from 'claude-code'
 import type { CrewFix, CrewLive, CrewQuestion } from '../types'
-import { brainOptions, bugFile, fixInput, goOnOnly, handedSaid, reopenAsk, takeFix, takeSaid, tickPlan, unreachedIn } from './brainops'
+import { brainOptions, bugFile, fixInput, goOnOnly, handedSaid, remindSaid, reopenAsk, takeFix, takeSaid, tickPlan, unreachedIn } from './brainops'
 import { normalizeFlow, UNRUN_GO } from './flow'
 import { emptyLive } from './live'
 import { cut } from './prd'
@@ -38,6 +38,21 @@ const unheld = (q: CrewQuestion): CrewQuestion => {
   return rest
 }
 
+/** A question as one the brain did not answer: what the page and the record say of who answered goes with it. */
+const unanswered = (q: CrewQuestion): CrewQuestion => {
+  const { answeredBy: _, ...rest } = q
+  return rest
+}
+
+/**
+ * The records this load of crew told the brain of. A note waits in crew's
+ * queue (a module's, gone with a reload) up to a minute before it goes out,
+ * while the record is saved at once: a reload or a restart meanwhile left the
+ * brain unaware and the problem stuck for its hour. Empty again after a
+ * reload, so each problem still in the brain's hands is told once more then.
+ */
+const told = new Set<string>()
+
 function setFix($: any, d: BrainDeps, id: string, change: Partial<CrewFix>) {
   return update($, live, (l: CrewLive) => ({ ...l, fixes: (l.fixes ?? []).map(f => (f.id === id ? { ...f, ...change } : f)) }))
 }
@@ -59,6 +74,7 @@ export async function brainTake($: any, d: BrainDeps, id: string): Promise<strin
   if (rec === '') return id
   await d.note({ kind: 'brain_take', id, rec })
   d.tell(said)
+  told.add(rec)
   return id
 }
 
@@ -140,11 +156,14 @@ export async function brainFix($: any, d: BrainDeps, e: Record<string, unknown>)
     // Each leaves the brain's hands as it is answered: those still to come are not shown to the person meanwhile.
     for (const q of open) {
       if (refused.includes(q)) continue
-      await update($, live, (s: CrewLive) => ({ ...s, questions: s.questions.map(x => (x.id === q.id ? unheld(x) : x)) }))
+      // Marked as the brain's before crew answers it: the page and the record never show it as the person's.
+      await update($, live, (s: CrewLive) => ({ ...s, questions: s.questions.map(x => (x.id === q.id ? { ...unheld(x), answeredBy: 'brain' as const } : x)) }))
       said.push(`${q.id}：${await d.answer(unheld(q), text, rec.id)}`)
     }
   } finally {
     answering.delete(rec.id)
+    // One crew did not take (or an answer that stopped short) is still open: no longer marked as the brain's answer.
+    await update($, live, (s: CrewLive) => ({ ...s, questions: s.questions.map(x => (x.status === 'open' && x.answeredBy !== undefined && open.some(q => q.id === x.id) ? unanswered(x) : x)) }))
   }
   const after: CrewLive = await read($, live)
   const left = open.filter(q => after.questions.some(x => x.id === q.id && x.status === 'open'))
@@ -207,7 +226,10 @@ export async function brainTick($: any, d: BrainDeps): Promise<void> {
   for (const g of plan.give) await handOn($, d, g.id, 'you', g.why)
   if (plan.moot.length > 0) {
     const moot = new Set(plan.moot)
-    await update($, live, (s: CrewLive) => ({ ...s, fixes: (s.fixes ?? []).map(f => (moot.has(f.id) && f.state === 'working' ? { ...f, state: 'moot' as const, done: now, why: '流程不用這幾題了' } : f)) }))
+    await update($, live, (s: CrewLive) => ({
+      ...s,
+      fixes: (s.fixes ?? []).map(f => (!moot.has(f.id) ? f : f.state === 'working' ? { ...f, state: 'moot' as const, done: now, why: '流程不用這幾題了' } : f.state === 'bug' ? { ...f, state: 'moot' as const, done: now, why: '題目已經不用了' } : f)),
+    }))
   }
   if (plan.loose.length > 0) {
     const loose = new Set(plan.loose)
@@ -216,4 +238,21 @@ export async function brainTick($: any, d: BrainDeps): Promise<void> {
     await d.refresh()
   }
   if (plan.give.length === 0 && (plan.moot.length > 0 || plan.loose.length > 0)) await d.save()
+  await remindLost($, d)
+}
+
+/**
+ * Problems in the brain's hands this load did not tell it of, told in one
+ * short note, once each. Not while the flow waits for ［接續］: crew spends
+ * nothing on the brain before the person goes on, and tells it then.
+ */
+async function remindLost($: any, d: BrainDeps): Promise<void> {
+  const l: CrewLive = await read($, live)
+  if (l.lead !== 'brain' || l.paused !== undefined) return
+  const lost = (l.fixes ?? []).filter(
+    f => f.state === 'working' && !told.has(f.id) && !answering.has(f.id) && f.qs.some(id => l.questions.some(q => q.id === id && q.status === 'open' && q.brain?.rec === f.id)),
+  )
+  if (lost.length === 0) return
+  for (const f of lost) told.add(f.id)
+  d.tell(remindSaid(lost))
 }

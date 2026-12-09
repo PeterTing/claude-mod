@@ -32,7 +32,8 @@ describe('the tech lead', () => {
     const w = world($, on)
     await start($)
     await tested($)
-    expect(w.spawned.at(-1)).toMatchObject({ subagentType: 'crew:techlead', model: 'opus' })
+    // Planning a two-feature PRD is the tech lead's usual work: Sonnet, by the routing table.
+    expect(w.spawned.at(-1)).toMatchObject({ subagentType: 'crew:techlead', model: 'sonnet' })
     expect((await $.command.run(command('status'))).text).toMatch(/planning[\s\S]*TL/)
     await w.clock.advance(60_000)
     expect(String((await write($, 'a-techlead-4', PLAN)).result)).toMatch(/TASK-001、TASK-002/)
@@ -243,6 +244,26 @@ describe('the tech lead’s review', () => {
     expect(String((await call($, 'review_submit', { task: 'TASK-001', verdict: 'ok' }, 'a-techlead-4')).result)).toMatch(/approve 或 changes/)
     expect(String((await call($, 'review_submit', { task: 'TASK-001', verdict: 'changes' }, 'a-techlead-4')).result)).toMatch(/notes 寫具體要改什麼/)
     expect(await paneText($, 'progress')).toMatch(/→ Review 0\/2/)
+  })
+
+  test('reviews a hard task on Fable, the code review’s own ladder, though the tech lead planned on Sonnet and Opus is its hard step for planning', async ($, on) => {
+    const w = world($, on)
+    // The climb is not what the test is about: crew does not ask before it here.
+    w.store.set(`settings:${ROOT}`, { askBeforeSwitch: false })
+    await start($)
+    await tested($)
+    await write($, 'a-techlead-4', PLAN.map(t => ({ ...t, size: 'XL' })))
+    await done($, 'a-techlead-4')
+    // The tech lead is at work on Sonnet (asked which files each task changes) as TASK-001 comes in: its review does not go into that turn.
+    expect(w.sent.at(-1)).toMatchObject({ to: 'a-techlead-4', text: expect.stringMatching(/touches/) })
+    w.commit('TASK-001: 方案頁')
+    await done($, 'a-fullstack-5')
+    expect(w.sent.filter(s => s.to === 'a-techlead-4' && /review_submit/.test(String(s.text)))).toEqual([])
+    // Its turn over, the review goes in where the table puts it: a tech lead on Fable, started afresh.
+    await done($, 'a-techlead-4')
+    const leads = w.spawned.filter(s => s.subagentType === 'crew:techlead')
+    expect(leads.map(s => s.model)).toEqual(['sonnet', 'fable'])
+    expect(leads.at(-1)?.prompt).toMatch(/TASK-001[\s\S]*review_submit/)
   })
 
   test('sends the changes asked for to the full-stack, and reviews only its new commit next', async ($, on) => {
